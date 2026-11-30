@@ -739,7 +739,66 @@ def linear_solve(
     # problem but even the jaxopt solvers will only get close for large problems.
     # Consequently, overwrite the values directly to ensure the BCs are right, even though the
     # residual may increase.
+    if solver_options.linear_diagnostics:
+        # Inspect the operator actually used by CSR solves, without building
+        # a dense Jacobian. Other routes use the residual's JVP operator.
+        diagnostic_matvec = (lambda v: J_csr @ v) if use_csr else J_vp
+        raw_linear_residual = -R_0 - diagnostic_matvec(delta_x)
+        raw_delta = delta_x
+
     delta_x = constraints.apply_to_delta_solution(delta_x,x_0)
+
+    if solver_options.linear_diagnostics:
+        free = jnp.ones(R_0.shape, dtype=bool).at[constraints.dep_dofs].set(False)
+
+        def free_norm(v):
+            return jnp.linalg.norm(jnp.where(free, v, 0))
+
+        def constrained_norm(v):
+            return jnp.linalg.norm(v[constraints.dep_dofs])
+
+        assembled_action = diagnostic_matvec(delta_x)
+        adjusted_linear_residual = -R_0 - assembled_action
+        residual_action = J_vp(delta_x)
+        updated_residual = R_w_dirichlet(x_0 + delta_x)
+        operator_difference = assembled_action - residual_action
+        # This is zero for an affine residual with a consistent Jacobian.
+        # For nonlinear residuals it also includes the finite-step Taylor remainder.
+        identity_error = updated_residual - (R_0 + residual_action)
+        bound = jnp.maximum(solver_options.linear_absolute_tol,
+                            solver_options.linear_relative_tol * jnp.linalg.norm(R_0))
+        jax.debug.print(
+            "BVP_JAX_CONSTRAINT_CHECK step={step} correction_change={change} "
+            "raw_linear_residual={raw} raw_free={raw_free} raw_constrained={raw_bc} "
+            "adjusted_linear_residual={adjusted} adjusted_free={adjusted_free} "
+            "adjusted_constrained={adjusted_bc} true_bound={bound} "
+            "adjusted_linear_tolerance_met={met}",
+            step=info.nonlinear_iterations, change=jnp.linalg.norm(delta_x - raw_delta),
+            raw=jnp.linalg.norm(raw_linear_residual), raw_free=free_norm(raw_linear_residual),
+            raw_bc=constrained_norm(raw_linear_residual),
+            adjusted=jnp.linalg.norm(adjusted_linear_residual),
+            adjusted_free=free_norm(adjusted_linear_residual),
+            adjusted_bc=constrained_norm(adjusted_linear_residual), bound=bound,
+            met=finite_residual_accepted(adjusted_linear_residual, bound), ordered=True,
+        )
+        jax.debug.print(
+            "BVP_JAX_OPERATOR_CHECK step={step} current_residual={current} "
+            "current_free={current_free} current_constrained={current_bc} "
+            "updated_residual={updated} updated_free={updated_free} "
+            "updated_constrained={updated_bc} assembled_action_norm={an} "
+            "autodiff_action_norm={jn} operator_difference={difference} "
+            "operator_difference_free={difference_free} operator_difference_constrained={difference_bc} "
+            "residual_identity_error={identity} residual_identity_error_free={identity_free} "
+            "residual_identity_error_constrained={identity_bc}",
+            step=info.nonlinear_iterations, current=jnp.linalg.norm(R_0),
+            current_free=free_norm(R_0), current_bc=constrained_norm(R_0),
+            updated=jnp.linalg.norm(updated_residual), updated_free=free_norm(updated_residual),
+            updated_bc=constrained_norm(updated_residual), an=jnp.linalg.norm(assembled_action),
+            jn=jnp.linalg.norm(residual_action), difference=jnp.linalg.norm(operator_difference),
+            difference_free=free_norm(operator_difference), difference_bc=constrained_norm(operator_difference),
+            identity=jnp.linalg.norm(identity_error), identity_free=free_norm(identity_error),
+            identity_bc=constrained_norm(identity_error), ordered=True,
+        )
 
     return delta_x, info
 

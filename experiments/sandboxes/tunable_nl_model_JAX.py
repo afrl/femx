@@ -2,12 +2,11 @@ import sys, os
 sys.path.append(os.path.dirname(os.path.realpath(__file__)) + "/../../src")
 
 from fe_jax import *
-
 import jax
 import jax.numpy as jnp
 import meshio
 
-outputVTU = True
+outputVTU = False
 
 def custom_nl_scalar_diffusion(nl_kernel):
     """
@@ -103,6 +102,7 @@ if __name__=="__main__":
     ]
     
     u_0_g = jnp.full(shape=(points.shape[0]*element_batches[0].n_dofs_per_basis),fill_value=0.0) 
+
     u, residual, element_batches = solve_bvp(
         element_residual_func=heat_conduction_residual,
         vertices_vd=points,
@@ -114,15 +114,17 @@ if __name__=="__main__":
             linear_solve_type=LinearSolverType.CG_JAX_SCIPY_CSR,
             nonlinear_max_iter=200,
             linear_relative_tol=1e-12,
-            nonlinear_absolute_tol=1e-12,
+            nonlinear_absolute_tol=3e-9,
             linear_max_iter=5000,
             linear_precond_type=PreconditionerType.JACOBI,
             gmres_solve_method="incremental",
             linear_diagnostics=True,
         ),
     )
+
     print("Final residual norm:", float(jnp.linalg.norm(residual)))
     print("Solution finite:", bool(jnp.isfinite(u).all()))
+
 
     if outputVTU == True:
         # Write output
@@ -134,6 +136,9 @@ if __name__=="__main__":
     ####################################################################################
     ## Nonlinear
 
+
+    print("----------------------First guess done---------------------------")
+
     constitutive_model=custom_nl_scalar_diffusion(
         lambda x: 1 + 1e-3*x**2
     ) # Should be even, positive
@@ -144,6 +149,7 @@ if __name__=="__main__":
         )
 
     print('solving nonlinear')
+    start = time.time()
     u, residual, element_batches = solve_bvp(
         element_residual_func=heat_conduction_residual,
         vertices_vd=points,
@@ -153,15 +159,18 @@ if __name__=="__main__":
         plot_convergence=False,
         solver_options=SolverOptions(
             linear_solve_type=LinearSolverType.CG_JAX_SCIPY_CSR,
-            nonlinear_max_iter=200,
+            nonlinear_max_iter=10,
             linear_relative_tol=1e-12,
-            nonlinear_absolute_tol=1e-12,
+            nonlinear_absolute_tol=3e-9,
             linear_max_iter=5000,
             linear_precond_type=PreconditionerType.JACOBI,
             gmres_solve_method="incremental",
             linear_diagnostics=True,
         ),
     )
+    runTime = time.time() - start
+
+    print("Took",runTime,"seconds")
 
     if outputVTU == True:
         # Write output
