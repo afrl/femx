@@ -74,6 +74,13 @@ def create_contact_element_generator(
     point_radii = 0.5 * point_diameters
     self_adjacency_block = contact_options.self_adjacency_block
 
+    def _extract_current_points(u_ref):
+        current_vertices = get_vertices()
+        if u_ref is None:
+            return current_vertices
+        u_arr = np.asarray(u_ref).reshape((-1, n_dofs_per_basis))
+        return current_vertices + u_arr[:, :current_vertices.shape[1]]
+
     contact_E_c = contact_options.D_stiffness_to_E_ratio * max_material_E
     contact_A = max_material_A
     contact_E_min = contact_options.M_stiffness_to_E_ratio * max_material_E
@@ -97,11 +104,7 @@ def create_contact_element_generator(
     if contact_backend == ContactBackend.SCIPY_KDTREE:
         def scipy_generator(u_ref) -> list[ElementBatch]:
             with profile_segment(StandardSegment.CONTACT_SEARCH):
-                current_vertices = get_vertices()
-                if u_ref is None:
-                    current_points = current_vertices
-                else:
-                    current_points = current_vertices + np.asarray(u_ref).reshape(current_vertices.shape)
+                current_points = _extract_current_points(u_ref)
                 contact_cells = scipy_contact_batch(
                     points=current_points,
                     point_fiber_ids=point_fiber_ids,
@@ -141,8 +144,7 @@ def create_contact_element_generator(
         )
         def warp_generator(u_ref) -> list[ElementBatch]:
             with profile_segment(StandardSegment.CONTACT_SEARCH):
-                current_vertices = get_vertices()
-                current_points = current_vertices if u_ref is None else current_vertices + np.asarray(u_ref).reshape(current_vertices.shape)
+                current_points = _extract_current_points(u_ref)
                 contact_cells, active, count, capacity_exhausted = warp_contact_batch(
                     ctx=warp_ctx,
                     current_points_jax=jnp.asarray(current_points),
@@ -192,8 +194,7 @@ def create_contact_element_generator(
         domain_min, Nx, Ny, Nz, total_cells, C_max = jax_hash_grid
         def jax_hash_generator(u_ref) -> list[ElementBatch]:
             with profile_segment(StandardSegment.CONTACT_SEARCH):
-                current_vertices = get_vertices()
-                current_points = current_vertices if u_ref is None else current_vertices + np.asarray(u_ref).reshape(current_vertices.shape)
+                current_points = _extract_current_points(u_ref)
                 contact_cells, active, count, capacity_exhausted = jax_hash_contact_batch(
                     points=current_points,
                     point_fiber_ids=point_fiber_ids,
@@ -236,8 +237,7 @@ def create_contact_element_generator(
     if contact_backend == ContactBackend.JZTREE:
         def jztree_generator(u_ref) -> list[ElementBatch]:
             with profile_segment(StandardSegment.CONTACT_SEARCH):
-                current_vertices = get_vertices()
-                current_points = current_vertices if u_ref is None else current_vertices + np.asarray(u_ref).reshape(current_vertices.shape)
+                current_points = _extract_current_points(u_ref)
                 contact_cells, active, count, capacity_exhausted = jztree_contact_batch(
                     points=current_points,
                     point_fiber_ids=point_fiber_ids,
@@ -275,8 +275,7 @@ def create_contact_element_generator(
     if contact_backend == ContactBackend.CUPYX_KDTREE:
         def cupyx_generator(u_ref) -> list[ElementBatch]:
             with profile_segment(StandardSegment.CONTACT_SEARCH):
-                current_vertices = get_vertices()
-                current_points = current_vertices if u_ref is None else current_vertices + np.asarray(u_ref).reshape(current_vertices.shape)
+                current_points = _extract_current_points(u_ref)
                 contact_cells, active, count, capacity_exhausted = cupyx_contact_batch(
                     points=current_points,
                     point_fiber_ids=point_fiber_ids,

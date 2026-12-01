@@ -801,7 +801,23 @@ def linear_beam_residual(
     """
     Residual function for 3D Euler-Bernoulli beam elements with bending and torsion.
     Defaults to 2-point Gauss numerical quadrature.
+    Dispatches to linear_truss_residual if called on a 1D contact batch.
     """
+    if material_params.shape[-1] != 6:
+        R_trans, new_internal_state = linear_truss_residual(
+            u_nd=u_nd[:, :3],
+            x_nd=x_nd,
+            dphi_dxi_qnp=dphi_dxi_qnp,
+            W_q=W_q,
+            material_params=material_params,
+            internal_state_qi=internal_state_qi,
+            constitutive_model=constitutive_model,
+            strain_measure=strain_measure,
+            contact_stiffness_model=contact_stiffness_model,
+        )
+        R_nd = jnp.pad(R_trans, ((0, 0), (0, u_nd.shape[-1] - 3)))
+        return R_nd, new_internal_state
+
     return _beam_residual_impl(
         u_nd=u_nd,
         x_nd=x_nd,
@@ -829,7 +845,23 @@ def linear_beam_stiffness_residual(
     """
     Residual function for 3D Euler-Bernoulli beam elements using analytical 12x12 stiffness matrix.
     Useful for exact cross-checks and linear benchmark verification.
+    Dispatches to linear_truss_residual if called on a 1D contact batch.
     """
+    if material_params.shape[-1] != 6:
+        R_trans, new_internal_state = linear_truss_residual(
+            u_nd=u_nd[:, :3],
+            x_nd=x_nd,
+            dphi_dxi_qnp=dphi_dxi_qnp,
+            W_q=W_q,
+            material_params=material_params,
+            internal_state_qi=internal_state_qi,
+            constitutive_model=constitutive_model,
+            strain_measure=strain_measure,
+            contact_stiffness_model=contact_stiffness_model,
+        )
+        R_nd = jnp.pad(R_trans, ((0, 0), (0, u_nd.shape[-1] - 3)))
+        return R_nd, new_internal_state
+
     return _beam_residual_impl(
         u_nd=u_nd,
         x_nd=x_nd,
