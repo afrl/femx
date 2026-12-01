@@ -158,7 +158,7 @@ def _calculate_jacobian_batch_element_kernel(
     # Note: captures dphi_dxi_qnp, W_q, and constitutive_model
     @jax.jit
     def residual_kernel(u_t, x_nd, material_params, internal_state_qi):
-        u_nd = u_t.reshape(N, D)
+        u_nd = u_t.reshape(N, U)
         if is_required(element_residual_func, "strain_measure"):
             R_nu = element_residual_func(
                 u_nd=u_nd,
@@ -368,7 +368,7 @@ def _calculate_jacobian_diag_batch_element_kernel(
     # Note: captures dphi_dxi_qnp, W_q, and constitutive_model
     @jax.jit
     def residual_kernel(u_t, x_nd, material_params, internal_state):
-        u_nd = u_t.reshape(N, D)
+        u_nd = u_t.reshape(N, U)
         if is_required(element_residual_func, "strain_measure"):
             R_nu = element_residual_func(
                 u_nd=u_nd,
@@ -1093,7 +1093,7 @@ def preprocess_bvp_initial(
 
     # Validate input
     assert D <= 3
-    assert len(boundary_conditions) <= D * V
+    assert len(boundary_conditions) <= U * V
     for b in element_batches:
         assert b.connectivity_en.shape[1] <= V
     for b in element_batches:

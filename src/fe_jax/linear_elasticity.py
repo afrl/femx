@@ -1,6 +1,7 @@
 import jax
 import jax.numpy as jnp
 from functools import partial
+from enum import IntEnum
 from .element_batch import StrainMeasure
 from .utils import (
     rank2_tensor_to_voigt,
@@ -527,3 +528,315 @@ def stiffness_residual(
 
     new_internal_state_qi = internal_state_qi
     return R_nd, new_internal_state_qi
+
+
+class BeamDof(IntEnum):
+    U_X = 0
+    U_Y = 1
+    U_Z = 2
+    THETA_X = 3
+    THETA_Y = 4
+    THETA_Z = 5
+
+
+class BeamInternalStateSlot(IntEnum):
+    EPS_PRE = 0
+    EPS_ACCUM = 1
+    GLOBAL_REACTIONS_START = 2
+    GLOBAL_REACTIONS_END = 14
+
+
+class BeamMaterialParams(IntEnum):
+    E = 0
+    G = 1
+    A = 2
+    I_Y = 3
+    I_Z = 4
+    J = 5
+
+
+def compute_frozen_frame_triad(x_nd: jnp.ndarray) -> jnp.ndarray:
+    """
+    Constructs the 3x3 orthonormal frozen frame triad R_loc = [e1, e2, e3]^T
+    from reference nodal positions x_nd with stop_gradient to prevent
+    unphysical geometric buckling derivatives.
+
+    Parameters
+    ----------
+    x_nd : reference nodal coordinates, shape (2, 3)
+
+    Returns
+    -------
+    R_loc : 3x3 rotation matrix from global to local frozen frame coordinates
+    """
+    x_ref = jax.lax.stop_gradient(x_nd)
+    dx_ref = x_ref[-1, :] - x_ref[0, :]
+    L_ref = jnp.linalg.norm(dx_ref)
+    e1 = dx_ref / L_ref
+    p = jnp.where(jnp.abs(e1[2]) < 0.9, jnp.array([0.0, 0.0, 1.0]), jnp.array([0.0, 1.0, 0.0]))
+    p_cross_e1 = jnp.cross(p, e1)
+    e2 = p_cross_e1 / jnp.linalg.norm(p_cross_e1)
+    e3 = jnp.cross(e1, e2)
+    return jnp.stack([e1, e2, e3], axis=0)
+
+
+def beam_local_stiffness(material_params: jnp.ndarray, L: float | jnp.ndarray) -> jnp.ndarray:
+    """
+    Constructs the 12x12 local Euler-Bernoulli beam stiffness matrix with torsion.
+    Degrees of freedom at each node: [u, v, w, theta_x, theta_y, theta_z].
+
+    Parameters
+    ----------
+    material_params : material parameters [E, G, A, Iy, Iz, J], shape (6,)
+    L : beam element length
+
+    Returns
+    -------
+    K : 12x12 local stiffness matrix
+    """
+    E = material_params[BeamMaterialParams.E]
+    G = material_params[BeamMaterialParams.G]
+    A = material_params[BeamMaterialParams.A]
+    Iy = material_params[BeamMaterialParams.I_Y]
+    Iz = material_params[BeamMaterialParams.I_Z]
+    J = material_params[BeamMaterialParams.J]
+
+    L2 = L * L
+    L3 = L2 * L
+
+    k_axial = E * A / L
+    k_torsion = G * J / L
+    k_v_12 = 12.0 * E * Iz / L3
+    k_v_6 = 6.0 * E * Iz / L2
+    k_v_4 = 4.0 * E * Iz / L
+    k_v_2 = 2.0 * E * Iz / L
+
+    k_w_12 = 12.0 * E * Iy / L3
+    k_w_6 = 6.0 * E * Iy / L2
+    k_w_4 = 4.0 * E * Iy / L
+    k_w_2 = 2.0 * E * Iy / L
+
+    K = jnp.zeros((12, 12), dtype=material_params.dtype)
+    K = K.at[0, 0].set(k_axial).at[0, 6].set(-k_axial).at[6, 0].set(-k_axial).at[6, 6].set(k_axial)
+    K = K.at[3, 3].set(k_torsion).at[3, 9].set(-k_torsion).at[9, 3].set(-k_torsion).at[9, 9].set(k_torsion)
+
+    K = K.at[1, 1].set(k_v_12).at[1, 5].set(k_v_6).at[1, 7].set(-k_v_12).at[1, 11].set(k_v_6)
+    K = K.at[5, 1].set(k_v_6).at[5, 5].set(k_v_4).at[5, 7].set(-k_v_6).at[5, 11].set(k_v_2)
+    K = K.at[7, 1].set(-k_v_12).at[7, 5].set(-k_v_6).at[7, 7].set(k_v_12).at[7, 11].set(-k_v_6)
+    K = K.at[11, 1].set(k_v_6).at[11, 5].set(k_v_2).at[11, 7].set(-k_v_6).at[11, 11].set(k_v_4)
+
+    K = K.at[2, 2].set(k_w_12).at[2, 4].set(-k_w_6).at[2, 8].set(-k_w_12).at[2, 10].set(-k_w_6)
+    K = K.at[4, 2].set(-k_w_6).at[4, 4].set(k_w_4).at[4, 8].set(k_w_6).at[4, 10].set(k_w_2)
+    K = K.at[8, 2].set(-k_w_12).at[8, 4].set(k_w_6).at[8, 8].set(k_w_12).at[8, 10].set(k_w_6)
+    K = K.at[10, 2].set(-k_w_6).at[10, 4].set(k_w_2).at[10, 8].set(k_w_6).at[10, 10].set(k_w_4)
+    return K
+
+
+def beam_quadrature_local_bending_force(
+    material_params: jnp.ndarray,
+    L: float | jnp.ndarray,
+    d_loc: jnp.ndarray,
+    constitutive_model: jax.tree_util.Partial | None = None,
+) -> jnp.ndarray:
+    """
+    Computes local internal forces for bending (v, w) and torsion (phi)
+    using 2-point Gauss numerical quadrature over [0, 1].
+
+    Parameters
+    ----------
+    material_params : material parameters [E, G, A, Iy, Iz, J], shape (6,)
+    L : beam element length
+    d_loc : local incremental displacement vector (12,)
+    constitutive_model : optional constitutive model
+
+    Returns
+    -------
+    f_loc_b : 12-element local internal force vector (bending and torsion only)
+    """
+    E = material_params[BeamMaterialParams.E]
+    G = material_params[BeamMaterialParams.G]
+    Iy = material_params[BeamMaterialParams.I_Y]
+    Iz = material_params[BeamMaterialParams.I_Z]
+    J = material_params[BeamMaterialParams.J]
+
+    L2 = L * L
+    D_diag = jnp.array([E * Iz, E * Iy, G * J], dtype=material_params.dtype)
+
+    inv_sqrt3 = 1.0 / jnp.sqrt(3.0)
+    xi_q = jnp.array([0.5 - 0.5 * inv_sqrt3, 0.5 + 0.5 * inv_sqrt3], dtype=material_params.dtype)
+    w_q = jnp.array([0.5, 0.5], dtype=material_params.dtype)
+
+    def quad_point_f(xi, w):
+        H1_pp = -6.0 + 12.0 * xi
+        H2_pp = -4.0 + 6.0 * xi
+        H3_pp = 6.0 - 12.0 * xi
+        H4_pp = -2.0 + 6.0 * xi
+
+        B0 = jnp.array([0.0, H1_pp / L2, 0.0, 0.0, 0.0, H2_pp / L, 0.0, H3_pp / L2, 0.0, 0.0, 0.0, H4_pp / L], dtype=material_params.dtype)
+        B1 = jnp.array([0.0, 0.0, H1_pp / L2, 0.0, -H2_pp / L, 0.0, 0.0, 0.0, H3_pp / L2, 0.0, -H4_pp / L, 0.0], dtype=material_params.dtype)
+        B2 = jnp.array([0.0, 0.0, 0.0, -1.0 / L, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0 / L, 0.0, 0.0], dtype=material_params.dtype)
+        B = jnp.stack([B0, B1, B2], axis=0)
+
+        e = B @ d_loc
+        s = D_diag * e
+        return w * L * (B.T @ s)
+
+    f_loc_b = jnp.sum(jax.vmap(quad_point_f)(xi_q, w_q), axis=0)
+    return f_loc_b
+
+
+@jax.tree_util.Partial
+@jax.jit
+def elastic_beam(strain_4: jnp.ndarray, material_params: jnp.ndarray):
+    """
+    A constitutive relation for a 3D Euler-Bernoulli linear elastic beam with torsion.
+
+    Parameters
+    ----------
+    strain_4 : generalized strain vector [eps_axial, kappa_z, kappa_y, twist], ndarray[float, (4,)]
+               where kappa_z = d^2 v / dx^2, kappa_y = d^2 w / dx^2, twist = d phi / dx
+    material_params : material parameters [E, G, A, Iy, Iz, J], ndarray[float, (6,)]
+
+    Returns
+    -------
+    stress_4 : generalized stress vector [N, M_z, M_y, T], ndarray[float, (4,)]
+               where N = EA*eps_axial, M_z = E*Iz*kappa_z, M_y = E*Iy*kappa_y, T = G*J*twist
+    internal_state : empty ndarray (no internal state in constitutive model itself)
+    """
+    E = material_params[BeamMaterialParams.E]
+    G = material_params[BeamMaterialParams.G]
+    A = material_params[BeamMaterialParams.A]
+    Iy = material_params[BeamMaterialParams.I_Y]
+    Iz = material_params[BeamMaterialParams.I_Z]
+    J = material_params[BeamMaterialParams.J]
+
+    D_diag = jnp.array([E * A, E * Iz, E * Iy, G * J], dtype=material_params.dtype)
+    stress_4 = D_diag * strain_4
+    return stress_4, jnp.array([])
+
+
+def _beam_residual_impl(
+    u_nd: jnp.ndarray,
+    x_nd: jnp.ndarray,
+    material_params: jnp.ndarray,
+    internal_state_qi: jnp.ndarray,
+    strain_measure: StrainMeasure | str = StrainMeasure.LINEAR,
+    use_quadrature: bool = True,
+    constitutive_model: jax.tree_util.Partial | None = None,
+):
+    E = material_params[BeamMaterialParams.E]
+    A = material_params[BeamMaterialParams.A]
+
+    # Current and reference geometry
+    x_cur = x_nd + u_nd[:, :3]
+    dx_cur = x_cur[-1, :] - x_cur[0, :]
+    L_cur = jnp.linalg.norm(dx_cur)
+    e1_cur = dx_cur / L_cur
+
+    dx_ref = x_nd[-1, :] - x_nd[0, :]
+    L_ref = jnp.linalg.norm(dx_ref)
+
+    # Local incremental displacements in frozen frame
+    R_loc = compute_frozen_frame_triad(x_nd)
+    u1_loc = R_loc @ u_nd[0, :3]
+    th1_loc = R_loc @ u_nd[0, 3:]
+    u2_loc = R_loc @ u_nd[-1, :3]
+    th2_loc = R_loc @ u_nd[-1, 3:]
+    d_loc = jnp.concatenate([u1_loc, th1_loc, u2_loc, th2_loc])
+
+    # Axial strain tracking along the chord (incremental shallow-arch formulation)
+    eps_inc = (u2_loc[0] - u1_loc[0]) / L_ref
+    eps_pre = internal_state_qi[0, BeamInternalStateSlot.EPS_PRE] if internal_state_qi.size > BeamInternalStateSlot.EPS_PRE else 0.0
+    eps_accum = internal_state_qi[0, BeamInternalStateSlot.EPS_ACCUM] if internal_state_qi.size > BeamInternalStateSlot.EPS_ACCUM else 0.0
+    eps_total = eps_accum + eps_inc
+
+    # Axial force directed along current deformed chord (provides exact geometric tension stiffening)
+    N_axial = E * A * (eps_total + eps_pre)
+    f0_axial_glob = -N_axial * e1_cur
+    f1_axial_glob = +N_axial * e1_cur
+
+    # Bending and torsion reactions
+    if use_quadrature:
+        f_loc_b = beam_quadrature_local_bending_force(material_params, L_ref, d_loc, constitutive_model=constitutive_model)
+    else:
+        K_loc = beam_local_stiffness(material_params, L_ref)
+        K_b = K_loc.at[0, :].set(0.0).at[6, :].set(0.0).at[:, 0].set(0.0).at[:, 6].set(0.0)
+        f_loc_b = K_b @ d_loc
+
+    f1_b_glob = R_loc.T @ f_loc_b[0:3]
+    m1_b_glob = R_loc.T @ f_loc_b[3:6]
+    f2_b_glob = R_loc.T @ f_loc_b[6:9]
+    m2_b_glob = R_loc.T @ f_loc_b[9:12]
+
+    delta_F_b_glob = jnp.concatenate([f1_b_glob, m1_b_glob, f2_b_glob, m2_b_glob])
+    F_prev_b_glob = internal_state_qi[0, BeamInternalStateSlot.GLOBAL_REACTIONS_START:BeamInternalStateSlot.GLOBAL_REACTIONS_END]
+    F_total_b_glob = F_prev_b_glob + delta_F_b_glob
+
+    r0 = jnp.concatenate([f0_axial_glob + F_total_b_glob[0:3], F_total_b_glob[3:6]])
+    r1 = jnp.concatenate([f1_axial_glob + F_total_b_glob[6:9], F_total_b_glob[9:12]])
+    R_nd = jnp.stack([r0, r1], axis=0)
+
+    new_internal_state = internal_state_qi
+    if internal_state_qi.size >= BeamInternalStateSlot.GLOBAL_REACTIONS_END:
+        new_internal_state = new_internal_state.at[..., BeamInternalStateSlot.EPS_ACCUM].set(eps_total)
+        new_internal_state = new_internal_state.at[..., BeamInternalStateSlot.GLOBAL_REACTIONS_START:BeamInternalStateSlot.GLOBAL_REACTIONS_END].set(F_total_b_glob)
+
+    return R_nd, new_internal_state
+
+
+@jax.tree_util.Partial
+@partial(jax.jit, static_argnames=("strain_measure", "use_quadrature"))
+def linear_beam_residual(
+    u_nd: jnp.ndarray,
+    x_nd: jnp.ndarray,
+    dphi_dxi_qnp: jnp.ndarray,
+    W_q: jnp.ndarray,
+    material_params: jnp.ndarray,
+    internal_state_qi: jnp.ndarray,
+    constitutive_model: jax.tree_util.Partial | None = None,
+    strain_measure: StrainMeasure | str = StrainMeasure.LINEAR,
+    use_quadrature: bool = True,
+    contact_stiffness_model: jax.tree_util.Partial | None = None,
+):
+    """
+    Residual function for 3D Euler-Bernoulli beam elements with bending and torsion.
+    Defaults to 2-point Gauss numerical quadrature.
+    """
+    return _beam_residual_impl(
+        u_nd=u_nd,
+        x_nd=x_nd,
+        material_params=material_params,
+        internal_state_qi=internal_state_qi,
+        strain_measure=strain_measure,
+        use_quadrature=use_quadrature,
+        constitutive_model=constitutive_model,
+    )
+
+
+@jax.tree_util.Partial
+@partial(jax.jit, static_argnames=("strain_measure",))
+def linear_beam_stiffness_residual(
+    u_nd: jnp.ndarray,
+    x_nd: jnp.ndarray,
+    dphi_dxi_qnp: jnp.ndarray,
+    W_q: jnp.ndarray,
+    material_params: jnp.ndarray,
+    internal_state_qi: jnp.ndarray,
+    constitutive_model: jax.tree_util.Partial | None = None,
+    strain_measure: StrainMeasure | str = StrainMeasure.LINEAR,
+    contact_stiffness_model: jax.tree_util.Partial | None = None,
+):
+    """
+    Residual function for 3D Euler-Bernoulli beam elements using analytical 12x12 stiffness matrix.
+    Useful for exact cross-checks and linear benchmark verification.
+    """
+    return _beam_residual_impl(
+        u_nd=u_nd,
+        x_nd=x_nd,
+        material_params=material_params,
+        internal_state_qi=internal_state_qi,
+        strain_measure=strain_measure,
+        use_quadrature=False,
+        constitutive_model=constitutive_model,
+    )
+

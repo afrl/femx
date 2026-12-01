@@ -7,7 +7,7 @@ from ..fea import *
 from ..contact import *
 from ..linear_elasticity import *
 from ..profiling import profile_segment, StandardSegment
-from typing import List
+from typing import List, Literal, Callable
 from copy import deepcopy
 
 @dataclass
@@ -15,6 +15,24 @@ class VTMSFiberMaterial:
     id: int
     E: float
     A: float
+    nu: float = 0.3
+    G: float | None = None
+    Iy: float | None = None
+    Iz: float | None = None
+    J: float | None = None
+
+    def __post_init__(self):
+        if self.G is None:
+            self.G = 0.5 * self.E / (1.0 + self.nu)
+        if self.Iy is None or self.Iz is None:
+            r2 = self.A / np.pi
+            I_circ = 0.25 * np.pi * (r2 ** 2)
+            if self.Iy is None:
+                self.Iy = float(I_circ)
+            if self.Iz is None:
+                self.Iz = float(I_circ)
+        if self.J is None:
+            self.J = float(self.Iy + self.Iz)
 
 @dataclass
 class RigidMold:
@@ -39,6 +57,8 @@ def solve_fiber_mechanics_bvp(
     debug_info: DebugInfo | None = None,
     profile_memory: bool = False,
     strain_measure: StrainMeasure | str = StrainMeasure.GREEN_LAGRANGE,
+    element_type: Literal["truss", "beam"] = "truss",
+    step_callback: Callable[[int, np.ndarray, np.ndarray, list], None] | None = None,
 ):
     if debug_info is None:
         debug_info = NULL_DEBUG_INFO
@@ -61,7 +81,9 @@ def solve_fiber_mechanics_bvp(
             quadrature_degree=2,
         )
 
-        n_dofs_per_basis = fabric.points.shape[1]
+        n_dofs_per_basis = 6 if element_type == "beam" else fabric.points.shape[1]
+        constitutive_model = elastic_beam if element_type == "beam" else elastic_truss
+        element_residual_func = linear_beam_residual if element_type == "beam" else linear_truss_residual
 
         print(f"fabric.get_n_elements(): {fabric.get_n_elements()}")
         connectivity_en = np.zeros((fabric.get_n_elements(), 2), dtype=np.uint64)
@@ -74,20 +96,31 @@ def solve_fiber_mechanics_bvp(
                 ]
                 element_index += 1
 
-        material_params = np.zeros((connectivity_en.shape[0], 2), dtype=np.float64)
-        element_index = 0
-        for b_i in range(fabric.get_n_bundles()):
-            mat = materials[fabric.get_material_id(b_i)]
-            params = jnp.array([mat.E, mat.A])
-            for f_i in range(fabric.get_n_fibers_in_bundle(b_i)):
-                for e_i in range(fabric.get_fiber_n_elements(b_i, f_i)):
-                    material_params[element_index] = params
-                    element_index += 1
+        if element_type == "beam":
+            material_params = np.zeros((connectivity_en.shape[0], 6), dtype=np.float64)
+            element_index = 0
+            for b_i in range(fabric.get_n_bundles()):
+                mat = materials[fabric.get_material_id(b_i)]
+                params = jnp.array([mat.E, mat.G, mat.A, mat.Iy, mat.Iz, mat.J])
+                for f_i in range(fabric.get_n_fibers_in_bundle(b_i)):
+                    for e_i in range(fabric.get_fiber_n_elements(b_i, f_i)):
+                        material_params[element_index] = params
+                        element_index += 1
+        else:
+            material_params = np.zeros((connectivity_en.shape[0], 2), dtype=np.float64)
+            element_index = 0
+            for b_i in range(fabric.get_n_bundles()):
+                mat = materials[fabric.get_material_id(b_i)]
+                params = jnp.array([mat.E, mat.A])
+                for f_i in range(fabric.get_n_fibers_in_bundle(b_i)):
+                    for e_i in range(fabric.get_fiber_n_elements(b_i, f_i)):
+                        material_params[element_index] = params
+                        element_index += 1
 
         internal_state = jnp.zeros((
             connectivity_en.shape[0],
             get_quadrature(fe_type=fe_type)[0].shape[0],
-            2
+            14 if element_type == "beam" else 2,
         ))
         if pre_strain is not None:
             if isinstance(pre_strain, (int, float, np.number)):
@@ -112,7 +145,7 @@ def solve_fiber_mechanics_bvp(
                 fe_type            = fe_type,
                 n_dofs_per_basis   = n_dofs_per_basis,
                 connectivity_en    = connectivity_en,
-                constitutive_model = elastic_truss,
+                constitutive_model = constitutive_model,
                 material_params    = jnp.array(material_params),
                 internal_state     = jnp.array(internal_state),
                 strain_measure     = strain_measure,
@@ -138,13 +171,24 @@ def solve_fiber_mechanics_bvp(
             point_diameters = np.concatenate([point_diameters, np.full((rigid_mold.points.shape[0],),rigid_mold.point_diameter)])
 
             point_fiber_ids = np.concatenate([point_fiber_ids,rigid_mold.point_ids])
-            element_batches+= [
+            mold_params = (
+                jnp.array([materials[0].E, materials[0].G, materials[0].A, materials[0].Iy, materials[0].Iz, materials[0].J])
+                if element_type == "beam"
+                else jnp.array([materials[0].E, materials[0].A])
+            )
+            mold_internal_state = jnp.zeros((
+                rigid_mold.connections.shape[0],
+                get_quadrature(fe_type=fe_type)[0].shape[0],
+                14 if element_type == "beam" else 2,
+            ))
+            element_batches += [
                 ElementBatch(
                     fe_type=fe_type,
                     n_dofs_per_basis=n_dofs_per_basis,
                     connectivity_en=rigid_mold.connections + fabric.points.shape[0],
-                    constitutive_model=elastic_truss,
-                    material_params=jnp.array([materials[0].E,materials[0].A]),
+                    constitutive_model=constitutive_model,
+                    material_params=jnp.tile(mold_params, (rigid_mold.connections.shape[0], 1)),
+                    internal_state=mold_internal_state,
                     strain_measure=strain_measure,
                 )
             ]
@@ -206,6 +250,14 @@ def solve_fiber_mechanics_bvp(
                 "1": "accumulated axial strain carried between pseudo-time steps",
             },
         },
+        "elastic_beam": {
+            "shape": "(n_elements, n_quadrature_points, 14)",
+            "slots": {
+                "0": "eps_pre",
+                "1": "accumulated axial strain carried between pseudo-time steps",
+                "2..13": "accumulated local internal force vector (12 DOFs)",
+            },
+        },
     }
 
     if filename_base is not None:
@@ -249,7 +301,7 @@ def solve_fiber_mechanics_bvp(
                 f"exactly pseudotime_iters={pseudotime_iters} entries."
             )
 
-    u_total = vertices_vd*0
+    u_total = np.zeros((vertices_vd.shape[0], n_dofs_per_basis), dtype=np.float64)
     preprocessed_bvp = None
     for i in range(pseudotime_iters):
         print(f"\n \n   pseudo-timestep i = {i+1}\n \n")
@@ -270,7 +322,7 @@ def solve_fiber_mechanics_bvp(
             if preprocessed_bvp is None:
                 with profile_segment(StandardSegment.CONTACT_SEARCH, step_index=i):
                     preprocessed_bvp = preprocess_bvp_initial(
-                        element_residual_func=linear_truss_residual,
+                        element_residual_func=element_residual_func,
                         vertices_vd=vertices_vd,
                         u_0_g=None,
                         element_batches=element_batches,
@@ -303,7 +355,7 @@ def solve_fiber_mechanics_bvp(
         else:
             with profile_segment(StandardSegment.NONLINEAR_SOLVE, step_index=i):
                 du_truss, residual_truss, element_batches_truss = solve_bvp(
-                    element_residual_func=linear_truss_residual,
+                    element_residual_func=element_residual_func,
                     vertices_vd=vertices_vd,
                     # u_0_g=None if i==0 else u_truss,
                     u_0_g = None,
@@ -318,9 +370,13 @@ def solve_fiber_mechanics_bvp(
         for b_i in range(len(element_batches)):
             element_batches[b_i] = element_batches_truss[b_i]
 
-        du_truss_vd = np.array(du_truss.reshape((-1,vertices_vd.shape[1])))
-        vertices_vd = vertices_vd + du_truss_vd
+        du_truss_vd = np.array(du_truss.reshape((-1, n_dofs_per_basis)))
+        vertices_vd = vertices_vd + du_truss_vd[:, :vertices_vd.shape[1]]
         u_total = u_total + du_truss_vd
+
+        if step_callback is not None:
+            step_callback(i, vertices_vd, u_total, element_batches)
+
         debug_info.begin_stage(
             time_step=i+1,
             nonlinear_solve=0,
@@ -343,13 +399,11 @@ def solve_fiber_mechanics_bvp(
             debug_info.output(
                 DebugOutputQuantities.NODE_RESIDUAL,
                 "residual",
-                residual_truss.reshape((-1,fabric.points.shape[1]))
+                residual_truss.reshape((-1, n_dofs_per_basis))
             )
 
-        # u_truss = u_truss.reshape((-1,fabric.points.shape[1]))
-        print(f"\nmax(||u||) = {np.linalg.norm(du_truss_vd,axis=1).max()}\n")
-        print(f"\nmax(||u_t||) = {np.linalg.norm(u_total,axis=1).max()}\n")
-        # fabric.points = fabric.points + np.array(u_truss)
+        print(f"\nmax(||u||) = {np.linalg.norm(du_truss_vd[:, :vertices_vd.shape[1]], axis=1).max()}\n")
+        print(f"\nmax(||u_t||) = {np.linalg.norm(u_total[:, :vertices_vd.shape[1]], axis=1).max()}\n")
 
         if filename_base is not None:
             with profile_segment(StandardSegment.POST_PROCESS, step_index=i):
@@ -365,7 +419,7 @@ def solve_fiber_mechanics_bvp(
                     filename = get_output(filename = f"{filename_base}_wireframe_{i+1}.vtk"),
                     contact_params = contact_output_params,
                 )
-        if jnp.isnan(du_truss).any() or jnp.isinf(du_truss).any() or np.linalg.norm(du_truss_vd,axis=1).max()>blow_up_threshold:
+        if jnp.isnan(du_truss).any() or jnp.isinf(du_truss).any() or np.linalg.norm(du_truss_vd[:, :vertices_vd.shape[1]], axis=1).max()>blow_up_threshold:
             raise RuntimeError(f"Nonlinear solve diverged: displacement magnitude exceeded threshold ({blow_up_threshold})")
 
     if filename_base is not None:
