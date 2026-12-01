@@ -42,6 +42,14 @@ def solve_fiber_mechanics_bvp(
 ):
     if debug_info is None:
         debug_info = NULL_DEBUG_INFO
+    else:
+        populate_debug_attributes(
+            debug_info=debug_info,
+            fabric=fabric,
+            solver_options=solver_options,
+            contact_options=contact_options,
+            strain_measure=strain_measure,
+        )
 
     with profile_segment(StandardSegment.IO_SETUP):
         fe_type = FiniteElementType(
@@ -158,8 +166,8 @@ def solve_fiber_mechanics_bvp(
             fixed_capacity_backend = contact_backend in (
                 ContactBackend.NEWTON_WARP,
                 ContactBackend.CUPYX_KDTREE,
-                ContactBackend.JAX_HASH,
-                ContactBackend.JZTREE,
+                # ContactBackend.JAX_HASH,
+                # ContactBackend.JZTREE,
             )
             contact_output_params = {
                 'self_adjacency_block': contact_options.self_adjacency_block,

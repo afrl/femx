@@ -14,7 +14,7 @@ from fe_jax.helper import read_fabric
 
 @pytest.mark.skipif(not NEWTON_WARP_AVAILABLE, reason="Newton/Warp not installed")
 def test_warp_rod_contact_basic():
-    fabric = read_fabric("experiments/initial_single_fiber/initial_single_fiber.fab")
+    fabric = read_fabric("experiments/benchmarks/initial_single_fiber/initial_single_fiber.fab")
     capacity = 15000
     ctx = build_warp_rod_contact_context(fabric, rigid_contact_max=capacity)
 
@@ -44,7 +44,7 @@ def test_warp_rod_contact_basic():
 
 @pytest.mark.skipif(not NEWTON_WARP_AVAILABLE, reason="Newton/Warp not installed")
 def test_warp_rod_contact_displacement():
-    fabric = read_fabric("experiments/initial_single_fiber/initial_single_fiber.fab")
+    fabric = read_fabric("experiments/benchmarks/initial_single_fiber/initial_single_fiber.fab")
     ctx = build_warp_rod_contact_context(fabric, rigid_contact_max=1000)
 
     # Separate points far away so no contacts occur

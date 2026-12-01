@@ -1,7 +1,6 @@
 import argparse
 from datetime import datetime
 import os
-from copy import deepcopy
 import matplotlib.pyplot as plt
 import numpy as np
 import scipy as sp
@@ -9,16 +8,13 @@ import scipy as sp
 from fe_jax.helper import *
 from fe_jax.profiling import SegmentProfiler
 
-
-CONTACT_MODELS = {
-    "tanh": elastic_contact_truss_tanh,
-    "quadratic": elastic_contact_truss_piecewise_quadratic,
-    "piecewise_quadratic": elastic_contact_truss_piecewise_quadratic,
-    "piecewise_linear": elastic_contact_truss_piecewise_linear,
-    "exponential": elastic_contact_truss_exponential,
-    "constant": elastic_contact_truss_constant,
-    "linear": elastic_contact_truss_linear,
-}
+from experiments.common import (
+    pin_fiber_ends,
+    create_bc_schedule,
+    resolve_contact_model,
+    resolve_strain_measure,
+    CONTACT_MODELS,
+)
 
 DEFAULT_CYLINDER_POINTS = np.array([
     [5.000000000, 0.860000000,  2.000000000],
@@ -30,35 +26,6 @@ DEFAULT_CYLINDER_POINTS = np.array([
 ])
 
 
-def _resolve_contact_model(contact_input: jax.tree_util.Partial | str):
-    if isinstance(contact_input, str):
-        key = contact_input.lower().strip()
-        if key not in CONTACT_MODELS:
-            raise ValueError(
-                f"Unknown contact model '{contact_input}'. Available choices: {list(CONTACT_MODELS.keys())}"
-            )
-        return CONTACT_MODELS[key], key
-
-    # Extract name from Partial
-    model = contact_input
-    name = "custom"
-    if hasattr(model, "args") and len(model.args) > 0:
-        arg0 = model.args[0]
-        if hasattr(arg0, "func"):
-            name = arg0.func.__name__.lstrip("_").replace("contact_stiffness_", "")
-        elif hasattr(arg0, "__name__"):
-            name = arg0.__name__.lstrip("_").replace("contact_stiffness_", "")
-    elif hasattr(model, "__name__"):
-        name = model.__name__.lstrip("_")
-    return model, name
-
-
-def _resolve_strain_measure(strain_input: StrainMeasure | str):
-    strain_measure = StrainMeasure.from_value(strain_input)
-    strain_name = strain_measure.name.lower()
-    return strain_measure, strain_name
-
-
 def make_boundary_conditions(
     fabric,
     old_fibers_n: int,
@@ -66,16 +33,8 @@ def make_boundary_conditions(
     fabric_n: int,
     pin_y: float,
 ):
-    bcs = []
-
     # Fix both ends of original bundle fibers.
-    for i in fabric.fiber_offsets[:old_fibers_n]:
-        for c in range(3):
-            bcs.append(DirichletBC(index=i, component=c, value=0.0, bc_type=BCType.NODE))
-
-    for i in fabric.fiber_offsets[1:old_fibers_n + 1]:
-        for c in range(3):
-            bcs.append(DirichletBC(index=i - 1, component=c, value=0.0, bc_type=BCType.NODE))
+    bcs = pin_fiber_ends(fabric, fiber_ids=list(range(old_fibers_n)))
 
     # Prescribe pin/cylinder nodes.
     for i in range(old_points_n, fabric_n):
@@ -95,32 +54,22 @@ def make_bc_schedule(
     dir_step: float,
     schedule: list[str] | tuple[str, ...] = ("LOAD",),
 ):
-    dyn_bcs = []
-    labels = []
-
-    for k in range(1, n_load_steps + 1):
-        pin_y = dir_step
-
-        for stage in schedule:
-            stage = stage.upper()
-            if stage not in ("LOAD", "RELAX"):
-                raise ValueError(f"Unknown schedule stage: {stage}")
-
-            dyn_bcs.append(make_boundary_conditions(
-                fabric=fabric,
-                old_fibers_n=old_fibers_n,
-                old_points_n=old_points_n,
-                fabric_n=fabric_n,
-                pin_y=pin_y,
-            ))
-            labels.append((stage, k))
-
-    return dyn_bcs, labels
+    return create_bc_schedule(
+        bc_builder_fn=lambda _: make_boundary_conditions(
+            fabric=fabric,
+            old_fibers_n=old_fibers_n,
+            old_points_n=old_points_n,
+            fabric_n=fabric_n,
+            pin_y=dir_step,
+        ),
+        parameter_steps=list(range(1, n_load_steps + 1)),
+        stages=schedule,
+    )
 
 
 def run_mold(
     fabric: VTMSBundle | VTMSFabric | None = None,
-    fabric_path: str = "experiments/sandboxes/rigidmold/pin_and_bundle.bdb",
+    fabric_path: str = "experiments/benchmarks/rigidmold/pin_and_bundle.bdb",
     contact_model: jax.tree_util.Partial | str = elastic_contact_truss_piecewise_quadratic,
     contact_params: ContactParams | None = None,
     strain_measure: StrainMeasure | str = StrainMeasure.GREEN_LAGRANGE,
@@ -145,8 +94,8 @@ def run_mold(
     if fabric is None:
         fabric = read_fib(fabric_path)
 
-    contact_fn, contact_name = _resolve_contact_model(contact_model)
-    strain_enum, strain_name = _resolve_strain_measure(strain_measure)
+    contact_fn, contact_name = resolve_contact_model(contact_model)
+    strain_enum, strain_name = resolve_strain_measure(strain_measure)
 
     if cylinder_points is None:
         cylinder_points = DEFAULT_CYLINDER_POINTS
@@ -199,13 +148,6 @@ def run_mold(
             contact_search_alpha=2.0,
             contact_backend=ContactBackend.AUTO,
         )
-
-    if not isinstance(debug_info, NullDebugInfo):
-        debug_info.file.attrs['contact_stiffness_model'] = contact_name
-        debug_info.file.attrs['contact_D_stiffness_to_E_ratio'] = contact_params.D_stiffness_to_E_ratio
-        debug_info.file.attrs['contact_M_to_D_ratio'] = contact_params.M_to_D_ratio
-        debug_info.file.attrs['contact_M_stiffness_to_E_ratio'] = contact_params.M_stiffness_to_E_ratio
-        debug_info.file.attrs['contact_self_adjacency_block'] = contact_params.self_adjacency_block
 
     dyn_bcs, stage_labels = make_bc_schedule(
         fabric=fabric,

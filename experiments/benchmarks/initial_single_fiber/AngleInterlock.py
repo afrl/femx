@@ -1,7 +1,6 @@
 import argparse
 from datetime import datetime
 import os
-from copy import deepcopy
 import matplotlib.pyplot as plt
 import numpy as np
 import scipy as sp
@@ -9,115 +8,30 @@ import scipy as sp
 from fe_jax.helper import *
 from fe_jax.profiling import SegmentProfiler
 
-
-CONTACT_MODELS = {
-    "tanh": elastic_contact_truss_tanh,
-    "quadratic": elastic_contact_truss_piecewise_quadratic,
-    "piecewise_quadratic": elastic_contact_truss_piecewise_quadratic,
-    "piecewise_linear": elastic_contact_truss_piecewise_linear,
-    "exponential": elastic_contact_truss_exponential,
-    "constant": elastic_contact_truss_constant,
-    "linear": elastic_contact_truss_linear,
-}
-
-
-def _resolve_contact_model(contact_input: jax.tree_util.Partial | str):
-    if isinstance(contact_input, str):
-        key = contact_input.lower().strip()
-        if key not in CONTACT_MODELS:
-            raise ValueError(
-                f"Unknown contact model '{contact_input}'. Available choices: {list(CONTACT_MODELS.keys())}"
-            )
-        return CONTACT_MODELS[key], key
-
-    # Extract name from Partial
-    model = contact_input
-    name = "custom"
-    if hasattr(model, "args") and len(model.args) > 0:
-        arg0 = model.args[0]
-        if hasattr(arg0, "func"):
-            name = arg0.func.__name__.lstrip("_").replace("contact_stiffness_", "")
-        elif hasattr(arg0, "__name__"):
-            name = arg0.__name__.lstrip("_").replace("contact_stiffness_", "")
-    elif hasattr(model, "__name__"):
-        name = model.__name__.lstrip("_")
-    return model, name
-
-
-def _resolve_strain_measure(strain_input: StrainMeasure | str):
-    strain_measure = StrainMeasure.from_value(strain_input)
-    strain_name = strain_measure.name.lower()
-    return strain_measure, strain_name
-
-
-def build_custom_hex(R, d, center=(0, 0), rotation=0):
-    def horizontal_centers(n, d):
-        if not n % 2:
-            hc = [(i + 1 / 2) * d for i in range(n // 2)]
-            hc = [-i for i in reversed(hc)] + hc
-        else:
-            hc = [(i + 1) * d for i in range(n // 2)]
-            hc = [-i for i in reversed(hc)] + [0] + hc
-        return hc
-
-    H = np.vstack(
-        [
-            np.vstack([[hc, d * i * (np.sqrt(3) / 2)] for hc in horizontal_centers(r, d)])
-            for i, r in enumerate(R)
-        ]
-    )
-    # rotate
-    R_mat = np.array([[np.cos(rotation), -np.sin(rotation)], [np.sin(rotation), np.cos(rotation)]])
-    H = np.matmul(R_mat, H.T).T
-    # recenter
-    H = H - np.mean(H, axis=0) + np.array(center)
-    return H
-
-
-def make_boundary_conditions(fabric):
-    bcs = []
-
-    # Fix both ends of original bundle fibers.
-    for i in fabric.fiber_offsets[:-1]:
-        for c in range(3):
-            bcs.append(DirichletBC(index=i, component=c, value=0.0, bc_type=BCType.NODE))
-
-    for i in fabric.fiber_offsets[1:]:
-        for c in range(3):
-            bcs.append(DirichletBC(index=i - 1, component=c, value=0.0, bc_type=BCType.NODE))
-
-    return bcs
+from experiments.common import (
+    pin_fiber_ends,
+    create_bc_schedule,
+    resolve_contact_model,
+    resolve_strain_measure,
+    CONTACT_MODELS,
+)
 
 
 def make_bc_schedule(
     fabric,
-    old_fibers_n: int,
-    old_points_n: int,
-    fabric_n: int,
     n_load_steps: int,
-    dir_step: float,
     schedule: list[str] | tuple[str, ...] = ("LOAD", "RELAX"),
 ):
-    dyn_bcs = []
-    labels = []
-
-    for k in range(1, n_load_steps + 1):
-        pin_y = k * dir_step
-
-        for stage in schedule:
-            stage = stage.upper()
-            if stage not in ("LOAD", "RELAX"):
-                raise ValueError(f"Unknown schedule stage: {stage}")
-
-            dyn_bcs.append(make_boundary_conditions(fabric=fabric))
-            labels.append((stage, k))
-
-    return dyn_bcs, labels
+    return create_bc_schedule(
+        bc_builder_fn=lambda _: pin_fiber_ends(fabric),
+        parameter_steps=list(range(1, n_load_steps + 1)),
+        stages=schedule,
+    )
 
 
 def run_tension(
     fabric: VTMSBundle | VTMSFabric | None = None,
-    fabric_path: str = "experiments/initial_single_fiber/initial_single_fiber.fab",
+    fabric_path: str = "experiments/benchmarks/initial_single_fiber/initial_single_fiber.fab",
     contact_model: jax.tree_util.Partial | str = elastic_contact_truss_tanh,
     contact_params: ContactParams | None = None,
     strain_measure: StrainMeasure | str = StrainMeasure.LINEAR,
@@ -139,8 +53,8 @@ def run_tension(
     if fabric is None:
         fabric = read_fabric(fabric_path)
 
-    contact_fn, contact_name = _resolve_contact_model(contact_model)
-    strain_enum, strain_name = _resolve_strain_measure(strain_measure)
+    contact_fn, contact_name = resolve_contact_model(contact_model)
+    strain_enum, strain_name = resolve_strain_measure(strain_measure)
 
     fabric = refine_fabric(fabric, dX=0.25)
     fabric = refine_tow(fabric, [2, 3, 2])
@@ -159,19 +73,12 @@ def run_tension(
             contact_search_alpha=2.0,
         )
 
-    if not isinstance(debug_info, NullDebugInfo):
-        debug_info.file.attrs['contact_stiffness_model'] = contact_name
-        debug_info.file.attrs['contact_D_stiffness_to_E_ratio'] = contact_params.D_stiffness_to_E_ratio
-        debug_info.file.attrs['contact_M_to_D_ratio'] = contact_params.M_to_D_ratio
-        debug_info.file.attrs['contact_M_stiffness_to_E_ratio'] = contact_params.M_stiffness_to_E_ratio
-        debug_info.file.attrs['contact_self_adjacency_block'] = contact_params.self_adjacency_block
-
     if pre_strain is None:
         pre_strain = 0.141373887 * np.linspace(0, 35, pseudoT + 1)[1:]
         pre_strain = np.asarray([[ps]*3 for ps in pre_strain]).flatten()
         pseudoT = pseudoT*3
 
-    dyn_bcs = [make_boundary_conditions(fabric)] * pseudoT
+    dyn_bcs = [pin_fiber_ends(fabric)] * pseudoT
     print('dynamic boundary conditions generated!')
 
     E = 0.5
@@ -207,7 +114,7 @@ def run_tension(
                 linear_solve_type=linear_solve_type,
                 nonlinear_max_iter=nonlinear_max_iter,
                 linear_max_iter=linear_max_iter,
-                max_backtracks=20,
+                max_backtracks=6,
                 max_linear_displacement=min(dx, fabric.diameters.min()) / 1,
             ),
             plot_convergence=False,

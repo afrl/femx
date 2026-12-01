@@ -1,98 +1,9 @@
-from fe_jax.helper import *
 import matplotlib.pyplot as plt
 import numpy as np
-# jax.config.update("jax_disable_jit", True)
+from fe_jax.helper import *
+from experiments.common.generators import create_fiber_bundle
+from experiments.common.bcs import pin_fiber_ends, apply_point_load
 
-
-def make_single_fiber(
-    n_elements: int, x0: tuple, xN: tuple, fiber_id: int, cell_shift: int
-):
-    points = np.vstack(
-        (
-            np.linspace(x0[0], xN[0], n_elements + 1),
-            np.linspace(x0[1], xN[1], n_elements + 1),
-            np.linspace(x0[2], xN[2], n_elements + 1),
-        )
-    ).T
-    cells = np.array(
-        [[i + cell_shift, i + cell_shift + 1] for i in range(len(points) - 1)],
-        dtype=np.uint64,
-    )
-    fiber_ids = np.array([[fiber_id]] * len(points))
-    cell_ids = np.array([[fiber_id]] * len(cells))
-    return points, cells, fiber_ids, cell_ids
-
-
-def make_bundle(n_elements: list[int], X0: list[tuple], XN: list[tuple],NeumannForce):
-    point_blocks = []
-    cell_blocks = []
-    point_id_blocks = []
-    cell_id_blocks = []
-
-    bcs = []
-
-    vertex_offset = 0
-
-    for fiber_id, (n_el, x0, xN) in enumerate(zip(n_elements, X0, XN)):
-        points_i, cells_i, point_ids_i, cell_ids_i = make_single_fiber(
-            n_elements=n_el,
-            x0=x0,
-            xN=xN,
-            fiber_id=fiber_id,
-            cell_shift=vertex_offset,
-        )
-
-        point_blocks.append(points_i)
-        cell_blocks.append(cells_i)
-        point_id_blocks.append(point_ids_i)
-        cell_id_blocks.append(cell_ids_i)
-        bcs += [
-            DirichletBC(bc_type=BCType.NODE, component=c, index=i, value=0.0)
-            for c in (0, 1, 2)
-            for i in (vertex_offset + 0, vertex_offset + n_el)
-        ]
-        bcs += [
-            NeumannBC(
-                bc_type=BCType.NODE,
-                component=0,
-                index=vertex_offset + int(n_el / 2) + s,
-                value=NeumannForce,
-            )
-            for s in (-1, 0, 1)
-        ]
-
-        vertex_offset += points_i.shape[0]
-
-    points = np.vstack(point_blocks)
-    cells = np.vstack(cell_blocks)
-    point_ids = np.vstack(point_id_blocks).reshape(-1)
-    cell_ids = np.vstack(cell_id_blocks).reshape(-1)
-
-    fiber_offsets = np.concatenate(
-        [
-            [0],
-            np.cumsum([b.shape[0] for b in point_blocks])
-        ]
-    )
-    # fiber_offsets = np.cumsum([b.shape[0] for b in point_blocks])
-    bundle = VTMSBundle(
-        name="test",
-        n_fibers=len(n_elements),
-        material_id=np.array([0]),
-        diameter=np.array([0.1]),
-        points=points,
-        fiber_offsets=fiber_offsets,
-        # bundle_offsets=np.array([0, fiber_offsets.shape[0]]),
-    )
-    fabric = VTMSFabric(
-        name="test",
-        material_ids=np.array([0]),
-        diameters=np.array([0.1]),
-        points=points,
-        fiber_offsets=fiber_offsets,
-        bundle_offsets=np.array([0, fiber_offsets.shape[0]-1]),
-    )
-    return fabric,bcs
 
 def run_threeFiberTow(
     n_elements: list[int],
@@ -103,7 +14,11 @@ def run_threeFiberTow(
     filename_base: str | None = None,
 ):
     """ """
-    fabric, bcs = make_bundle(n_elements=n_elements, X0=X0, XN=XN,NeumannForce=NeumannForce)
+    fabric = create_fiber_bundle(n_elements=n_elements, X0=X0, XN=XN)
+    bcs = [
+        *pin_fiber_ends(fabric, components=(0, 1, 2)),
+        *apply_point_load(fabric, value=NeumannForce, component=0, node_fraction=0.5, span=3),
+    ]
     write_vtk(fabric,get_output(filename="contact/threeFiberTow_pre.vtk"))
 
     d = np.linalg.norm(fabric.points[None,:,:]-fabric.points[:,None,:],axis=-1)

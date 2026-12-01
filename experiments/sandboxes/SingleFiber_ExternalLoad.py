@@ -7,6 +7,11 @@ from copy import deepcopy
 # jax.config.update("jax_disable_jit", True)
 import jax.extend
 from experiments.common.generators import create_fiber_bundle
+from experiments.common.bcs import (
+    pin_fiber_ends,
+    apply_integrated_line_load,
+    create_bc_schedule,
+)
 
 if __name__ == '__main__':
     print(jax.extend.backend.get_backend().platform)
@@ -15,68 +20,29 @@ def make_boundary_conditions(
     fabric,
     maximum_Neumann_force: float,
 ):
-    bcs = []
+    f_n = lambda z: maximum_Neumann_force * (np.exp(-(4 * z) ** 2) - np.exp(-16)) / (1 - np.exp(-16))
+    return [
+        *pin_fiber_ends(fabric, components=(0, 1, 2)),
+        *apply_integrated_line_load(
+            fabric=fabric,
+            force_func=f_n,
+            fiber_ids=0,
+            component=1,
+            axis_coord_index=2,
+        ),
+    ]
 
-    f_n = lambda z,nf : nf*(np.exp(-(4*z)**2) - np.exp(-16))/(1-np.exp(-16))
-    f = lambda z: f_n(z,maximum_Neumann_force)
-
-    # Fix both ends of original bundle fibers.
-    for i in fabric.fiber_offsets[:-1]:
-        for c in range(3):
-            bcs.append(DirichletBC(index=i, component=c, value=0.0, bc_type=BCType.NODE))
-
-    for i in fabric.fiber_offsets[1:]:
-        for c in range(3):
-            bcs.append(DirichletBC(index=i - 1, component=c, value=0.0, bc_type=BCType.NODE))
-
-    # Apply Neumann force.
-    # for nf in NeumannForce:
-    #     temp_bcs =deepcopy(bcs)
-    #     temp_bcs += [
-    #         NeumannBC(
-    #             bc_type   = BCType.NODE,
-    #             component = 1,
-    #             index     = fabric.fiber_offsets[nf_fiber] + i + 1,
-    #             value     = -f_n(z,nf),
-    #         )
-    #         for i,z in enumerate(fabric.points[fabric.fiber_offsets[nf_fiber]+1:fabric.fiber_offsets[nf_fiber+1]-1,2])
-    #     ]
-    for i in fabric.fiber_offsets[:-1]:
-        start = fabric.fiber_offsets[i]
-        final = fabric.fiber_offsets[i+1]
-        for i in range(start+1,final-1):
-            z = fabric.points[i-1:i+2,2]
-            force = (z[-1]-z[0])/6*(f(z[0]) + 4*f(z[1]) + f(z[2]))
-            bcs.append(NeumannBC(index=i, component=1, value=force, bc_type=BCType.NODE))
-
-        # midpoint_index=int((fabric.fiber_offsets[i] + fabric.fiber_offsets[i+1])/2)
-        # for s in (-1,0,1):
-        #     bcs.append(NeumannBC(index=midpoint_index+s, component=1, value=maximum_Neumann_force, bc_type=BCType.NODE))
-
-    return bcs
 
 def make_bc_schedule(
     fabric,
     neumann_loads: list | np.ndarray,
     schedule: list[str] | tuple[str, ...] = ("LOAD",),
 ):
-    dyn_bcs = []
-    labels = []
-
-    for k,nf in enumerate(neumann_loads):
-
-        for stage in schedule:
-            stage = stage.upper()
-            if stage not in ("LOAD", "RELAX"):
-                raise ValueError(f"Unknown schedule stage: {stage}")
-
-            dyn_bcs.append(make_boundary_conditions(
-                fabric=fabric,
-                maximum_Neumann_force=nf
-            ))
-            labels.append((stage, k))
-
-    return dyn_bcs, labels
+    return create_bc_schedule(
+        bc_builder_fn=lambda nf: make_boundary_conditions(fabric, nf),
+        parameter_steps=neumann_loads,
+        stages=schedule,
+    )
 
 def run_singleFiber(
     n_elements: list[int],

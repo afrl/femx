@@ -9,7 +9,7 @@ import json
 import os
 import re
 from pathlib import Path
-
+from experiments.common import CONTACT_MODELS
 
 KNOWN_STRAINS = {
     "green_lagrange",
@@ -18,15 +18,7 @@ KNOWN_STRAINS = {
     "logarithmic",
 }
 
-KNOWN_CONTACTS = {
-    "tanh",
-    "quadratic",
-    "piecewise_quadratic",
-    "piecewise_linear",
-    "exponential",
-    "constant",
-    "linear",
-}
+KNOWN_CONTACTS = set(CONTACT_MODELS.keys())
 
 
 def is_19tow_file(fpath: Path, data: dict | None = None) -> bool:

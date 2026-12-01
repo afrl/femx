@@ -7,7 +7,10 @@ import numpy as np
 try:
     import newton
     import warp as wp
-except ImportError as exc:
+    wp.init()
+    if wp.is_cuda_available():
+        wp.get_cuda_device().get_cuda_compile_arch()
+except Exception as exc:
     newton = None
     wp = None
     _NEWTON_WARP_IMPORT_ERROR = exc

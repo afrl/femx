@@ -10,7 +10,7 @@ def run_2D_triangle(
     contact_params: ContactParams,
     force: float,
     fiber_offsets: List = [0,1,5],
-    debug_info: DebugInfo | NullDebugInfo = NullDebugInfo
+    debug_info: DebugInfo | NullDebugInfo = NULL_DEBUG_INFO
 ):
     """ """
     fiber_offsets = np.array(fiber_offsets)
@@ -51,18 +51,7 @@ def run_2D_triangle(
     )
 
     if not isinstance(debug_info, NullDebugInfo):
-        debug_info.file.attrs['contact_stiffness_model']        = contact_params.contact_stiffness_model.__name__
-        debug_info.file.attrs['contact_D_stiffness_to_E_ratio'] = contact_params.D_stiffness_to_E_ratio
-        debug_info.file.attrs['contact_search_radius']          = contact_params.contact_search_radius
-        debug_info.file.attrs['contact_M_to_D_ratio']           = contact_params.M_to_D_ratio
-        debug_info.file.attrs['contact_M_stiffness_to_E_ratio'] = contact_params.M_stiffness_to_E_ratio
-        debug_info.file.attrs['contact_self_adjacency_block']   = contact_params.self_adjacency_block
-        debug_info.file.attrs['external_load_Fx_Fy']            = (0,-force)
-        debug_info.file.attrs['solver_linear_solve_type']       = solver_options.linear_solve_type.name
-        debug_info.file.attrs['solver_nonlinear_max_iter']      = solver_options.nonlinear_max_iter
-        debug_info.file.attrs['solver_linear_max_iter']         = solver_options.linear_max_iter
-        debug_info.file.attrs['solver_max_linear_displacement'] = solver_options.max_linear_displacement
-        debug_info.file.attrs['points']                         = fabric.points
+        populate_debug_attributes(debug_info, extra_attrs={"external_load_Fx_Fy": (0, -force)})
     E = 1e9
     A = np.pi*(0.1/2)**2
     u, _, _ = solve_fiber_mechanics_bvp(
@@ -86,25 +75,22 @@ def run_2D_triangle(
 
 args = {
     'contact_params': ContactParams(
-        self_adjacency_block    = 2,
-        contact_stiffness_model = __contact_stiffness_exponential,
-        D_stiffness_to_E_ratio  = 100,
-        contact_search_radius   = 1.5,
-        M_to_D_ratio            = 1.1,
-        M_stiffness_to_E_ratio  = 1.0/100.0
+        self_adjacency_block=2,
+        contact_constitutive_model=elastic_contact_truss_exponential,
+        D_stiffness_to_E_ratio=100,
+        contact_search_alpha=1.5,
+        M_to_D_ratio=1.1,
+        C_to_D_ratio=1.0,
+        M_stiffness_to_E_ratio=1.0 / 100.0,
     ),
-    'pseudoT':1,
-    'filename_base':None,
-    # 'debug_info':NULL_DEBUG_INFO,
-    'debug_info':make_debug_info(
-        flags = [
-            (DebugOutputQuantities.NODE_SOLUTION,DebugOutputStage.NONLINEAR_SOLVE),
-            (DebugOutputQuantities.NODE_RESIDUAL,DebugOutputStage.NONLINEAR_SOLVE),
-            (DebugOutputQuantities.ELEMENT_RESIDUAL,DebugOutputStage.NONLINEAR_SOLVE),
-        ],
-        filename = 'contact/twoD_triangle.h5'
-    )
+    'pseudoT': 1,
+    'filename_base': None,
+    'force': 1e4,
+    'debug_info': NULL_DEBUG_INFO,
 }
+
+if __name__ == "__main__":
+    run_2D_triangle(**args)
 
 def plot_nodes(filename, framerate = 5, nl_max = 10000):
     from matplotlib.patches import Circle
