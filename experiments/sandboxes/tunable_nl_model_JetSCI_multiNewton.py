@@ -1,4 +1,4 @@
-"""Nonlinear continuation from boundary temperature 80 to 100, with fixed materials."""
+"""JetSCI LGMRES/ILU continuation through shared boundary-temperature stages."""
 import sys, os
 sys.path.append(os.path.dirname(os.path.realpath(__file__)) + "/../../src")
 
@@ -10,6 +10,9 @@ from jetsci.conversions.vec_func_conversions import assign_petsc_vec_from_jax
 import jax.numpy as jnp
 import meshio
 import time
+from multinewton_comparison_settings import (
+    COMMON_TOLERANCES, DETAILED_DIAGNOSTICS, TEMPERATURES,
+)
 
 outputVTU = False
 
@@ -123,7 +126,7 @@ if __name__=="__main__":
             linear_max_iter=5000,
             linear_precond_type=PreconditionerType.JACOBI,
             gmres_solve_method="incremental",
-            linear_diagnostics=True,
+            linear_diagnostics=DETAILED_DIAGNOSTICS,
         ),
     )
     print("Final residual norm:", float(jnp.linalg.norm(residual)))
@@ -152,9 +155,11 @@ if __name__=="__main__":
     # Keep both material conductivities fixed. Only change the right-boundary
     # temperature; the second stage starts from the nonlinear 80 solution.
 
-    start = time.time()
-
-    for boundary_temperature in (25.0,50.0,75.0,100.0):
+    print("JetSCI LGMRES/ILU settings:", COMMON_TOLERANCES,
+          "temperatures:", TEMPERATURES, "diagnostics:", DETAILED_DIAGNOSTICS, flush=True)
+    total_solve_seconds = 0.0
+    for boundary_temperature in TEMPERATURES:
+        stage_start = time.perf_counter()
         bcs = (
             [DirichletBC(bc_type=BCType.NODE, index=i, component=0, value=0.0)
              for i in left_points]
@@ -176,10 +181,7 @@ if __name__=="__main__":
             nonlinear_solver_type=jetsci.NonlinearSolverType.PETSC_SNES,
             linear_solver_type=jetsci.LinearSolverType.PETSC_LGMRES,
             linear_preconditioner_type=jetsci.PreconditionerType.PETSC_ILU,
-            nonlinear_max_iter=500, 
-            linear_relative_tol=1e-10,
-            nonlinear_absolute_tol=1e-6,
-            linear_max_iter=20000,
+            **COMMON_TOLERANCES,
         )
         try:
             phi = ebc.material_params
@@ -210,6 +212,9 @@ if __name__=="__main__":
                 for batch, state in zip(element_batches, internal_states, strict=True)
             ]
             jax.block_until_ready((u, residual, internal_states))
+            jax.effects_barrier()
+            stage_seconds = time.perf_counter() - stage_start
+            total_solve_seconds += stage_seconds
             solver, _ = jetsci.petsc_snes.solver_lifecycle.get_petsc_solver_objects_from_key(
                 options.solver_key
             )
@@ -225,6 +230,15 @@ if __name__=="__main__":
             print("KSP tolerances:", ksp.getTolerances(), flush=True)
             print("Nonlinear solution finite:", bool(jnp.isfinite(u).all()), flush=True)
             print("Nonlinear solution range:", float(u.min()), float(u.max()), flush=True)
+            initial_norm = float(jnp.linalg.norm(residual_fn(phi, u_initial)))
+            final_norm = float(jnp.linalg.norm(residual))
+            bound = max(options.nonlinear_absolute_tol,
+                        options.nonlinear_relative_tol * initial_norm)
+            accepted = bool(jnp.isfinite(u).all()) and np.isfinite(final_norm) and final_norm <= bound
+            print("Nonlinear residual bound:", bound, "accepted:", accepted, flush=True)
+            print(f"JetSCI LGMRES/ILU stage {boundary_temperature:g}: {stage_seconds:.6f} s", flush=True)
+            if not accepted:
+                raise RuntimeError("JetSCI stage failed the common residual/finite-solution check; reject runtime comparison.")
             if reason <= 0:
                 ksp.view()
                 raise RuntimeError(f"Nonlinear JetSci solve failed: SNES reason {reason}. See KSP diagnostics above.")
@@ -238,5 +252,6 @@ if __name__=="__main__":
             # Write output
             mesh.point_data["u"] = np.array(u)
             mesh.write(f"test_tunable_nl_model_JetSCI_multiNewton_nonlinear_{boundary_temperature:g}.vtk")
-    runtime = time.time() - start
-    print("Took",runtime,"seconds")
+    print("Took", total_solve_seconds, "seconds across", len(TEMPERATURES), "stages")
+    print("First-call timings include compilation, preprocessing and blocked solves; "
+          "validation, output and final solver destruction are excluded.")

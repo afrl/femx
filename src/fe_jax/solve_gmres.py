@@ -15,19 +15,25 @@ from jax._src.scipy.sparse.linalg import (
 
 
 def gmres_true_residual(A, b, x0=None, *, tol=1e-5, atol=0.0,
-                        restart=20, maxiter=None, M=None, solve_method="batched"):
+                        restart=20, maxiter=None, M=None, solve_method="batched",
+                        progress_callback=None, progress_every=25):
     """Match JAX GMRES's left-preconditioned solve, but test ||b-Ax||.
 
     maxiter counts restart cycles, as in JAX. Status: 0 means true residual
     accepted, 1 means finite but not converged, -1 means nonfinite output.
     The inner kernel retains JAX's preconditioned tolerance calculation.
     Transpose preconditioning follows JAX's existing convention (same M).
+    Optional diagnostic callback receives (event, cycles, true_norm, pc_norm,
+    true_bound, inner_pc_bound). Events are 0=start, 1=progress, 2=finish.
+    Cycle counts are not inner Arnoldi iteration counts.
     """
     kernels = {"batched": _gmres_batched, "incremental": _gmres_incremental}
     if solve_method not in kernels:
         raise ValueError("Expected solve_method='batched' or 'incremental'; no fallback is used.")
     if restart < 1 or (maxiter is not None and maxiter < 1):
         raise ValueError("restart and maxiter must be positive; maxiter counts restart cycles.")
+    if not isinstance(progress_every, int) or progress_every < 1:
+        raise ValueError("progress_every must be a positive integer restart-cycle interval.")
     operator = _normalize_matvec(A)
     precondition = (lambda x: x) if M is None else _normalize_matvec(M)
     if x0 is None:
@@ -52,6 +58,9 @@ def gmres_true_residual(A, b, x0=None, *, tol=1e-5, atol=0.0,
         ptol = _norm(precondition(rhs)) * jnp.minimum(1., bound / denominator)
         r = subtract(rhs, active_operator(x0))
         unit, pc_norm = _safe_normalize(precondition(r))
+        if progress_callback is not None:
+            jax.debug.callback(progress_callback, 0, 0, _norm(r), pc_norm,
+                               bound, ptol, ordered=True)
 
         def condition(carry):
             _, count, _, _, true_norm = carry
@@ -63,11 +72,20 @@ def gmres_true_residual(A, b, x0=None, *, tol=1e-5, atol=0.0,
                 active_operator, rhs, x, unit, pc_norm, ptol, restart, precondition,
             )
             true_norm = _norm(subtract(rhs, active_operator(x)))
+            if progress_callback is not None:
+                def report(_):
+                    jax.debug.callback(progress_callback, 1, count + 1,
+                                       true_norm, pc_norm, bound, ptol, ordered=True)
+                jax.lax.cond(((count + 1) == 1) | ((count + 1) % progress_every == 0),
+                             report, lambda _: None, operand=None)
             return x, count + 1, unit, pc_norm, true_norm
 
-        result, *_ = jax.lax.while_loop(
+        result, cycles, _, final_pc_norm, final_true_norm = jax.lax.while_loop(
             condition, step, (x0, 0, unit, pc_norm, _norm(r)),
         )
+        if progress_callback is not None:
+            jax.debug.callback(progress_callback, 2, cycles, final_true_norm,
+                               final_pc_norm, bound, ptol, ordered=True)
         return result
 
     x = jax.lax.custom_linear_solve(operator, b, solve=solve, transpose_solve=solve)

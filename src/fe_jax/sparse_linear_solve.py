@@ -857,6 +857,7 @@ _OBJECT_STORE = {}
 _NEXT_ID = 0
 _RESOURCE_GROUPS = {}
 _NEXT_RESOURCE_GROUP = 0
+_FORWARD_REPLACE_GROUPS = set()
 
 
 def __store_object(obj, resource_owner=-1):
@@ -877,8 +878,8 @@ def __retrieve_object(uid):
     return _OBJECT_STORE[int(uid)]
 
 
-def _release_resource_group(owner):
-    """Release only this forward solve's factors, after device work finishes."""
+def _clear_resource_group_handles(owner):
+    """Release this owner's factors after completing their device work."""
     handles = _RESOURCE_GROUPS[owner]
     # Buffer callbacks may submit CuPy work on a separate stream. Complete it
     # before dropping factor ownership; never clear unrelated objects/pools.
@@ -888,21 +889,33 @@ def _release_resource_group(owner):
             cp.cuda.runtime.deviceSynchronize()
     for handle in handles:
         del _OBJECT_STORE[handle]
+    handles.clear()
+
+
+def _release_resource_group(owner):
+    """Release only this forward solve's factors, after device work finishes."""
+    _clear_resource_group_handles(owner)
     del _RESOURCE_GROUPS[owner]
+    _FORWARD_REPLACE_GROUPS.discard(owner)
 
 
 @contextmanager
-def cupy_factor_scope():
+def cupy_factor_scope(*, retain_latest=False):
     """Own factors for a complete eager invocation of a compiled solve/JVP.
 
     Pass the yielded owner as a dynamic operand. All primal/tangent outputs
     must be blocked inside this scope; do not return a deferred AD pullback
     that can reference these factors after scope exit.
+    retain_latest=True is only for sequential forward Newton solves: release
+    the previous factorization before building the next one. Never use this
+    option for AD, batched/interleaved solves, or saved factor handles.
     """
     global _NEXT_RESOURCE_GROUP
     owner = _NEXT_RESOURCE_GROUP
     _NEXT_RESOURCE_GROUP += 1
     _RESOURCE_GROUPS[owner] = set()
+    if retain_latest:
+        _FORWARD_REPLACE_GROUPS.add(owner)
     try:
         yield jnp.asarray(owner, dtype=jnp.int64)
     finally:
@@ -1181,6 +1194,8 @@ if CUPY_AVAILABLE:
         )
 
     def __cupy_spilu_init_impl(A: jsparse.CSR, resource_owner, *, diagnostics=False, complete_setup=False):
+        if int(resource_owner) in _FORWARD_REPLACE_GROUPS:
+            _clear_resource_group_handles(int(resource_owner))
         if diagnostics:
             free, total = cp.cuda.runtime.memGetInfo()
             print("BVP_CUPY_ILU_SETUP_BEGIN", {

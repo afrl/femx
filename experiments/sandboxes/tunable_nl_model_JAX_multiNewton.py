@@ -1,4 +1,4 @@
-"""JAX nonlinear continuation from boundary temperature 80 to 100, with fixed materials."""
+"""JAX GMRES/ILU continuation through shared boundary-temperature stages."""
 import sys, os
 sys.path.append(os.path.dirname(os.path.realpath(__file__)) + "/../../src")
 
@@ -8,6 +8,10 @@ import jax
 import jax.numpy as jnp
 import meshio
 import time
+from fe_jax.sparse_linear_solve import cupy_factor_scope
+from multinewton_comparison_settings import (
+    COMMON_TOLERANCES, DETAILED_DIAGNOSTICS, JAX_GMRES_RESTART, TEMPERATURES,
+)
 
 outputVTU = False
 
@@ -121,7 +125,7 @@ if __name__=="__main__":
             linear_max_iter=5000,
             linear_precond_type=PreconditionerType.JACOBI,
             gmres_solve_method="incremental",
-            linear_diagnostics=True,
+            linear_diagnostics=DETAILED_DIAGNOSTICS,
         ),
     )
     print("Final residual norm:", float(jnp.linalg.norm(residual)))
@@ -149,8 +153,15 @@ if __name__=="__main__":
 
     # Keep both material conductivities fixed. Only change the right-boundary
     # temperature; the second stage starts from the nonlinear 80 solution.
-    start = time.time()
-    for boundary_temperature in (25.0,50.0, 75.0,100.0):
+    if DETAILED_DIAGNOSTICS:
+        from multinewton_runtime_diagnostics import install_runtime_diagnostics
+        start_diagnostics_stage = install_runtime_diagnostics()
+    print("JAX GMRES/CuPy ILU settings:", COMMON_TOLERANCES,
+          "restart:", JAX_GMRES_RESTART, "temperatures:", TEMPERATURES,
+          "diagnostics:", DETAILED_DIAGNOSTICS, flush=True)
+    total_solve_seconds = 0.0
+    for boundary_temperature in TEMPERATURES:
+        stage_start = time.perf_counter()
         bcs = (
             [DirichletBC(bc_type=BCType.NODE, index=i, component=0, value=0.0)
              for i in left_points]
@@ -167,26 +178,37 @@ if __name__=="__main__":
         options = SolverOptions(
             linear_solve_type=LinearSolverType.GMRES_JAX_SCIPY_CSR,
             linear_precond_type=PreconditionerType.ILU_CUPY,
-            nonlinear_max_iter=500, nonlinear_relative_tol=1e-10,
-            nonlinear_absolute_tol=3e-9, linear_relative_tol=1e-12,
-            linear_absolute_tol=1e-10, linear_max_iter=5000,
+            **COMMON_TOLERANCES,
+            gmres_solve_method="incremental",
+            gmres_restart=JAX_GMRES_RESTART,
+            gmres_stopping_test="true_residual",
+            ilu_synchronize=True,
+            linear_diagnostics=DETAILED_DIAGNOSTICS,
         )
+        if DETAILED_DIAGNOSTICS:
+            start_diagnostics_stage(boundary_temperature, options)
         inner_solve = jax.jit(
             solve_nonlinear_step,
             static_argnames=["solver_options", "jacobian_nnz"],
         )
         jax.block_until_ready((u_initial, ebc))
 
-        u, internal_states, residual, relative_error, info = inner_solve(
-            element_residual_func=element_residual, ebc=ebc,
-            assembly_map_b=maps, jacobian_nnz=nnz, u_0_g=u_initial,
-            constraints=constraints, solver_options=options, f_ext=force,
-        )
-        element_batches = [
-            batch.replace(internal_state=state)
-            for batch, state in zip(element_batches, internal_states, strict=True)
-        ]
-        jax.block_until_ready((u, residual, internal_states))
+        # Forward-only: no derivative or later step may retain an older factor.
+        with cupy_factor_scope(retain_latest=True) as resource_owner:
+            u, internal_states, residual, relative_error, info = inner_solve(
+                element_residual_func=element_residual, ebc=ebc,
+                assembly_map_b=maps, jacobian_nnz=nnz, u_0_g=u_initial,
+                constraints=constraints, solver_options=options, f_ext=force,
+                resource_owner=resource_owner,
+            )
+            element_batches = [
+                batch.replace(internal_state=state)
+                for batch, state in zip(element_batches, internal_states, strict=True)
+            ]
+            jax.block_until_ready((u, residual, internal_states, relative_error, info))
+            jax.effects_barrier()
+            stage_seconds = time.perf_counter() - stage_start
+        total_solve_seconds += stage_seconds
 
         residual_norm = float(jnp.linalg.norm(residual))
         relative_norm = float(relative_error)
@@ -201,6 +223,7 @@ if __name__=="__main__":
         print("Nonlinear solution finite:", finite, flush=True)
         print("Nonlinear solution range:", float(u.min()), float(u.max()), flush=True)
         print("Nonlinear converged:", converged, flush=True)
+        print(f"JAX GMRES/ILU stage {boundary_temperature:g}: {stage_seconds:.6f} s", flush=True)
         if not converged:
             raise RuntimeError(f"JAX nonlinear stage at {boundary_temperature} did not converge; refusing to continue or compare its runtime.")
         
@@ -209,5 +232,7 @@ if __name__=="__main__":
             # Write output
             mesh.point_data["u"] = np.array(u)
             mesh.write(f"test_tunable_nl_model_JAX_80_to_100_nonlinear_{boundary_temperature:g}.vtk")
-    runtime = time.time() - start
-    print("Took", runtime, "seconds")
+    print("Took", total_solve_seconds, "seconds across", len(TEMPERATURES), "stages")
+    print("First-call timings include compilation, preprocessing and blocked solves; "
+          "validation, output and final factor cleanup are excluded. "
+          "Runs with detailed diagnostics enabled are not benchmark timings.")
