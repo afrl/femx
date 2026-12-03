@@ -51,6 +51,7 @@ def solve_fiber_mechanics_bvp(
     plot_convergence: bool = False,
     blow_up_threshold: float = jnp.inf,
     filename_base: str | None = None,
+    write_wireframe: bool = False,
     rigid_mold: RigidMold | None = None,
     pre_strain: float | list | None = None,
     contact_options: ContactParams | None = None,
@@ -278,12 +279,13 @@ def solve_fiber_mechanics_bvp(
         )
 
         write_vtk(fabric,get_output(filename=f"{filename_base}_0.vtk"))
-        write_fabric_mold_contact(
-            fabric = fabric,
-            mold = rigid_mold,
-            filename = get_output(filename = f"{filename_base}_wireframe_0.vtk"),
-            contact_params = contact_output_params,
-        )
+        if write_wireframe:
+            write_fabric_mold_contact(
+                fabric = fabric,
+                mold = rigid_mold,
+                filename = get_output(filename = f"{filename_base}_wireframe_0.vtk"),
+                contact_params = contact_output_params,
+            )
 
     # Normalize boundary_conditions to a per-step schedule.
     # Static input: [bc1, bc2, ...] -> [[bc1, bc2, ...], ..., [bc1, bc2, ...]]
@@ -413,12 +415,13 @@ def solve_fiber_mechanics_bvp(
                 if rigid_mold is not None:
                     temp_mold.points = vertices_vd[mold_slice].copy()
                 write_vtk(temp_fab,get_output(filename=f"{filename_base}_{i+1}.vtk"))
-                write_fabric_mold_contact(
-                    fabric = temp_fab,
-                    mold = temp_mold,
-                    filename = get_output(filename = f"{filename_base}_wireframe_{i+1}.vtk"),
-                    contact_params = contact_output_params,
-                )
+                if write_wireframe:
+                    write_fabric_mold_contact(
+                        fabric = temp_fab,
+                        mold = temp_mold,
+                        filename = get_output(filename = f"{filename_base}_wireframe_{i+1}.vtk"),
+                        contact_params = contact_output_params,
+                    )
         if jnp.isnan(du_truss).any() or jnp.isinf(du_truss).any() or np.linalg.norm(du_truss_vd[:, :vertices_vd.shape[1]], axis=1).max()>blow_up_threshold:
             raise RuntimeError(f"Nonlinear solve diverged: displacement magnitude exceeded threshold ({blow_up_threshold})")
 

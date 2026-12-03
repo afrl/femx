@@ -1,4 +1,5 @@
 from dataclasses import dataclass
+import shutil
 
 from fe_jax.helper import *
 import matplotlib.pyplot as plt
@@ -6,7 +7,7 @@ import numpy as np
 
 plt.rcParams.update(
     {
-        "text.usetex":True,
+        "text.usetex": bool(shutil.which("latex")),
         # "font.family":"serif",
         # "font.sans-serif":["Helvetica"],
         # 'font.size':10,
@@ -18,11 +19,11 @@ plt.rcParams.update(
 )
 
 DEFAULT_CONTACT_STIFFNESS_MODELS = (
-    (linear_elasticity.__contact_stiffness_piecewise_linear, "piecewise linear"),
-    (linear_elasticity.__contact_stiffness_piecewise_quadratic, "piecewise quadratic"),
-    (linear_elasticity.__contact_stiffness_exponential, "exponential"),
-    (linear_elasticity.__contact_stiffness_tanh, "tanh"),
-    # (linear_elasticity.__contact_stiffness_linear, "linear"),
+    (constitutive.__contact_stiffness_piecewise_linear, "piecewise linear"),
+    (constitutive.__contact_stiffness_piecewise_quadratic, "piecewise quadratic"),
+    (constitutive.__contact_stiffness_exponential, "exponential"),
+    (constitutive.__contact_stiffness_tanh, "tanh"),
+    # (constitutive.__contact_stiffness_linear, "linear"),
 )
 
 
@@ -39,6 +40,7 @@ class ContactStiffnessPlotValues:
     contact_E_c: float
     contact_E_min: float
     contact_material_params: np.ndarray
+    total_radius: float = 0.0
 
 
 def contact_stiffness_plot_values(
@@ -57,7 +59,9 @@ def contact_stiffness_plot_values(
             "M_to_D_ratio must be greater than C_to_D_ratio."
         )
 
-    physical_contact = radius1 + radius2
+    total_radius = radius1 + radius2
+    d_contact = 2 * min(radius1, radius2)
+    physical_contact = 0.0
     contact_E_c = contact_options.D_stiffness_to_E_ratio * E
     contact_E_min = contact_options.M_stiffness_to_E_ratio * E
 
@@ -67,9 +71,9 @@ def contact_stiffness_plot_values(
         radius1=radius1,
         radius2=radius2,
         physical_contact=physical_contact,
-        hard_contact=contact_options.C_to_D_ratio * physical_contact,
-        ramp_up_distance=contact_options.M_to_D_ratio * physical_contact,
-        search_radius=contact_options.contact_search_alpha * physical_contact,
+        hard_contact=d_contact * (contact_options.C_to_D_ratio - 1),
+        ramp_up_distance=d_contact * (contact_options.M_to_D_ratio - 1),
+        search_radius=total_radius * (contact_options.contact_search_alpha - 1),
         contact_E_c=contact_E_c,
         contact_E_min=contact_E_min,
         contact_material_params=np.array([
@@ -82,6 +86,7 @@ def contact_stiffness_plot_values(
             contact_options.contact_search_alpha,
             contact_E_min,
         ]),
+        total_radius=total_radius,
     )
 
 
@@ -135,9 +140,11 @@ def style_plot(
     ylim = ax.get_ylim()
 
     if show_physical_contact:
-        ax.axvspan(0, values.physical_contact, color='gray', alpha=0.3, zorder=0)
+        total_radius = getattr(values, "total_radius", None) or (values.radius1 + values.radius2)
+        span_left = min(xlim[0], -total_radius)
+        ax.axvspan(span_left, values.physical_contact, color='gray', alpha=0.3, zorder=0)
         if label_physical_contact:
-            label_x0 = max(xlim[0], 0)
+            label_x0 = max(xlim[0], span_left)
             label_x1 = min(xlim[1], values.physical_contact)
             if label_x1 > label_x0:
                 ax.text(
@@ -226,7 +233,8 @@ def plot_contact_stiffness_model(
         radius2=radius2,
     )
     if xlim is None:
-        xlim = (0, values.search_radius)
+        total_radius = getattr(values, "total_radius", None) or (values.radius1 + values.radius2)
+        xlim = (-total_radius, values.search_radius)
 
     d = np.linspace(xlim[0], xlim[1], n_points)
     for model, label in _normalize_models(models):
@@ -281,9 +289,10 @@ def plot_contact_stiffness_model_summary(
         radius2=radius2,
         models=models,
     )
+    total_radius = getattr(values, "total_radius", None) or (values.radius1 + values.radius2)
     plot_contact_stiffness_model(
         ax=ax["top"],
-        xlim=(0, values.search_radius),
+        xlim=(-total_radius, values.search_radius),
         ylim=(0, 2 * values.contact_E_c),
         show_legend=True,
         show_physical_contact=True,
@@ -293,7 +302,7 @@ def plot_contact_stiffness_model_summary(
     )
     plot_contact_stiffness_model(
         ax=ax["bottom_left"],
-        xlim=(0, values.ramp_up_distance),
+        xlim=(-total_radius, values.ramp_up_distance),
         ylim=(0, values.contact_E_c + values.contact_E_min),
         show_physical_contact=True,
         label_physical_contact=True,
@@ -323,4 +332,5 @@ contact_params=ContactParams(
 if __name__ == "__main__":
     fig, ax = plot_contact_stiffness_model_summary(contact_params)
     plt.savefig('docs/contact_stffness_models.pdf')
+    plt.savefig('docs/contact_stffness_models.png')
     plt.show()

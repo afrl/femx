@@ -32,10 +32,11 @@ def __contact_stiffness_piecewise_linear(
 ) -> float:
     E_c= material_params_m[..., params.CONTACT_E_C_PARAM] # stiffness at physical contact 
     total_radius =  material_params_m[..., params.CONTACT_RADIUS_0_PARAM] + material_params_m[..., params.CONTACT_RADIUS_1_PARAM]
+    d_contact = 2*jnp.minimum(material_params_m[..., params.CONTACT_RADIUS_0_PARAM], material_params_m[..., params.CONTACT_RADIUS_1_PARAM])
 
-    ramp_up_distance      = total_radius*material_params_m[...,params.CONTACT_M_TO_D_PARAM]
-    hard_contact_distance = total_radius*material_params_m[...,params.CONTACT_C_TO_D_PARAM]
-    search_radius         = total_radius*material_params_m[..., params.CONTACT_SEARCH_ALPHA_PARAM] # search_radius
+    ramp_up_distance      = d_contact*(material_params_m[...,params.CONTACT_M_TO_D_PARAM]-1)
+    hard_contact_distance = d_contact*(material_params_m[...,params.CONTACT_C_TO_D_PARAM]-1)
+    search_radius         = total_radius*(material_params_m[..., params.CONTACT_SEARCH_ALPHA_PARAM]-1) # search_radius
 
     E_min = material_params_m[...,params.CONTACT_E_MIN_PARAM]
 
@@ -57,10 +58,13 @@ def __contact_stiffness_piecewise_quadratic(
 ) -> float:
     E_c= material_params_m[..., params.CONTACT_E_C_PARAM] # stiffness at physical contact 
     total_radius =  material_params_m[..., params.CONTACT_RADIUS_0_PARAM] + material_params_m[..., params.CONTACT_RADIUS_1_PARAM]
+    d_contact = 2*jnp.minimum(material_params_m[..., params.CONTACT_RADIUS_0_PARAM], material_params_m[..., params.CONTACT_RADIUS_1_PARAM])
 
-    ramp_up_distance      = total_radius*material_params_m[..., params.CONTACT_M_TO_D_PARAM]
-    hard_contact_distance = total_radius*material_params_m[..., params.CONTACT_C_TO_D_PARAM]
-    search_radius         = total_radius*material_params_m[..., params.CONTACT_SEARCH_ALPHA_PARAM] # search_radius
+    ramp_up_distance      = d_contact*(material_params_m[..., params.CONTACT_M_TO_D_PARAM]-1)
+    hard_contact_distance = d_contact*(material_params_m[..., params.CONTACT_C_TO_D_PARAM]-1)
+    # ramp_up_distance      = total_radius*(material_params_m[..., params.CONTACT_M_TO_D_PARAM]-1)
+    # hard_contact_distance = total_radius*(material_params_m[..., params.CONTACT_C_TO_D_PARAM]-1)
+    search_radius         = total_radius*(material_params_m[..., params.CONTACT_SEARCH_ALPHA_PARAM]-1) # search_radius
 
     E_min = material_params_m[..., params.CONTACT_E_MIN_PARAM]
 
@@ -87,9 +91,12 @@ def __contact_stiffness_exponential(
 ) -> float:
     E_c= material_params_m[..., params.CONTACT_E_C_PARAM] # stiffness at physical contact
     total_radius = material_params_m[..., params.CONTACT_RADIUS_0_PARAM] + material_params_m[..., params.CONTACT_RADIUS_1_PARAM]
+    d_contact = 2*jnp.minimum(material_params_m[..., params.CONTACT_RADIUS_0_PARAM], material_params_m[..., params.CONTACT_RADIUS_1_PARAM])
 
-    ramp_up_distance      = total_radius*material_params_m[..., params.CONTACT_M_TO_D_PARAM]
-    hard_contact_distance = total_radius*material_params_m[..., params.CONTACT_C_TO_D_PARAM]
+    ramp_up_distance      = d_contact*(material_params_m[..., params.CONTACT_M_TO_D_PARAM]-1)
+    hard_contact_distance = d_contact*(material_params_m[..., params.CONTACT_C_TO_D_PARAM]-1)
+    # ramp_up_distance      = total_radius*material_params_m[..., params.CONTACT_M_TO_D_PARAM]
+    # hard_contact_distance = total_radius*material_params_m[..., params.CONTACT_C_TO_D_PARAM]
 
     E_min = material_params_m[..., params.CONTACT_E_MIN_PARAM]
 
@@ -105,9 +112,12 @@ def __contact_stiffness_tanh(
 ) -> float:
     E_c= material_params_m[..., params.CONTACT_E_C_PARAM] # stiffness at physical contact
     total_radius = material_params_m[..., params.CONTACT_RADIUS_0_PARAM] + material_params_m[..., params.CONTACT_RADIUS_1_PARAM]
+    d_contact = 2*jnp.minimum(material_params_m[..., params.CONTACT_RADIUS_0_PARAM], material_params_m[..., params.CONTACT_RADIUS_1_PARAM])
 
-    ramp_up_distance      = total_radius*material_params_m[..., params.CONTACT_M_TO_D_PARAM]
-    hard_contact_distance = total_radius*material_params_m[..., params.CONTACT_C_TO_D_PARAM]
+    ramp_up_distance      = d_contact*(material_params_m[..., params.CONTACT_M_TO_D_PARAM]-1)
+    hard_contact_distance = d_contact*(material_params_m[..., params.CONTACT_C_TO_D_PARAM]-1)
+    # ramp_up_distance      = total_radius*material_params_m[..., params.CONTACT_M_TO_D_PARAM]
+    # hard_contact_distance = total_radius*material_params_m[..., params.CONTACT_C_TO_D_PARAM]
 
     E_min = material_params_m[..., params.CONTACT_E_MIN_PARAM]
 
@@ -166,19 +176,27 @@ def __elastic_contact_truss_kernel(
     # eps_a = jnp.einsum("i,ij,j->", l_d, eps_dd, l_d)
 
     total_radius =  material_params_m[..., params.CONTACT_RADIUS_0_PARAM] + material_params_m[..., params.CONTACT_RADIUS_1_PARAM]
+    d_contact = 2.0*jnp.minimum(material_params_m[..., params.CONTACT_RADIUS_0_PARAM], material_params_m[..., params.CONTACT_RADIUS_1_PARAM])
     search_radius         = total_radius*material_params_m[..., params.CONTACT_SEARCH_ALPHA_PARAM] # search_radius
-    ramp_up_distance      = total_radius*material_params_m[...,params.CONTACT_M_TO_D_PARAM]
+    # ramp_up_distance      = total_radius*material_params_m[...,params.CONTACT_M_TO_D_PARAM]
+    g_ref = jnp.maximum(
+        search_radius,
+        # ramp_up_distance,
+        L_ref_state_safe, #distance at first contact
+    ) - total_radius
     L_ref = jnp.maximum(
         search_radius,
         # ramp_up_distance,
         L_ref_state_safe, #distance at first contact
     )
+    g_cur = L_cur_state - total_radius
     # eps_a = (L_ref - jnp.linalg.norm(dx_d))/L_ref
     # eps_a = jnp.maximum(0,L_ref - jnp.linalg.norm(dx_d))
     # eps_a = jnp.minimum(0,jnp.linalg.norm(dx_d) - L_ref)/L_ref #unilateral compression
     eps_a = (L_cur_state - L_ref)/L_ref # bilateral
+    # eps_a = (g_cur - g_ref)/(2*d_contact) # bilateral, but g_ref is such that it should be the case that g_cur<g_ref always (or stiffness is negligible)
 
-    stress_dd = contact_stiffness_model(L_cur_state_safe,material_params_m)*A*eps_a*P_dd
+    stress_dd = contact_stiffness_model(g_cur, material_params_m)*A*eps_a*P_dd
     stress_dd = jnp.where(active > 0.0, stress_dd, jnp.zeros_like(stress_dd))
 
     # jax.debug.print(
