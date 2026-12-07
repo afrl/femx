@@ -16,7 +16,7 @@ def test_microscale_bvp():
     # initialise_tracking()
 
     # Read in the mesh
-    mesh = meshio.read(get_mesh("microscale_2D_r0.vtk"))
+    mesh = meshio.read("microscale_2D_r0.vtk")
     points = np.array(mesh.points, dtype=np.float32)[:, 0:2]
     cells = np.array(mesh.cells[0].data, dtype=np.uint64)
     mesh.cell_data["DomainIDs"][0] = np.array(
@@ -201,4 +201,5 @@ def test_microscale_bvp():
     mesh.point_data["u"] = u.reshape((points.shape[0], U))
     mesh.write(get_output("test_microscale_bvp_out.vtk"))
 
-test_microscale_bvp()
+if __name__ == "__main__":
+    test_microscale_bvp()
