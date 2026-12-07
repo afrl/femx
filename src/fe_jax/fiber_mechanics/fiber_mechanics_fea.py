@@ -34,12 +34,20 @@ class VTMSFiberMaterial:
         if self.J is None:
             self.J = float(self.Iy + self.Iz)
 
+    def to_element_params(self, element_type: str = "truss") -> jnp.ndarray:
+        if element_type == "beam":
+            return jnp.array([self.E, self.G, self.A, self.Iy, self.Iz, self.J])
+        elif element_type == "truss":
+            return jnp.array([self.E, self.A])
+        raise ValueError(f"Unsupported element_type '{element_type}'. Expected 'truss' or 'beam'.")
+
 @dataclass
 class RigidMold:
     points: np.ndarray
     connections: np.ndarray
     point_ids: np.ndarray | None = None
     point_diameter: float = 0.0 # "cloud" diameter around the points for identifying contact, 0 indicates the points are surface points. 
+    material_id: int = 1
 
 
 def solve_fiber_mechanics_bvp(
@@ -97,27 +105,17 @@ def solve_fiber_mechanics_bvp(
                 ]
                 element_index += 1
 
-        if element_type == "beam":
-            material_params = np.zeros((connectivity_en.shape[0], 6), dtype=np.float64)
-            element_index = 0
-            for b_i in range(fabric.get_n_bundles()):
-                mat = materials[fabric.get_material_id(b_i)]
-                params = jnp.array([mat.E, mat.G, mat.A, mat.Iy, mat.Iz, mat.J])
-                for f_i in range(fabric.get_n_fibers_in_bundle(b_i)):
-                    for e_i in range(fabric.get_fiber_n_elements(b_i, f_i)):
-                        material_params[element_index] = params
-                        element_index += 1
-        else:
-            material_params = np.zeros((connectivity_en.shape[0], 2), dtype=np.float64)
-            element_index = 0
-            for b_i in range(fabric.get_n_bundles()):
-                mat = materials[fabric.get_material_id(b_i)]
-                params = jnp.array([mat.E, mat.A])
-                for f_i in range(fabric.get_n_fibers_in_bundle(b_i)):
-                    for e_i in range(fabric.get_fiber_n_elements(b_i, f_i)):
-                        material_params[element_index] = params
-                        element_index += 1
-
+        n_mat_params = 6 if element_type == "beam" else 2
+        material_params = np.zeros((connectivity_en.shape[0], n_mat_params), dtype=np.float64)
+        element_index = 0
+        for b_i in range(fabric.get_n_bundles()):
+            mat = materials[fabric.get_material_id(b_i)]
+            params = mat.to_element_params(element_type)
+            for f_i in range(fabric.get_n_fibers_in_bundle(b_i)):
+                for e_i in range(fabric.get_fiber_n_elements(b_i, f_i)):
+                    material_params[element_index] = params
+                    element_index += 1
+                
         internal_state = jnp.zeros((
             connectivity_en.shape[0],
             get_quadrature(fe_type=fe_type)[0].shape[0],
@@ -171,12 +169,22 @@ def solve_fiber_mechanics_bvp(
         if rigid_mold is not None:
             point_diameters = np.concatenate([point_diameters, np.full((rigid_mold.points.shape[0],),rigid_mold.point_diameter)])
 
+
             point_fiber_ids = np.concatenate([point_fiber_ids,rigid_mold.point_ids])
-            mold_params = (
-                jnp.array([materials[0].E, materials[0].G, materials[0].A, materials[0].Iy, materials[0].Iz, materials[0].J])
-                if element_type == "beam"
-                else jnp.array([materials[0].E, materials[0].A])
-            )
+            mold_params = mold_mat.to_element_params(element_type)
+            mat_by_id = {m.id: m for m in materials}                                                                                                                                                                           
+          
+            if rigid_mold.material_id not in mat_by_id:
+                # If only one material was provided, explicitly reuse it, otherwise fail loudly
+                if len(materials) == 1:
+                    mold_mat = materials[0]
+                else:
+                    raise ValueError(
+                        f"RigidMold material_id {rigid_mold.material_id} not found in materials: "
+                        f"{list(mat_by_id.keys())}"
+                    )
+            else:
+                mold_mat = mat_by_id[rigid_mold.material_id]
             mold_internal_state = jnp.zeros((
                 rigid_mold.connections.shape[0],
                 get_quadrature(fe_type=fe_type)[0].shape[0],
@@ -227,8 +235,8 @@ def solve_fiber_mechanics_bvp(
                 point_fiber_ids=point_fiber_ids,
                 contact_fe_type=fe_type,
                 n_dofs_per_basis=n_dofs_per_basis,
-                max_material_E=float(np.max(material_params[:, 0])),
-                max_material_A=float(np.max(material_params[:, 1])),
+                max_material_E=float(max(mat.E for mat in materials)),
+                max_material_A=float(max(mat.A for mat in materials)),
             )
         else:
             fixed_capacity_backend = False

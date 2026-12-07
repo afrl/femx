@@ -288,8 +288,8 @@ def elastic_truss(
     eps_pre = internal_state_i[..., 0] if internal_state_i.size >= 1 else 0
     eps_accum = internal_state_i[..., 1] if internal_state_i.size >= 2 else 0
 
-    E = material_params_m[..., 0]
-    A = material_params_m[..., 1]
+    E = material_params_m[..., TrussMaterialParams.E]
+    A = material_params_m[..., TrussMaterialParams.A]
     # Assumes the node number puts the endpoints as first and last entries. 
     dx_cur = (x_nd+u_nd)[-1,:]-(x_nd+u_nd)[0,:]
     L_cur = jnp.linalg.norm(dx_cur)
@@ -449,8 +449,8 @@ def stiff_matrix(material_params_m: jnp.ndarray, x_nd: jnp.ndarray):
     K_global  : stiffness matrix, ndarray[float, (D, D)]
     """
 
-    E = material_params_m[..., 0]
-    A = material_params_m[..., 1]
+    E = material_params_m[..., TrussMaterialParams.E]
+    A = material_params_m[..., TrussMaterialParams.A]
     # Assumes the node number puts the endpoints as first and last entries. 
     dx_d = x_nd[-1,:]-x_nd[0,:]
     L = jnp.linalg.norm(dx_d)
@@ -513,8 +513,8 @@ def stiffness_residual(
     -------
     R_nd  : residual vector, ndarray[float, (N, D)]
     """
-    E = material_params[..., 0]
-    A = material_params[..., 1]
+    E = material_params[..., TrussMaterialParams.E]
+    A = material_params[..., TrussMaterialParams.A]
     dx = x_nd[1,:]-x_nd[0,:]
     L = jnp.linalg.norm(dx)
 
@@ -554,6 +554,9 @@ class BeamMaterialParams(IntEnum):
     I_Z = 4
     J = 5
 
+class TrussMaterialParams(IntEnum):
+    E = 0
+    A = 1
 
 def compute_frozen_frame_triad(x_nd: jnp.ndarray) -> jnp.ndarray:
     """
@@ -720,7 +723,7 @@ def _beam_residual_impl(
     x_nd: jnp.ndarray,
     material_params: jnp.ndarray,
     internal_state_qi: jnp.ndarray,
-    strain_measure: StrainMeasure | str = StrainMeasure.LINEAR,
+    strain_measure: StrainMeasure | str = StrainMeasure.GREEN_LAGRANGE,
     use_quadrature: bool = True,
     constitutive_model: jax.tree_util.Partial | None = None,
 ):
@@ -745,10 +748,27 @@ def _beam_residual_impl(
     d_loc = jnp.concatenate([u1_loc, th1_loc, u2_loc, th2_loc])
 
     # Axial strain tracking along the chord (incremental shallow-arch formulation)
-    eps_inc = (u2_loc[0] - u1_loc[0]) / L_ref
-    eps_pre = internal_state_qi[0, BeamInternalStateSlot.EPS_PRE] if internal_state_qi.size > BeamInternalStateSlot.EPS_PRE else 0.0
+    # eps_inc = (u2_loc[0] - u1_loc[0]) / L_ref
+    strain_measure = StrainMeasure.from_value(strain_measure)
+
     eps_accum = internal_state_qi[0, BeamInternalStateSlot.EPS_ACCUM] if internal_state_qi.size > BeamInternalStateSlot.EPS_ACCUM else 0.0
-    eps_total = eps_accum + eps_inc
+    if strain_measure == StrainMeasure.GREEN_LAGRANGE: 
+        eps_inc = (L_cur**2 - L_ref**2) / (2.0 * L_ref**2) 
+        eps_total = eps_accum + eps_inc + 2.0 * eps_accum * eps_inc
+    elif strain_measure == StrainMeasure.ENGINEERING: 
+        eps_inc = L_cur / L_ref - 1.0
+        eps_total = (1.0 + eps_accum) * (1.0 + eps_inc) - 1.0
+    elif strain_measure == StrainMeasure.LOGARITHMIC:
+        eps_inc = jnp.log(L_cur / L_ref)
+        eps_total = eps_accum + eps_inc
+    elif strain_measure == StrainMeasure.LINEAR:
+        eps_inc = (u2_loc[0] - u1_loc[0]) / L_ref 
+        eps_total = eps_accum + eps_inc
+    else:
+        raise ValueError(f"Option {strain_measure} is not a valid choice for StrainMeasure.") 
+    # eps_inc = (L_cur - L_ref) / L_ref
+    # eps_total = eps_accum + eps_inc
+    eps_pre = internal_state_qi[0, BeamInternalStateSlot.EPS_PRE] if internal_state_qi.size > BeamInternalStateSlot.EPS_PRE else 0.0
 
     # Axial force directed along current deformed chord (provides exact geometric tension stiffening)
     N_axial = E * A * (eps_total + eps_pre)
@@ -794,7 +814,7 @@ def linear_beam_residual(
     material_params: jnp.ndarray,
     internal_state_qi: jnp.ndarray,
     constitutive_model: jax.tree_util.Partial | None = None,
-    strain_measure: StrainMeasure | str = StrainMeasure.LINEAR,
+    strain_measure: StrainMeasure | str = StrainMeasure.GREEN_LAGRANGE,
     use_quadrature: bool = True,
     contact_stiffness_model: jax.tree_util.Partial | None = None,
 ):
@@ -839,7 +859,7 @@ def linear_beam_stiffness_residual(
     material_params: jnp.ndarray,
     internal_state_qi: jnp.ndarray,
     constitutive_model: jax.tree_util.Partial | None = None,
-    strain_measure: StrainMeasure | str = StrainMeasure.LINEAR,
+    strain_measure: StrainMeasure | str = StrainMeasure.GREEN_LAGRANGE,
     contact_stiffness_model: jax.tree_util.Partial | None = None,
 ):
     """
