@@ -118,6 +118,8 @@ class SolverOptions:
     max_backtracks:  int = 20
     line_search_fallback_alpha: float = 1
     line_search_residual_growth_scale: float = 1
+    line_search_memory_window: int = 3
+    line_search_c1: float = 1e-4
     damp_Newton_diag: float = 0.
 
     def __post_init__(self):
