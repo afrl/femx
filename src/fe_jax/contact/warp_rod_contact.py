@@ -7,9 +7,6 @@ import numpy as np
 try:
     import newton
     import warp as wp
-    wp.init()
-    if wp.is_cuda_available():
-        wp.get_cuda_device().get_cuda_compile_arch()
 except Exception as exc:
     newton = None
     wp = None
@@ -21,12 +18,14 @@ NEWTON_WARP_AVAILABLE = newton is not None and wp is not None
 
 
 def _require_newton_warp():
-    if NEWTON_WARP_AVAILABLE:
-        return
-    raise ImportError(
-        "The Newton/Warp rod contact path requires optional dependencies "
-        "`newton` and `warp`."
-    ) from _NEWTON_WARP_IMPORT_ERROR
+    if not NEWTON_WARP_AVAILABLE:
+        raise ImportError(
+            "The Newton/Warp rod contact path requires optional dependencies "
+            "`newton` and `warp`."
+        ) from _NEWTON_WARP_IMPORT_ERROR
+    wp.init()
+    if wp.is_cuda_available():
+        wp.get_cuda_device().get_cuda_compile_arch()
 
 
 from .contact_types import ContactCapacityError
