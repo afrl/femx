@@ -2,6 +2,9 @@ import argparse
 from datetime import datetime
 import os
 from typing import Sequence
+
+os.environ["XLA_PYTHON_CLIENT_MEM_FRACTION"] = "0.10"
+
 import matplotlib.pyplot as plt
 import numpy as np
 import scipy as sp
@@ -18,7 +21,6 @@ from experiments.common import (
     CONTACT_MODELS,
     SOLVERS,
 )
-
 # DEFAULT_CYLINDER_POINTS = np.array([
 #     [5.000000000, 0.860000000,  2.000000000],
 #     [5.000000000, 0.860000000,  1.00000000],
@@ -93,7 +95,8 @@ def run_mold(
     cylinder_diameter: float = 1.0,
     date_str: str | None = None,
     filename_base: str | None = None,
-    debug_info: DebugInfo | NullDebugInfo = NULL_DEBUG_INFO,
+    # debug_info: DebugInfo | NullDebugInfo = NULL_DEBUG_INFO,
+    debug_flags: list | None = None,
     use_profiler: bool = True,
     prof_file: str | None = None,
     schedule: Sequence[str] | tuple[str, ...] = ("LOAD", "RELAX"),
@@ -154,7 +157,7 @@ def run_mold(
             D_stiffness_to_E_ratio=6.0,
             M_stiffness_to_E_ratio=0.001 if contact_name == "tanh" else 0.0,
             M_to_D_ratio=1.00,
-            C_to_D_ratio=0.8,
+            C_to_D_ratio=0.745,
             contact_search_alpha=2.0,
             contact_backend=ContactBackend.AUTO,
         )
@@ -188,41 +191,46 @@ def run_mold(
     if filename_base is None:
         filename_base = f"{filepath}"
 
+    debug_path = f"debug/{filepath}_debug.h5" if debug_flags is not None else None
+
     if prof_file is None:
         prof_file = f"prof/{filepath}.json"
 
     profiler_name = f"19Tow ({linear_solve_type}, {contact_name}, {strain_name}, {schedule_str}, NL={nonlinear_max_iter}, steps={pseudoT})"
 
-    linear_solve_type = resolve_solver(linear_solve_type)[0]
+    linear_solve_type, damp_Newton_diag = resolve_solver(linear_solve_type)[0]
     def _execute():
-        return solve_fiber_mechanics_bvp(
-            fabric=fabric,
-            rigid_mold=rigid_mold,
-            materials=[
-                VTMSFiberMaterial(id=0, E=E, A=tow_A),
-                VTMSFiberMaterial(id=1, E=E, A=cylinder_A),
-            ],
-            boundary_conditions=dyn_bcs,
-            contact_options=contact_params,
-            solver_options=SolverOptions(
-                linear_solve_type=linear_solve_type,
-                nonlinear_max_iter=nonlinear_max_iter,
-                linear_max_iter=linear_max_iter,
-                damp_Newton_diag=damp_Newton_diag,
-                max_backtracks=8,
-                max_linear_displacement=max_disp,
-                nonlinear_absolute_tol=1e-4,
-                nonlinear_relative_tol=1e-3,
-            ),
-            plot_convergence=False,
-            filename_base=filename_base,
-            pseudotime_iters=len(dyn_bcs),
-            blow_up_threshold=10,
-            pre_strain=pre_strain,
-            debug_info=debug_info,
-            strain_measure=strain_enum,
-            element_type="beam",
-        )
+        with create_debug_info(debug_path,debug_flags) as deb:
+            res = solve_fiber_mechanics_bvp(
+                fabric=fabric,
+                rigid_mold=rigid_mold,
+                materials=[
+                    VTMSFiberMaterial(id=0, E=E, A=tow_A),
+                    VTMSFiberMaterial(id=1, E=E, A=cylinder_A),
+                ],
+                boundary_conditions=dyn_bcs,
+                contact_options=contact_params,
+                solver_options=SolverOptions(
+                    linear_solve_type=linear_solve_type,
+                    nonlinear_max_iter=nonlinear_max_iter,
+                    linear_max_iter=linear_max_iter,
+                    damp_Newton_diag=damp_Newton_diag,
+                    max_backtracks=8,
+                    max_linear_displacement=max_disp,
+                    nonlinear_absolute_tol=1e-4,
+                    nonlinear_relative_tol=1e-2,
+                ),
+                plot_convergence=False,
+                filename_base=filename_base,
+                pseudotime_iters=len(dyn_bcs),
+                blow_up_threshold=10,
+                pre_strain=pre_strain,
+                debug_info=deb,
+                strain_measure=strain_enum,
+                element_type="beam",
+            )
+            jax.block_until_ready(res[0])
+            return res
 
     if use_profiler:
         print(f"Running 19Tow with SegmentProfiler ('{profiler_name}')...")
@@ -238,9 +246,9 @@ def run_mold(
 
     u = u.reshape((-1, 6))
 
-    if not isinstance(debug_info, NullDebugInfo):
-        print('close debug HDF5 file')
-        debug_info.file.close()
+    # if not isinstance(debug_info, NullDebugInfo):
+    #     print('close debug HDF5 file')
+    #     debug_info.file.close()
 
     return u, fabric, dyn_bcs
 
@@ -320,6 +328,12 @@ def _parse_cli_args():
 
 if __name__ == "__main__":
     cli_args = _parse_cli_args()
+    flags = [
+        (DebugOutputQuantities.NODE_SOLUTION, DebugOutputStage.NONLINEAR_SOLVE),
+        (DebugOutputQuantities.NODE_RESIDUAL, DebugOutputStage.NONLINEAR_SOLVE),
+    ]
+    flags = None
+    # with cregate_debu
     run_mold(
         strain_measure=cli_args.strain_measure,
         contact_model=cli_args.contact_model,
@@ -332,5 +346,6 @@ if __name__ == "__main__":
         filename_base=cli_args.filename_base,
         use_profiler=not cli_args.no_profile,
         schedule=cli_args.schedule,
+        debug_flags=flags,
     )
 

@@ -32,6 +32,14 @@ SOLVERS = {
     "cg_no_damp": (LinearSolverType.CG_JAX_SCIPY_W_INFO, 0.0),
     "cg_damp_0p1": (LinearSolverType.CG_JAX_SCIPY_W_INFO, 0.1),
     "cg_damp_1p0": (LinearSolverType.CG_JAX_SCIPY_W_INFO, 1.0),
+    "bicgstab": (LinearSolverType.BICGSTAB_JAX_SCIPY, 0.0),
+    "bicgstab_no_damp": (LinearSolverType.BICGSTAB_JAX_SCIPY, 0.0),
+    "bicgstab_damp_0p1": (LinearSolverType.BICGSTAB_JAX_SCIPY, 0.1),
+    "bicgstab_damp_1p0": (LinearSolverType.BICGSTAB_JAX_SCIPY, 1.0),
+    "gmres": (LinearSolverType.GMRES_JAX_SCIPY, 0.0),
+    "gmres_no_damp": (LinearSolverType.GMRES_JAX_SCIPY, 0.0),
+    "gmres_damp_0p1": (LinearSolverType.GMRES_JAX_SCIPY, 0.1),
+    "gmres_damp_1p0": (LinearSolverType.GMRES_JAX_SCIPY, 1.0),
 }
 
 
@@ -72,8 +80,8 @@ def resolve_solver(solver_input: Union[LinearSolverType, str]) -> Tuple[LinearSo
         return solver_input, solver_input.name.lower()
     key = solver_input.lower().strip()
     if key in SOLVERS:
-        return SOLVERS[key][0], key
+        return SOLVERS[key], key
     for member in LinearSolverType:
         if member.name.lower() == key:
             return member, key
-    raise ValueError(f"Unknown solver '{solver_input}'.")
+    raise ValueError(f"Unknown solver '{solver_input}'. Available choices: {list(SOLVERS.keys())}")
