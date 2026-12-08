@@ -1,6 +1,10 @@
 import argparse
 from datetime import datetime
 import os
+from typing import Sequence
+
+os.environ["XLA_PYTHON_CLIENT_MEM_FRACTION"] = "0.10"
+
 import matplotlib.pyplot as plt
 import numpy as np
 import scipy as sp
@@ -13,18 +17,20 @@ from experiments.common import (
     create_bc_schedule,
     resolve_contact_model,
     resolve_strain_measure,
+    resolve_solver,
     CONTACT_MODELS,
+    SOLVERS,
 )
 
-DEFAULT_CYLINDER_POINTS = np.array([
-    [5.000000000, 0.860000000,  2.000000000],
-    [5.000000000, 0.860000000,  1.200000006],
-    [5.000000000, 0.860000000,  0.400000003],
-    [5.000000000, 0.860000000, -0.400000003],
-    [5.000000000, 0.860000000, -1.200000006],
-    [5.000000000, 0.860000000, -2.000000000],
-])
-
+# DEFAULT_CYLINDER_POINTS = np.array([
+#     [5.000000000, 0.860000000,  2.000000000],
+#     [5.000000000, 0.860000000,  1.200000006],
+#     [5.000000000, 0.860000000,  0.400000003],
+#     [5.000000000, 0.860000000, -0.400000003],
+#     [5.000000000, 0.860000000, -1.200000006],
+#     [5.000000000, 0.860000000, -2.000000000],
+# ])
+DEFAULT_CYLINDER_POINTS = np.array([[5,0.86,i] for i in np.linspace(-2,2,21)])
 
 def make_boundary_conditions(
     fabric,
@@ -75,7 +81,7 @@ def run_mold(
     strain_measure: StrainMeasure | str = StrainMeasure.GREEN_LAGRANGE,
     nonlinear_max_iter: int = 75,
     linear_max_iter: int = 300,
-    linear_solve_type: LinearSolverType = LinearSolverType.CG_JAX_SCIPY_W_INFO,
+    linear_solve_type: str = "cg_no_damp",
     damp_Newton_diag: float = 1.0,
     pseudoT: int = 30,
     dir_step: float = -0.02,
@@ -84,9 +90,11 @@ def run_mold(
     cylinder_diameter: float = 1.0,
     date_str: str | None = None,
     filename_base: str | None = None,
-    debug_info: DebugInfo | NullDebugInfo = NULL_DEBUG_INFO,
+    # debug_info: DebugInfo | NullDebugInfo = NULL_DEBUG_INFO,
+    debug_flags: list | None = None,
     use_profiler: bool = True,
     prof_file: str | None = None,
+    schedule: Sequence[str] | tuple[str, ...] = ("LOAD", "RELAX"),
 ):
     """
     Executes the 19Tow rigid pin mold simulation.
@@ -156,8 +164,9 @@ def run_mold(
         fabric_n=fabric_n,
         n_load_steps=pseudoT,
         dir_step=dir_step,
-        schedule=("LOAD","RELAX"),
+        schedule=schedule,
     )
+    schedule_str = "_".join(str(s).upper() for s in schedule)
 
     d = np.linalg.norm(fabric.points[None, :, :] - fabric.points[:, None, :], axis=-1)
     min_dist = d[d.nonzero()].min()
@@ -169,44 +178,54 @@ def run_mold(
     max_disp = min(min_dist, fabric.diameters[0]) / 2
     print(f"Max linear displacement limit: {max_disp}")
 
-    solver_short = linear_solve_type.name.split("_")[0]
+    # solver_short = linear_solve_type.name.split("_")[0]
     if date_str is None:
         date_str = f"{datetime.now():%b}{datetime.now().day}"
 
+    filepath = f"truss/19Tow/{date_str}/{linear_solve_type}/{strain_name}/{contact_name}/{schedule_str}/NL{nonlinear_max_iter:03d}/{pseudoT:02d}steps"
     if filename_base is None:
-        filename_base = f"rigid_mold/{date_str}/{strain_name}/{contact_name}/NL{nonlinear_max_iter:03d}_{pseudoT:02d}steps_{solver_short}"
+        filename_base = f"{filepath}"
+
+    debug_path = f"debug/{filepath}_debug.h5" if debug_flags is not None else None
 
     if prof_file is None:
-        prof_file = f"prof/rigid_mold/{date_str}/{strain_name}/{contact_name}/NL{nonlinear_max_iter:03d}_{pseudoT:02d}steps_{solver_short}.json"
+        prof_file = f"prof/{filepath}.json"
 
-    profiler_name = f"19Tow ({contact_name}, {strain_name}, NL={nonlinear_max_iter}, steps={pseudoT})"
+    profiler_name = f"19Tow - truss ({linear_solve_type}, {contact_name}, {strain_name}, {schedule_str}, NL={nonlinear_max_iter}, steps={pseudoT})"
 
+    linear_solve_type, damp_Newton_diag = resolve_solver(linear_solve_type)[0]
     def _execute():
-        return solve_fiber_mechanics_bvp(
-            fabric=fabric,
-            rigid_mold=rigid_mold,
-            materials=[
-                VTMSFiberMaterial(id=0, E=E, A=tow_A),
-                VTMSFiberMaterial(id=1, E=E, A=cylinder_A),
-            ],
-            boundary_conditions=dyn_bcs,
-            contact_options=contact_params,
-            solver_options=SolverOptions(
-                linear_solve_type=linear_solve_type,
-                nonlinear_max_iter=nonlinear_max_iter,
-                linear_max_iter=linear_max_iter,
-                damp_Newton_diag=damp_Newton_diag,
-                max_backtracks=8,
-                max_linear_displacement=max_disp,
-            ),
-            plot_convergence=False,
-            filename_base=filename_base,
-            pseudotime_iters=len(dyn_bcs),
-            blow_up_threshold=10,
-            pre_strain=pre_strain,
-            debug_info=debug_info,
-            strain_measure=strain_enum,
-        )
+        with create_debug_info(debug_path,debug_flags) as deb:
+            res = solve_fiber_mechanics_bvp(
+                fabric=fabric,
+                rigid_mold=rigid_mold,
+                materials=[
+                    VTMSFiberMaterial(id=0, E=E, A=tow_A),
+                    VTMSFiberMaterial(id=1, E=E, A=cylinder_A),
+                ],
+                boundary_conditions=dyn_bcs,
+                contact_options=contact_params,
+                solver_options=SolverOptions(
+                    linear_solve_type=linear_solve_type,
+                    nonlinear_max_iter=nonlinear_max_iter,
+                    linear_max_iter=linear_max_iter,
+                    damp_Newton_diag=damp_Newton_diag,
+                    max_backtracks=8,
+                    max_linear_displacement=max_disp,
+                    nonlinear_absolute_tol=1e-5,
+                    nonlinear_relative_tol=1e-3,
+                    line_search_fallback_alpha=0.1,
+                ),
+                plot_convergence=False,
+                filename_base=filename_base,
+                pseudotime_iters=len(dyn_bcs),
+                blow_up_threshold=10,
+                pre_strain=pre_strain,
+                debug_info=deb,
+                strain_measure=strain_enum,
+            )
+            jax.block_until_ready(res[0])
+            return res
 
     if use_profiler:
         print(f"Running 19Tow with SegmentProfiler ('{profiler_name}')...")
@@ -222,9 +241,9 @@ def run_mold(
 
     u = u.reshape((-1, 3))
 
-    if not isinstance(debug_info, NullDebugInfo):
-        print('close debug HDF5 file')
-        debug_info.file.close()
+    # if not isinstance(debug_info, NullDebugInfo):
+    #     print('close debug HDF5 file')
+    #     debug_info.file.close()
 
     return u, fabric, dyn_bcs
 
@@ -246,6 +265,13 @@ def _parse_cli_args():
         help="Contact constitutive model (default: piecewise_quadratic)",
     )
     parser.add_argument(
+        "--linear-solver",
+        type=str,
+        default="cg_no_damp",
+        choices=list(SOLVERS.keys()),
+        help="Linear solver (default: cg_no_damp)",
+    )
+    parser.add_argument(
         "--nonlinear-max-iter",
         type=int,
         default=75,
@@ -263,17 +289,17 @@ def _parse_cli_args():
         default=-0.02,
         help="Displacement increment per step for mold pin (default: -0.02)",
     )
-    parser.add_argument(
-        "--damp-Newton-diag",
-        type=float,
-        default=1.0,
-        help="Newton diagonal damping coefficient (default: 1.0)",
-    )
+    # parser.add_argument(
+    #     "--damp-Newton-diag",
+    #     type=float,
+    #     default=1.0,
+    #     help="Newton diagonal damping coefficient (default: 1.0)",
+    # )
     parser.add_argument(
         "--date-str",
         type=str,
         default=None,
-        help="Date string folder name under rigid_mold/ (default: current DayMonth e.g. Nov3)",
+        help="Date string folder name under truss/ (default: current DayMonth e.g. Nov3)",
     )
     parser.add_argument(
         "--filename-base",
@@ -286,20 +312,37 @@ def _parse_cli_args():
         action="store_true",
         help="Disable SegmentProfiler timing breakdown",
     )
+    parser.add_argument(
+        "--schedule",
+        nargs="+",
+        default=["LOAD", "RELAX"],
+        help="Stage schedule stages per parameter step, e.g. --schedule LOAD RELAX (default: ['LOAD', 'RELAX'])",
+    )
     return parser.parse_args()
 
 
 if __name__ == "__main__":
     cli_args = _parse_cli_args()
+    flags = [
+        (DebugOutputQuantities.NODE_SOLUTION, DebugOutputStage.NONLINEAR_SOLVE),
+        (DebugOutputQuantities.NODE_RESIDUAL, DebugOutputStage.NONLINEAR_SOLVE),
+        (DebugOutputQuantities.LINE_SEARCH_ALPHA, DebugOutputStage.NONLINEAR_SOLVE),
+        # (DebugOutputQuantities.ELEMENT_RESIDUAL,  DebugOutputStage.NONLINEAR_SOLVE),
+    ]
+    # flags = None
+    # with cregate_debu
     run_mold(
         strain_measure=cli_args.strain_measure,
         contact_model=cli_args.contact_model,
+        linear_solve_type=cli_args.linear_solver,
         nonlinear_max_iter=cli_args.nonlinear_max_iter,
         pseudoT=cli_args.pseudoT,
         dir_step=cli_args.dir_step,
-        damp_Newton_diag=cli_args.damp_Newton_diag,
+        # damp_Newton_diag=cli_args.damp_Newton_diag,
         date_str=cli_args.date_str,
         filename_base=cli_args.filename_base,
         use_profiler=not cli_args.no_profile,
+        schedule=cli_args.schedule,
+        debug_flags=flags,
     )
 

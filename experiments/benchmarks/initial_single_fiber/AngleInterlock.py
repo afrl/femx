@@ -4,6 +4,7 @@ import os
 import matplotlib.pyplot as plt
 import numpy as np
 import scipy as sp
+from typing import Sequence
 
 from fe_jax.helper import *
 from fe_jax.profiling import SegmentProfiler
@@ -13,14 +14,37 @@ from experiments.common import (
     create_bc_schedule,
     resolve_contact_model,
     resolve_strain_measure,
+    resolve_solver,
     CONTACT_MODELS,
+    SOLVERS,
 )
-
+def make_pre_strain_schedule(
+    load_steps: Sequence[float],
+    schedule: Sequence[str] = ("LOAD", "RELAX", "RELAX"),
+) -> list[float]:
+    """Constructs a multi-stage pre-strain schedule across parameter steps.
+    
+    - 'LOAD': advances pre-strain to the target level of the parameter step.
+    - 'RELAX' / 'HOLD': maintains the current pre-strain level for equilibrium.                    
+    """                                                                                            
+    strains = []                                                                                   
+    current_strain = 0.0
+    for target in load_steps:
+        for stage in schedule:
+            stage_upper = stage.upper()                                                            
+            if stage_upper == "LOAD":                                                              
+                current_strain = float(target)
+            elif stage_upper in ("RELAX", "HOLD"):                                                 
+                pass  # maintain existing strain level
+            else:
+                raise ValueError(f"Unknown schedule stage: '{stage}'")                             
+            strains.append(current_strain)
+    return strains
 
 def make_bc_schedule(
     fabric,
     n_load_steps: int,
-    schedule: list[str] | tuple[str, ...] = ("LOAD", "RELAX"),
+    schedule: Sequence[str] = ("LOAD", "RELAX", "RELAX"),
 ):
     return create_bc_schedule(
         bc_builder_fn=lambda _: pin_fiber_ends(fabric),
@@ -34,22 +58,25 @@ def run_tension(
     fabric_path: str = "experiments/benchmarks/initial_single_fiber/initial_single_fiber.fab",
     contact_model: jax.tree_util.Partial | str = elastic_contact_truss_tanh,
     contact_params: ContactParams | None = None,
-    strain_measure: StrainMeasure | str = StrainMeasure.LINEAR,
+    strain_measure: StrainMeasure | str = StrainMeasure.GREEN_LAGRANGE,
     nonlinear_max_iter: int = 25,
     linear_max_iter: int = 200,
-    linear_solve_type: LinearSolverType = LinearSolverType.CG_JAX_SCIPY_W_INFO,
+    linear_solve_type: str = "cg_no_damp",
     pseudoT: int = 60,
+    max_pre_strain: float = 5.0,
     pre_strain: float | list[float] | np.ndarray | None = None,
     date_str: str | None = None,
     filename_base: str | None = None,
-    debug_info: DebugInfo | NullDebugInfo = NULL_DEBUG_INFO,
+    debug_flags: list | None = None,
     rigid_mold=None,
     use_profiler: bool = True,
     prof_file: str | None = None,
+    schedule: Sequence[str] | tuple[str, ...] = ("LOAD", "RELAX", "RELAX"),
 ):
     """
     Executes the AngleInterlock tension simulation.
     """
+    schedule_str = "_".join(str(s).upper() for s in schedule)
     if fabric is None:
         fabric = read_fabric(fabric_path)
 
@@ -74,57 +101,72 @@ def run_tension(
         )
 
     if pre_strain is None:
-        pre_strain = 0.141373887 * np.linspace(0, 35, pseudoT + 1)[1:]
-        pre_strain = np.asarray([[ps]*3 for ps in pre_strain]).flatten()
-        pseudoT = pseudoT*3
+       load_steps = np.linspace(0, max_pre_strain, pseudoT + 1)[1:]
+       pre_strain = make_pre_strain_schedule(load_steps, schedule=schedule)   # pseudoT*=len(schedule)
 
-    dyn_bcs = [pin_fiber_ends(fabric)] * pseudoT
+    dyn_bcs, stage_labels = make_bc_schedule(                                                          
+        fabric=fabric,
+        n_load_steps=pseudoT,
+        schedule=schedule,
+    )
+
+    # dyn_bcs = [pin_fiber_ends(fabric)] * pseudoT
     print('dynamic boundary conditions generated!')
 
     E = 0.5
     tow_A = (fabric.get_diameter(0) / 2) ** 2 * np.pi
 
-    solver_short = linear_solve_type.name.split("_")[0]
     if date_str is None:
         date_str = f"{datetime.now():%b}{datetime.now().day}"
 
+    filepath = f"truss/AngleInterlock/{date_str}/{linear_solve_type}/{strain_name}/{contact_name}/{schedule_str}/NL{nonlinear_max_iter:03d}/{pseudoT:02d}steps"
     if filename_base is None:
-        filename_base = f"AngleInterlock/{date_str}/{strain_name}/{contact_name}/NL{nonlinear_max_iter:03d}_{pseudoT:02d}steps_{solver_short}"
+        filename_base = f"{filepath}"
+
+    debug_path = f"debug/{filepath}_debug.h5" if debug_flags is not None else None
 
     if prof_file is None:
-        prof_file = f"prof/AngleInterlock/{date_str}/{strain_name}/{contact_name}/NL{nonlinear_max_iter:03d}_{pseudoT:02d}steps_{solver_short}.json"
+        prof_file = f"prof/{filepath}.json"
 
-    profiler_name = f"AngleInterlock ({contact_name}, {strain_name}, NL={nonlinear_max_iter}, steps={pseudoT})"
+    profiler_name = f"Angle Interlock - truss ({linear_solve_type}, {contact_name}, {strain_name}, {schedule_str}, NL={nonlinear_max_iter}, steps={pseudoT})"
 
+    linear_solve_type, damp_Newton_diag = resolve_solver(linear_solve_type)[0]
     def _execute():
-        return solve_fiber_mechanics_bvp(
-            fabric=fabric,
-            rigid_mold=rigid_mold,
-            materials=[
-                VTMSFiberMaterial(
-                    id=fabric.get_material_id(i),
-                    E=E,
-                    A=np.pi * (fabric.get_diameter(i) / 2) ** 2,
-                )
-                for i in range(fabric.get_n_bundles())
-            ],
-            boundary_conditions=dyn_bcs,
-            contact_options=contact_params,
-            solver_options=SolverOptions(
-                linear_solve_type=linear_solve_type,
-                nonlinear_max_iter=nonlinear_max_iter,
-                linear_max_iter=linear_max_iter,
-                max_backtracks=6,
-                max_linear_displacement=min(dx, fabric.diameters.min()) / 1,
-            ),
-            plot_convergence=False,
-            filename_base=filename_base,
-            pseudotime_iters=len(dyn_bcs),
-            blow_up_threshold=10,
-            pre_strain=pre_strain,
-            debug_info=debug_info,
-            strain_measure=strain_enum,
-        )
+        with create_debug_info(debug_path,debug_flags) as deb:
+            res = solve_fiber_mechanics_bvp(
+                fabric=fabric,
+                rigid_mold=rigid_mold,
+                materials=[
+                    VTMSFiberMaterial(
+                        id=fabric.get_material_id(i),
+                        E=E,
+                        A=np.pi * (fabric.get_diameter(i) / 2) ** 2,
+                    )
+                    for i in range(fabric.get_n_bundles())
+                ],
+                boundary_conditions=dyn_bcs,
+                contact_options=contact_params,
+                solver_options=SolverOptions(
+                    linear_solve_type=linear_solve_type,
+                    nonlinear_max_iter=nonlinear_max_iter,
+                    nonlinear_absolute_tol=1e-5,
+                    nonlinear_relative_tol=1e-3,
+                    linear_max_iter=linear_max_iter,
+                    max_backtracks=6,
+                    max_linear_displacement=min(dx, fabric.diameters.min()) / 1,
+                    line_search_fallback_alpha=0.1,
+                    damp_Newton_diag=damp_Newton_diag,
+                ),
+                plot_convergence=False,
+                filename_base=filename_base,
+                pseudotime_iters=len(dyn_bcs),
+                blow_up_threshold=10,
+                pre_strain=pre_strain,
+                debug_info=deb,
+                strain_measure=strain_enum,
+            )
+            jax.block_until_ready(res[0])
+            return res
 
     if use_profiler:
         print(f"Running AngleInterlock with SegmentProfiler ('{profiler_name}')...")
@@ -140,10 +182,6 @@ def run_tension(
 
     u = u.reshape((-1, 3))
 
-    if not isinstance(debug_info, NullDebugInfo):
-        print('close debug HDF5 file')
-        debug_info.file.close()
-
     return u, fabric, dyn_bcs
 
 
@@ -152,9 +190,9 @@ def _parse_cli_args():
     parser.add_argument(
         "--strain-measure",
         type=str,
-        default="linear",
+        default="green_lagrange",
         choices=["green_lagrange", "linear", "engineering", "logarithmic"],
-        help="Strain measure formulation (default: linear)",
+        help="Strain measure formulation (default: green_lagrange)",
     )
     parser.add_argument(
         "--contact-model",
@@ -164,10 +202,17 @@ def _parse_cli_args():
         help="Contact constitutive model (default: tanh)",
     )
     parser.add_argument(
+        "--linear-solver",
+        type=str,
+        default="cg_no_damp",
+        choices=list(SOLVERS.keys()),
+        help="Linear solver (default: cg_no_damp)",
+    )
+    parser.add_argument(
         "--nonlinear-max-iter",
         type=int,
-        default=75,
-        help="Maximum nonlinear iterations per load step (default: 75)",
+        default=25,
+        help="Maximum nonlinear iterations per load step (default: 25)",
     )
     parser.add_argument(
         "--pseudoT",
@@ -179,7 +224,7 @@ def _parse_cli_args():
         "--date-str",
         type=str,
         default=None,
-        help="Date string folder name under AngleInterlock/ (default: current DayMonth e.g. Nov4)",
+        help="Date string folder name under truss/AngleInterlock/ (default: current DayMonth e.g. Nov4)",
     )
     parser.add_argument(
         "--filename-base",
@@ -192,18 +237,38 @@ def _parse_cli_args():
         action="store_true",
         help="Disable SegmentProfiler timing breakdown",
     )
+    parser.add_argument(
+        "--schedule",
+        nargs="+",
+        default=["LOAD", "RELAX", "RELAX"],
+        help="Stage schedule stages per parameter step, e.g. --schedule LOAD RELAX (default: ['LOAD', 'RELAX', 'RELAX'])",
+    )
+    parser.add_argument(
+        "--max-pre-strain",
+        type=float,
+        default=5.0,
+        help="Maximum pre-strain to ramp towards across load steps (default: 5.0)",
+    )
     return parser.parse_args()
 
 
 if __name__ == "__main__":
     cli_args = _parse_cli_args()
+    flags = [
+        (DebugOutputQuantities.RESIDUAL_NORM, DebugOutputStage.NONLINEAR_SOLVE),
+        (DebugOutputQuantities.LINE_SEARCH_ALPHA, DebugOutputStage.NONLINEAR_SOLVE),
+    ]
     run_tension(
         strain_measure=cli_args.strain_measure,
         contact_model=cli_args.contact_model,
         nonlinear_max_iter=cli_args.nonlinear_max_iter,
         pseudoT=cli_args.pseudoT,
+        max_pre_strain=cli_args.max_pre_strain,
+        linear_solve_type=cli_args.linear_solver,
         date_str=cli_args.date_str,
         filename_base=cli_args.filename_base,
         use_profiler=not cli_args.no_profile,
+        schedule=cli_args.schedule,
+        debug_flags=flags,
     )
 

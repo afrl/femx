@@ -2,6 +2,7 @@ import scipy
 import numpy  as np
 import matplotlib.pyplot as plt
 import matplotlib.animation as animation
+from .paths import get_output
 
 def sparse_l2_cond_estimate(A,dense=False):
     A = (A+A.T)/2
@@ -52,9 +53,18 @@ def read_free_jacobian_coo(f,ts,nl):
     free_dofs = np.setdiff1d(all_dofs,f[f'{p}dep_dofs'][:])
     return A[free_dofs,:][:, free_dofs]
 
-def get_num_nonlinear_solves(db_file):
-    pseudo_steps = [int(i.strip('ts_')) for i in list(db_file.keys())]
+def get_pseudo_steps(db_file):
+    pseudo_steps = []
+    for i in list(db_file.keys()):
+        if 'ts_' in i:
+            pseudo_steps.append(int(i.strip('ts_')))
     pseudo_steps.sort()
+    return np.array(pseudo_steps)
+
+def get_num_nonlinear_solves(db_file):
+    # pseudo_steps = [int(i.strip('ts_')) for i in list(db_file.keys())]
+    # pseudo_steps.sort()
+    pseudo_steps = get_pseudo_steps(db_file)
     nl_steps = []
     for t in pseudo_steps:
         temp = [int(i.strip('nl_')) for i in list(db_file[f'ts_{t}'].keys())]
@@ -63,8 +73,7 @@ def get_num_nonlinear_solves(db_file):
     return np.array(nl_steps)
 
 def plot_Jac_cond(db_file,cond_metric=1, dense=False,ax=None, color='k', label=None):
-    pseudo_steps = [int(i.strip('ts_')) for i in list(db_file.keys())]
-    pseudo_steps.sort()
+    pseudo_steps = get_pseudo_steps(db_file)
     nl_steps = []
     for t in pseudo_steps:
         temp = [int(i.strip('nl_')) for i in list(db_file[f'ts_{t}'].keys())]
@@ -98,8 +107,7 @@ def plot_Jac_cond(db_file,cond_metric=1, dense=False,ax=None, color='k', label=N
 
 def plot_Jac_spectrum(db_file, filename=None, max_matrix_size=1000, ax=None,
                       interval=500, repeat=True, color='k', marker='o', s=12):
-    pseudo_steps = [int(i.strip('ts_')) for i in list(db_file.keys())]
-    pseudo_steps.sort()
+    pseudo_steps = get_pseudo_steps(db_file)
 
     frames = []
     for pseudo_stage in pseudo_steps:
@@ -136,12 +144,12 @@ def plot_Jac_spectrum(db_file, filename=None, max_matrix_size=1000, ax=None,
 
     scatter = ax.scatter([], [], color=color, marker=marker, s=s)
     ax.set_xscale('log')
-    ax.set_yscale('log')
+    ax.set_yscale('linear')
     ax.axhline(0.0, color='0.7', linewidth=0.8)
     ax.axvline(0.0, color='0.7', linewidth=0.8)
     ax.set_xlim(real_min - real_pad, real_max + real_pad)
-    ax.set_ylim(0.01, imag_max + imag_pad)
-    # ax.set_ylim(imag_min - imag_pad, imag_max + imag_pad)
+    # ax.set_ylim(0.01, imag_max + imag_pad)
+    ax.set_ylim(imag_min - imag_pad, imag_max + imag_pad)
     ax.set_xlabel('real')
     ax.set_ylabel('imaginary')
     # ax.set_aspect('equal', adjustable='box')
@@ -166,3 +174,40 @@ def plot_Jac_spectrum(db_file, filename=None, max_matrix_size=1000, ax=None,
         writer = animation.FFMpegWriter(fps=1000.0 / interval)
         ani.save(filename, writer=writer)
     return ani
+
+def get_residuals_at_nonlinear_level(db_file):
+    PS = get_pseudo_steps(db_file)
+    NL = get_num_nonlinear_solves(db_file)
+    R = []
+    for ps in PS:
+        for nl in range(NL[ps]):
+            R.append(np.linalg.norm(np.array(db_file[f'ts_{ps}/nl_{nl+1}/NODE_RESIDUAL/residual'])))
+    return PS, NL, np.array(R)
+
+def get_alpha_at_nonlinear_level(db_file):
+    PS = get_pseudo_steps(db_file)
+    NL = get_num_nonlinear_solves(db_file)
+    alpha = []
+    for ps in PS:
+        for nl in range(NL[ps]):
+            alpha.append(np.array(db_file[f'ts_{ps}/nl_{nl+1}/LINE_SEARCH_ALPHA/alpha']))
+    return PS, NL, np.array(alpha)
+
+def plot_resdiual_versus_iteration(db_file,save_base = ''):
+    plt.close()
+    PS, NL, R = get_residuals_at_nonlinear_level(db_file)
+
+    plt.figure(figsize=(8,4))
+    plt.semilogy(R)
+    plt.savefig(get_output(f'scratch/{save_base}residuals.png'),dpi=600)
+    plt.close()
+
+    plt.figure(figsize=(8,4))
+    c_start = 0
+    C = np.cumsum(get_num_nonlinear_solves(db_file))
+    plt.close()
+    for c_end in C:
+        plt.semilogy(R[c_start:c_end])
+        c_start = c_end
+    plt.savefig(get_output(f'scratch/{save_base}residuals_per_step.png'),dpi=600)
+    plt.close()

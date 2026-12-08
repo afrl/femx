@@ -87,7 +87,7 @@ def __get_jacobian_indices(
 
 
 @jax.jit
-def _calculate_jacobian_unique_nnz(
+def _calculate_jacobian_unique_nnz_jax_jit(
     ebc: ElementBatchCollection,
 ):
     """
@@ -112,6 +112,36 @@ def _calculate_jacobian_unique_nnz(
     uniq_mask = jnp.append(True, (diff != 0).any(axis=1))
     return jnp.sum(uniq_mask)
 
+def _calculate_jacobian_unique_nnz(                                                                                      
+        ebc: ElementBatchCollection,                                                                                         
+    ) -> int:                                                                                                                
+        """                                                                                                                  
+        Returns the number of non-zeros in the Jacobian for a collection of batches of elements,                             
+        computed on CPU using NumPy to avoid GPU VRAM allocation.                                                            
+        """                                                                                                                  
+        # Bring flat connectivity to host as NumPy int64                                                                     
+        conn = np.asarray(ebc.connectivity, dtype=np.int64)                                                                  
+        offsets = np.asarray(ebc.EN_offsets)
+        
+        all_keys = []
+        for i in range(ebc.B):
+            # Slice connectivity for batch i: shape (E[i], N[i])
+            batch_conn = conn[offsets[i] : offsets[i + 1]].reshape(ebc.E[i], ebc.N[i])
+            
+            # Element DOF map: shape (E, N * U)
+            # e.g. for node n and DOF u: n * U + u
+            dofs = (batch_conn[:, :, None] * ebc.U[i] + np.arange(ebc.U[i])).reshape(ebc.E[i], -1)
+            
+            # All pairs (row, col) within each element
+            K = dofs.shape[1]
+            rows = np.repeat(dofs, K, axis=1).ravel()
+            cols = np.tile(dofs, (1, K)).ravel()
+            
+            # Pack (row, col) into a single 64-bit int for fast 1D unique
+            keys = (rows << 32) | (cols & 0xFFFFFFFF)
+            all_keys.append(keys)
+            
+        return len(np.unique(np.concatenate(all_keys)))
 
 @partial(jax.jit, static_argnames=("strain_measure",))
 def _calculate_jacobian_batch_element_kernel(
@@ -986,6 +1016,7 @@ def solve_nonlinear_step(
         M = solver_options.line_search_memory_window
         R_max_history = jnp.max(residual_history)
 
+        u_f_old = u_f
         u_f, R_f, alpha = line_search(
             u_f = u_f,
             delta_u = delta_u,
@@ -1007,6 +1038,15 @@ def solve_nonlinear_step(
 
         if debug_info.contains(DebugOutputQuantities.NODE_RESIDUAL):
             debug_info.output(DebugOutputQuantities.NODE_RESIDUAL, "residual", R_f.reshape(-1,D))
+
+        if debug_info.contains(DebugOutputQuantities.RESIDUAL_NORM):
+            debug_info.output(DebugOutputQuantities.RESIDUAL_NORM, "residual_norm", jnp.linalg.norm(R_f))
+
+        if debug_info.contains(DebugOutputQuantities.MAX_DISPLACEMENT):
+            debug_info.output(DebugOutputQuantities.MAX_DISPLACEMENT, "max_displacement", jnp.linalg.norm(u_f-u_f_old,axis=1))
+
+        if debug_info.contains(DebugOutputQuantities.LINE_SEARCH_ALPHA):
+            debug_info.output(DebugOutputQuantities.LINE_SEARCH_ALPHA, "alpha", alpha)
 
         if debug_info.contains(DebugOutputQuantities.GLOBAL_JACOBIAN_COO):
             jacobian_func_wo_constraints(u_f)

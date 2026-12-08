@@ -19,6 +19,9 @@ class DebugOutputQuantities(Enum):
     ELEMENT_JACOBIAN = auto()
     ELEMENT_RESIDUAL = auto()
     QUAD_ISVS = auto()
+    RESIDUAL_NORM = auto()
+    MAX_DISPLACEMENT = auto()
+    LINE_SEARCH_ALPHA = auto()
 
 class DebugOutputStage(Enum):
     TIME_STEP = auto()

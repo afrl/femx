@@ -129,7 +129,7 @@ args = {
     'XN':[[i[0],i[1],1] for i in build_custom_hex([2,1],0.1)],
     # 'NeumannForce':[(i+1)*1e3 for i in range(10)],
     'NeumannForce':np.linspace(1e4,1e5,10),
-    'filename_base': "beam/ThreeFiberSpread/",
+    'filename_base': "beam/ThreeFiberSpread/Dec8/",
     'contact_params': ContactParams(
         self_adjacency_block       = 10000,
         contact_constitutive_model = elastic_contact_truss_piecewise_quadratic,

@@ -187,7 +187,7 @@ def run_mold(
     if date_str is None:
         date_str = f"{datetime.now():%b}{datetime.now().day}"
 
-    filepath = f"beam/{date_str}/{linear_solve_type}/{strain_name}/{contact_name}/{schedule_str}/NL{nonlinear_max_iter:03d}/{pseudoT:02d}steps"
+    filepath = f"beam/19Tow/{date_str}/{linear_solve_type}/{strain_name}/{contact_name}/{schedule_str}/NL{nonlinear_max_iter:03d}/{pseudoT:02d}steps"
     if filename_base is None:
         filename_base = f"{filepath}"
 
@@ -196,7 +196,7 @@ def run_mold(
     if prof_file is None:
         prof_file = f"prof/{filepath}.json"
 
-    profiler_name = f"19Tow ({linear_solve_type}, {contact_name}, {strain_name}, {schedule_str}, NL={nonlinear_max_iter}, steps={pseudoT})"
+    profiler_name = f"19Tow - beam({linear_solve_type}, {contact_name}, {strain_name}, {schedule_str}, NL={nonlinear_max_iter}, steps={pseudoT})"
 
     linear_solve_type, damp_Newton_diag = resolve_solver(linear_solve_type)[0]
     def _execute():
@@ -217,8 +217,9 @@ def run_mold(
                     damp_Newton_diag=damp_Newton_diag,
                     max_backtracks=8,
                     max_linear_displacement=max_disp,
-                    nonlinear_absolute_tol=1e-4,
-                    nonlinear_relative_tol=1e-2,
+                    nonlinear_absolute_tol=1e-5,
+                    nonlinear_relative_tol=1e-3,
+                    line_search_fallback_alpha=0.1,
                 ),
                 plot_convergence=False,
                 filename_base=filename_base,
@@ -245,10 +246,6 @@ def run_mold(
         u, _, _ = _execute()
 
     u = u.reshape((-1, 6))
-
-    # if not isinstance(debug_info, NullDebugInfo):
-    #     print('close debug HDF5 file')
-    #     debug_info.file.close()
 
     return u, fabric, dyn_bcs
 
@@ -331,8 +328,10 @@ if __name__ == "__main__":
     flags = [
         (DebugOutputQuantities.NODE_SOLUTION, DebugOutputStage.NONLINEAR_SOLVE),
         (DebugOutputQuantities.NODE_RESIDUAL, DebugOutputStage.NONLINEAR_SOLVE),
+        (DebugOutputQuantities.LINE_SEARCH_ALPHA, DebugOutputStage.NONLINEAR_SOLVE),
+        # (DebugOutputQuantities.ELEMENT_RESIDUAL,  DebugOutputStage.NONLINEAR_SOLVE),
     ]
-    flags = None
+    # flags = None
     # with cregate_debu
     run_mold(
         strain_measure=cli_args.strain_measure,
