@@ -18,6 +18,7 @@ from experiments.common import (
     CONTACT_MODELS,
     SOLVERS,
 )
+
 def make_pre_strain_schedule(
     load_steps: Sequence[float],
     schedule: Sequence[str] = ("LOAD", "RELAX", "RELAX"),
@@ -52,10 +53,9 @@ def make_bc_schedule(
         stages=schedule,
     )
 
-
 def run_tension(
     fabric: VTMSBundle | VTMSFabric | None = None,
-    fabric_path: str = "experiments/benchmarks/initial_single_fiber/initial_single_fiber.fab",
+    fabric_path: str = "experiments/benchmarks/data/angle_interlock/initial_single_fiber.fab",
     contact_model: jax.tree_util.Partial | str = elastic_contact_truss_tanh,
     contact_params: ContactParams | None = None,
     strain_measure: StrainMeasure | str = StrainMeasure.GREEN_LAGRANGE,
