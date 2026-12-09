@@ -25,6 +25,7 @@ from typing import Callable, Any
 
 from flax import struct
 
+# os.environ["XLA_PYTHON_CLIENT_MEM_FRACTION"] = "0.90"
 @dataclass
 class PreprocessedBVP:
     ebc: ElementBatchCollection
@@ -85,14 +86,70 @@ def __get_jacobian_indices(
     cols, rows = jax.vmap(jnp.meshgrid)(dof_map, dof_map)
     return jnp.vstack([rows.ravel(), cols.ravel()]).T
 
+def _check_dof_limit(max_dof: int | jnp.ndarray) -> None:
+    if int(max_dof) > 2_147_483_647:
+        raise ValueError(
+            f"Maximum degree of freedom index ({int(max_dof)}) exceeds 2,147,483,647 (2^31 - 1). "
+            "64-bit bit-packed Jacobian keys require DOF indices <= 2^31 - 1 to prevent "
+            "sign-bit overflow and key corruption in radix sort."
+        )
+
+
+@partial(jax.jit, static_argnames=["i", "E", "N", "U"])
+def __get_jacobian_packed_keys(
+    i: int,
+    E: tuple[int, ...],
+    N: tuple[int, ...],                                                                                                                                                                                            
+    U: tuple[int, ...],
+    connectivity: jnp.ndarray,
+    EN_offsets: jnp.ndarray,
+) -> jnp.ndarray:
+    dof_map = ebc_get_dof_map(
+        i=i,
+        E=E,
+        N=N,
+        U=U,
+        connectivity=connectivity,
+        EN_offsets=EN_offsets,
+    ).astype(jnp.int64)
+
+    # Guard against DOF index exceeding 31-bit capacity (2,147,483,647)
+    if dof_map.size > 0:
+        jax.debug.callback(_check_dof_limit, jnp.max(dof_map))
+
+    cols, rows = jax.vmap(jnp.meshgrid)(dof_map, dof_map)
+    # Pack (row, col) into a single 64-bit integer
+    return (rows.ravel() << 32) | (cols.ravel() & 0xFFFFFFFF)
+
 
 @jax.jit
-def _calculate_jacobian_unique_nnz_jax_jit(
+def _calculate_jacobian_unique_nnz_packed(
     ebc: ElementBatchCollection,
-):
+) -> jnp.ndarray:
     """
     Returns the number of non-zeros in the Jacobian for a collection of batches of elements,
-    ignoring any effect of constraints on the sparsity pattern.
+    computed on GPU using 1D packed radix sort (CUB) to keep VRAM usage under ~380 MB.
+    """ 
+    keys = jnp.concatenate(
+        [
+            __get_jacobian_packed_keys(
+                i, ebc.E, ebc.N, ebc.U, ebc.connectivity, ebc.EN_offsets
+            )
+            for i in range(ebc.B)
+        ]
+    )
+    # 1D radix sort using NVIDIA CUB on GPU (~384 MB peak memory vs 8.81 GiB with lexsort)
+    sorted_keys = jnp.sort(keys)
+    diff = jnp.diff(sorted_keys)
+    return jnp.sum(jnp.append(True, diff != 0))
+
+
+@jax.jit
+def _calculate_jacobian_unique_nnz_lexsort(
+    ebc: ElementBatchCollection,
+) -> jnp.ndarray:
+    """
+    Returns the number of non-zeros in the Jacobian using 2D coordinate lexsort.
     """
     non_zero_indices = jnp.vstack(
         [
@@ -112,36 +169,51 @@ def _calculate_jacobian_unique_nnz_jax_jit(
     uniq_mask = jnp.append(True, (diff != 0).any(axis=1))
     return jnp.sum(uniq_mask)
 
-def _calculate_jacobian_unique_nnz(                                                                                      
-        ebc: ElementBatchCollection,                                                                                         
-    ) -> int:                                                                                                                
-        """                                                                                                                  
-        Returns the number of non-zeros in the Jacobian for a collection of batches of elements,                             
-        computed on CPU using NumPy to avoid GPU VRAM allocation.                                                            
-        """                                                                                                                  
-        # Bring flat connectivity to host as NumPy int64                                                                     
-        conn = np.asarray(ebc.connectivity, dtype=np.int64)                                                                  
-        offsets = np.asarray(ebc.EN_offsets)
+
+def _calculate_jacobian_unique_nnz(
+    ebc: ElementBatchCollection,
+) -> jnp.ndarray:
+    """
+    Returns the number of non-zeros in the Jacobian for a collection of batches of elements.
+    Method is selectable via FE_JAX_NNZ_METHOD environment variable:
+      - 'packed'  (default): 1D 64-bit packed radix sort (~384 MB VRAM)
+      - 'lexsort': 2D coordinate lexsort (~8.8 GiB VRAM)
+    """
+    method = os.environ.get("FE_JAX_NNZ_METHOD", "packed").lower()
+    if method == "lexsort":
+        return _calculate_jacobian_unique_nnz_lexsort(ebc)
+    return _calculate_jacobian_unique_nnz_packed(ebc)
+
+# def _calculate_jacobian_unique_nnz_jaxless_jitless(
+#         ebc: ElementBatchCollection,                                                                                         
+#     ) -> int:                                                                                                                
+#         """                                                                                                                  
+#         Returns the number of non-zeros in the Jacobian for a collection of batches of elements,                             
+#         computed on CPU using NumPy to avoid GPU VRAM allocation.                                                            
+#         """                                                                                                                  
+#         # Bring flat connectivity to host as NumPy int64                                                                     
+#         conn = np.asarray(ebc.connectivity, dtype=np.int64)                                                                  
+#         offsets = np.asarray(ebc.EN_offsets)
         
-        all_keys = []
-        for i in range(ebc.B):
-            # Slice connectivity for batch i: shape (E[i], N[i])
-            batch_conn = conn[offsets[i] : offsets[i + 1]].reshape(ebc.E[i], ebc.N[i])
+#         all_keys = []
+#         for i in range(ebc.B):
+#             # Slice connectivity for batch i: shape (E[i], N[i])
+#             batch_conn = conn[offsets[i] : offsets[i + 1]].reshape(ebc.E[i], ebc.N[i])
             
-            # Element DOF map: shape (E, N * U)
-            # e.g. for node n and DOF u: n * U + u
-            dofs = (batch_conn[:, :, None] * ebc.U[i] + np.arange(ebc.U[i])).reshape(ebc.E[i], -1)
+#             # Element DOF map: shape (E, N * U)
+#             # e.g. for node n and DOF u: n * U + u
+#             dofs = (batch_conn[:, :, None] * ebc.U[i] + np.arange(ebc.U[i])).reshape(ebc.E[i], -1)
             
-            # All pairs (row, col) within each element
-            K = dofs.shape[1]
-            rows = np.repeat(dofs, K, axis=1).ravel()
-            cols = np.tile(dofs, (1, K)).ravel()
+#             # All pairs (row, col) within each element
+#             K = dofs.shape[1]
+#             rows = np.repeat(dofs, K, axis=1).ravel()
+#             cols = np.tile(dofs, (1, K)).ravel()
             
-            # Pack (row, col) into a single 64-bit int for fast 1D unique
-            keys = (rows << 32) | (cols & 0xFFFFFFFF)
-            all_keys.append(keys)
+#             # Pack (row, col) into a single 64-bit int for fast 1D unique
+#             keys = (rows << 32) | (cols & 0xFFFFFFFF)
+#             all_keys.append(keys)
             
-        return len(np.unique(np.concatenate(all_keys)))
+#         return len(np.unique(np.concatenate(all_keys)))
 
 @partial(jax.jit, static_argnames=("strain_measure",))
 def _calculate_jacobian_batch_element_kernel(
@@ -1153,6 +1225,10 @@ def preprocess_bvp_initial(
     D = vertices_vd.shape[1]
     U = element_batches[0].n_dofs_per_basis
     n_total_dofs = V * U + sum(global_values)
+    assert n_total_dofs <= 2_147_483_647, (
+        f"Total degrees of freedom ({n_total_dofs}) exceeds 2,147,483,647 (2^31 - 1). "
+        "64-bit bit-packed Jacobian keys require DOF indices <= 2^31 - 1."
+    )
 
     element_batches, base_batch_count, contact_batch_index = _append_contact_batches(
         element_batches, contact_batch_generator, u_0_g

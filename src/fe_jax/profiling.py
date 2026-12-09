@@ -509,6 +509,7 @@ class SegmentProfiler:
         self._token = None
         self.start_time: Optional[float] = None
         self.end_time: Optional[float] = None
+        self.peak_gpu_memory_gib: Optional[float] = None
 
     def __enter__(self):
         self._token = _ACTIVE_PROFILER.set(self)
@@ -521,6 +522,14 @@ class SegmentProfiler:
         if self.sync_jax:
             _sync_jax_devices()
         self.end_time = time.perf_counter()
+        try:
+            device = jax.devices()[0]
+            if hasattr(device, "memory_stats"):
+                mstats = device.memory_stats()
+                if mstats and "peak_bytes_in_use" in mstats:
+                    self.peak_gpu_memory_gib = mstats["peak_bytes_in_use"] / (1024**3)
+        except Exception:
+            pass
         if self._token is not None:
             _ACTIVE_PROFILER.reset(self._token)
             self._token = None
@@ -650,6 +659,8 @@ class SegmentProfiler:
         width = 96
         lines.append("=" * width)
         lines.append(f" {self.name} (Total Elapsed: {total_time:.4f}s)".center(width))
+        if self.peak_gpu_memory_gib is not None:
+            lines.append(f"Peak GPU VRAM In Use: {self.peak_gpu_memory_gib:.3f} GiB".center(width))
         lines.append("=" * width)
         lines.append(
             f"{'Segment':<20} | {'Calls':<6} | {'Total (s)':<10} | {'Cold (s)':<10} | {'Warm Avg (s)':<12} | {'% Total':<8} | {'JIT (s)':<8}"
@@ -713,6 +724,7 @@ class SegmentProfiler:
                 if (self.start_time and self.end_time)
                 else sum(s.duration for s in self.spans)
             ),
+            "peak_gpu_memory_gib": self.peak_gpu_memory_gib,
             "summary": self.get_summary(),
             "timeline": [
                 {
