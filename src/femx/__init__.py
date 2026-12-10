@@ -1,4 +1,4 @@
-"""fe_jax: GPU-accelerated multi-physics finite element analysis library in JAX."""
+"""femx: GPU-accelerated multi-physics finite element analysis library in JAX."""
 
 from __future__ import annotations
 
@@ -7,6 +7,8 @@ import jax
 jax.config.update("jax_enable_x64", True)
 
 __version__ = "0.2.0"
+
+from jetsci.jax_linear import CSRMatrix
 
 from .fem import (
     ConstraintSystem,
@@ -18,6 +20,7 @@ from .fem import (
     MultiPointConstraint,
     NeumannBC,
     PeriodicBC,
+    SparsityPattern,
 )
 from .mesh import (
     Mesh,
@@ -47,22 +50,6 @@ from .reference import (
     ReferenceElement,
     get_reference_element,
     make_quadrature,
-)
-from .solvers import (
-    BlockJacobiPreconditioner,
-    ChebyshevPreconditioner,
-    CSRMatrix,
-    JacobiPreconditioner,
-    LinearSolveInfo,
-    LinearSolverConfig,
-    NonlinearSolveInfo,
-    NonlinearSolverConfig,
-    SmoothedAggregationAMG,
-    SparsityPattern,
-    newton_solve,
-    solve_cg,
-    solve_direct,
-    solve_gmres,
 )
 
 __all__ = [
@@ -96,27 +83,14 @@ __all__ = [
     "MultiPointConstraint",
     "ConstraintSystem",
     "FieldOutput",
+    "SparsityPattern",
+    "CSRMatrix",
     # Physics
     "PhysicsModel",
     "DerivedQuantitySpec",
     "LinearElasticity",
     "Hyperelasticity",
     "HeatDiffusion",
-    # Solvers
-    "CSRMatrix",
-    "SparsityPattern",
-    "LinearSolverConfig",
-    "LinearSolveInfo",
-    "NonlinearSolverConfig",
-    "NonlinearSolveInfo",
-    "JacobiPreconditioner",
-    "BlockJacobiPreconditioner",
-    "ChebyshevPreconditioner",
-    "SmoothedAggregationAMG",
-    "solve_cg",
-    "solve_gmres",
-    "solve_direct",
-    "newton_solve",
     # Problem
     "SolverConfig",
     "Problem",

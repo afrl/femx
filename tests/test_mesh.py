@@ -9,7 +9,7 @@ from pathlib import Path
 import numpy as np
 import pytest
 
-from fe_jax.mesh import (
+from femx.mesh import (
     Mesh,
     box_hex,
     box_tet,
@@ -23,7 +23,7 @@ from fe_jax.mesh import (
     unit_square_tri,
     write_vtu,
 )
-from fe_jax.reference import CellType, get_reference_element, make_quadrature
+from femx.reference import CellType, get_reference_element, make_quadrature
 
 
 def _compute_jacobians(mesh: Mesh) -> tuple[np.ndarray, np.ndarray]:
@@ -59,13 +59,13 @@ def _compute_boundary_measure(mesh: Mesh) -> float:
 
 
 def test_meshio_is_not_eagerly_imported() -> None:
-    """Importing fe_jax.mesh must not import optional meshio or forbidden FEA libs."""
+    """Importing femx.mesh must not import optional meshio or forbidden FEA libs."""
+    assert "jetsci" in sys.modules
     assert "meshio" not in sys.modules
     assert "basix" not in sys.modules
     assert "fenics_basix" not in sys.modules
     assert "igl" not in sys.modules
     assert "libigl" not in sys.modules
-    assert "jetsci" not in sys.modules
     assert "petsc4py" not in sys.modules
 
 

@@ -2,7 +2,7 @@
 
 ## 1. Universal Tensor & Indexing Conventions
 
-Throughout `fe_jax`, batched element-quadrature arrays follow consistent index ordering:
+Throughout `femx`, batched element-quadrature arrays follow consistent index ordering:
 
 - Primary field at quadrature points: `u_q` of shape `(E, Q, U)` where `E` is the number of elements, `Q` is the number of quadrature points per element, and `U` is the number of field components.
 - Physical field gradient: `grad_u_q` of shape `(E, Q, U, D)` with
@@ -37,7 +37,7 @@ For linear models supplying `material_tangent` $C_{ijkl}$ (and optional `reactio
 
 $$K_{e, a U + i, b U + k} = \sum_{j,l} C_{i j k l} \left(\sum_q \frac{\partial \phi_a}{\partial x_j} \frac{\partial \phi_b}{\partial x_l} \text{JxW}_{e,q}\right) + M_{ik} \sum_q \phi_a \phi_b \text{JxW}_{e,q}.$$
 
-For nonlinear or custom models returning `material_tangent = None`, element tangents are computed automatically on GPU via `jax.vmap(jax.jacfwd(...))`. Element matrices scatter-add into a precomputed `int32` CSR sparsity pattern in a single fused GPU kernel (`assemble_csr_data`), and matrix-vector products execute via cuSPARSE-backed `jax.experimental.sparse.BCSR`.
+For nonlinear or custom models returning `material_tangent = None`, element tangents are computed automatically on GPU via `jax.vmap(jax.jacfwd(...))`. Element matrices scatter-add into a precomputed `int32` CSR sparsity pattern in a single fused GPU kernel (`femx.fem.sparse.assemble_csr_data`), producing a `jetsci.jax_linear.CSRMatrix` whose matrix-vector products execute via coalesced ELLPACK kernels or cuSPARSE-backed `jax.experimental.sparse.BCSR`.
 
 ## 4. Boundary Conditions & Constraint Elimination
 
@@ -57,11 +57,14 @@ $$u = T \hat{u} + g,$$
 
 yielding the symmetric reduced system $(T^T K T)\hat{u} = T^T (b - K g)$ (and $T^T R(T \hat{u} + g) = 0$ for nonlinear problems).
 
-## 5. Preconditioners, Nonlinear Solves & Implicit Differentiation
+## 5. Preconditioners, Nonlinear Solves & Implicit Differentiation (`jetsci`)
 
-- **Preconditioners**: `JacobiPreconditioner`, `BlockJacobiPreconditioner` (closed-form batched $2\times 2$/$3\times 3$ nodal inverses with roller-BC masking), `ChebyshevPreconditioner` (Lanczos spectral-radius estimation + SPD Chebyshev polynomial, 100% on-device), and `SmoothedAggregationAMG` (vectorized heavy-edge double-pairwise aggregation, smoothed prolongators, symmetric SPD V-cycle running 100% on GPU).
-- **Nonlinear Newton-Raphson** (`newton_solve`): Projects initial guess onto Dirichlet values before step 0, defines a symmetric-Jacobian masked residual $R_{\text{bc}}(u, p)$ using $u_{\text{eff}} = \text{where}(m, g_D, u)$, and applies Armijo backtracking with an explicit IEEE-754 `NaN`/`Inf` guard so inverted trial states ($\det F \le 0$) are always rejected.
-- **Automatic Differentiation**:
+All linear solvers, nonlinear solvers, and preconditioners used by `femx` are provided by `jetsci` (`jetsci.jax_linear` and `jetsci.jax_newton_raph`); `femx` itself contains no solver implementations.
+
+- **Preconditioners** (`jetsci.jax_linear`): `JacobiPreconditioner`, `BlockJacobiPreconditioner` (closed-form batched $2\times 2$/$3\times 3$ nodal inverses with roller-BC masking), `ChebyshevPreconditioner` (Lanczos spectral-radius estimation + SPD Chebyshev polynomial, 100% on-device), and `SmoothedAggregationAMG` (vectorized heavy-edge double-pairwise aggregation, smoothed prolongators, symmetric SPD V-cycle running 100% on GPU).
+- **Linear Solvers** (`jetsci.jax_linear`): `solve_cg`, right-preconditioned restarted `solve_gmres`, `solve_direct`, and `solve_linear`.
+- **Nonlinear Newton-Raphson** (`jetsci.jax_newton_raph.newton_solve`): Projects initial guess onto Dirichlet values before step 0, defines a symmetric-Jacobian masked residual $R_{\text{bc}}(u, p)$ using $u_{\text{eff}} = \text{where}(m, g_D, u)$, and applies Armijo backtracking with an explicit IEEE-754 `NaN`/`Inf` guard so inverted trial states ($\det F \le 0$) are always rejected.
+- **Automatic Differentiation** (`jetsci.jax_linear` & `jetsci.jax_newton_raph`):
   - Linear Krylov solvers wrap `jax.lax.custom_linear_solve` (symmetric for CG; with explicit `transpose_solve` for GMRES).
   - Nonlinear solves implement the Implicit Function Theorem via `@jax.custom_jvp` + `jax.lax.custom_linear_solve`, solving $J_u \dot{u} = -J_p \dot{p}$ at the converged root $u^*$ so both `jax.jacfwd` and `jax.grad` compute exact sensitivities without differentiating through Newton iterations.
 

@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from typing import Callable, Sequence
+from typing import Any, Callable, Sequence
 
 import jax
 import jax.numpy as jnp
@@ -11,8 +11,8 @@ import numpy as np
 from ..mesh.mesh import Mesh
 from ..reference.elements import ReferenceElement, get_reference_element
 from ..reference.quadrature import QuadratureRule, make_quadrature
-from ..solvers.sparse import SparsityPattern, build_sparsity_pattern
 from .geometry import ElementGeometry, compute_element_geometry
+from .sparse import SparsityPattern, build_sparsity_pattern
 
 
 class FunctionSpace:
@@ -79,6 +79,7 @@ class FunctionSpace:
         self._lumped_mass_diag: jax.Array | None = None
         self._consistent_mass_diag: jax.Array | None = None
         self._has_positive_lumped_mass: bool | None = None
+        self._projection_cache: dict[str, Any] = {}
 
     @property
     def mesh(self) -> Mesh:

@@ -7,8 +7,7 @@ import jax.numpy as jnp
 import numpy as np
 import pytest
 
-from fe_jax import (
-    BlockJacobiPreconditioner,
+from femx import (
     CellType,
     DirichletBC,
     FunctionSpace,
@@ -27,9 +26,13 @@ from fe_jax import (
     rectangle_tri,
     unit_interval,
 )
-from fe_jax.fem.assembly import assemble_element_stiffness
-from fe_jax.solvers.linear import solve_cg, solve_gmres
-from fe_jax.solvers.sparse import extract_nodal_blocks_csr
+from femx.fem.assembly import assemble_element_stiffness
+from jetsci.jax_linear import (
+    BlockJacobiPreconditioner,
+    extract_nodal_blocks_csr,
+    solve_cg,
+    solve_gmres,
+)
 
 
 # ---------------------------------------------------------------------------

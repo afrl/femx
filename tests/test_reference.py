@@ -8,7 +8,7 @@ import sys
 import numpy as np
 import pytest
 
-from fe_jax.reference import (
+from femx.reference import (
     CellType,
     QuadratureRule,
     ReferenceElement,
@@ -261,5 +261,5 @@ def test_reference_validation_and_integrity() -> None:
     assert phi_1d.shape == (3, 2)
     assert dphi_1d.shape == (3, 2, 1)
 
-    forbidden = {"basix", "fenics_basix", "igl", "libigl", "jetsci", "petsc4py"}
+    forbidden = {"basix", "fenics_basix", "igl", "libigl", "petsc4py"}
     assert not (forbidden & set(sys.modules))

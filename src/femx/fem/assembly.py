@@ -7,11 +7,12 @@ from typing import Any, Callable, Sequence
 import jax
 import jax.numpy as jnp
 import numpy as np
+from jetsci.jax_linear import CSRMatrix
 
 from ..physics.base import PhysicsModel
-from ..solvers.sparse import CSRMatrix, assemble_csr_data
 from .bcs import NeumannBC, integrate_neumann_bc
 from .space import FunctionSpace
+from .sparse import assemble_csr_data
 
 
 def _eval_body_force(

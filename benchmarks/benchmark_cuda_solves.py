@@ -1,4 +1,4 @@
-"""Reproducible CUDA GPU benchmark comparing untouched baseline `femx` vs improved `fe_jax`.
+"""Reproducible CUDA GPU benchmark comparing untouched baseline `femx` vs improved `femx`.
 
 Follows SPEC §4.3 strictly:
 - Runs baseline (`/home/ballarmk/dev/femx/src`, READ-ONLY) and improved
@@ -361,10 +361,10 @@ def _run_improved_worker(out_dir: Path) -> None:
 
     sys.path.insert(0, str(IMPROVED_SRC))
     import jax
-    import fe_jax as fj  # noqa: E402
+    import femx as fx  # noqa: E402
 
-    assert str(Path(fj.__file__).resolve()).startswith(str(IMPROVED_SRC.resolve())), (
-        f"Improved imported wrong fe_jax: {fj.__file__}"
+    assert str(Path(fx.__file__).resolve()).startswith(str(IMPROVED_SRC.resolve())), (
+        f"Improved imported wrong femx: {fx.__file__}"
     )
     assert jax.default_backend() == "gpu", f"Expected CUDA GPU backend, got {jax.default_backend()!r}"
     assert jax.config.jax_enable_x64 is True
@@ -372,13 +372,13 @@ def _run_improved_worker(out_dir: Path) -> None:
     results: dict[str, Any] = {
         "backend": jax.default_backend(),
         "device_kind": jax.devices()[0].device_kind,
-        "fe_jax_file": str(Path(fj.__file__).resolve()),
+        "femx_file": str(Path(fx.__file__).resolve()),
         "nvidia_smi_start": _query_nvidia_smi(),
         "cases": {},
         "scalability_3d": {},
     }
 
-    def _bench_problem(prob: fj.Problem, configs: list[tuple[str, fj.SolverConfig, bool]]):
+    def _bench_problem(prob: fx.Problem, configs: list[tuple[str, fx.SolverConfig, bool]]):
         solvers_out: dict[str, Any] = {}
         ref_sol = None
         for label, cfg, reuse_op in configs:
@@ -403,34 +403,34 @@ def _run_improved_worker(out_dir: Path) -> None:
     # --- 1. 2D Heat Diffusion (101x101 and 201x201 Q1) ---
     for n_nodes in (101, 201):
         case_name = f"heat_2d_{n_nodes}x{n_nodes}"
-        mesh = fj.rectangle_quad(n_nodes - 1, n_nodes - 1)
-        space = fj.FunctionSpace(mesh, n_components=1)
-        physics = fj.HeatDiffusion(conductivity=1.0, dim=2)
+        mesh = fx.rectangle_quad(n_nodes - 1, n_nodes - 1)
+        space = fx.FunctionSpace(mesh, n_components=1)
+        physics = fx.HeatDiffusion(conductivity=1.0, dim=2)
         bcs = [
-            fj.DirichletBC.from_predicate(mesh, lambda x: x[:, 0] <= 1e-12, value=lambda x: np.sin(np.pi * x[:, 1])),
-            fj.DirichletBC.from_predicate(mesh, lambda x: x[:, 0] >= 1.0 - 1e-12, value=100.0),
+            fx.DirichletBC.from_predicate(mesh, lambda x: x[:, 0] <= 1e-12, value=lambda x: np.sin(np.pi * x[:, 1])),
+            fx.DirichletBC.from_predicate(mesh, lambda x: x[:, 0] >= 1.0 - 1e-12, value=100.0),
         ]
-        prob = fj.Problem(space, physics, dirichlet_bcs=bcs)
+        prob = fx.Problem(space, physics, dirichlet_bcs=bcs)
 
         configs = [
             (
                 "full_auto",
-                fj.SolverConfig(method="cg", preconditioner="auto", rtol=LINEAR_RTOL, atol=LINEAR_ATOL, max_iter=LINEAR_MAX_ITER),
+                fx.SolverConfig(method="cg", preconditioner="auto", rtol=LINEAR_RTOL, atol=LINEAR_ATOL, max_iter=LINEAR_MAX_ITER),
                 False,
             ),
             (
                 "full_chebyshev",
-                fj.SolverConfig(method="cg", preconditioner="chebyshev", rtol=LINEAR_RTOL, atol=LINEAR_ATOL, max_iter=LINEAR_MAX_ITER),
+                fx.SolverConfig(method="cg", preconditioner="chebyshev", rtol=LINEAR_RTOL, atol=LINEAR_ATOL, max_iter=LINEAR_MAX_ITER),
                 False,
             ),
             (
                 "full_amg",
-                fj.SolverConfig(method="cg", preconditioner="amg", rtol=LINEAR_RTOL, atol=LINEAR_ATOL, max_iter=LINEAR_MAX_ITER),
+                fx.SolverConfig(method="cg", preconditioner="amg", rtol=LINEAR_RTOL, atol=LINEAR_ATOL, max_iter=LINEAR_MAX_ITER),
                 False,
             ),
             (
                 "cached_amg",
-                fj.SolverConfig(method="cg", preconditioner="amg", rtol=LINEAR_RTOL, atol=LINEAR_ATOL, max_iter=LINEAR_MAX_ITER),
+                fx.SolverConfig(method="cg", preconditioner="amg", rtol=LINEAR_RTOL, atol=LINEAR_ATOL, max_iter=LINEAR_MAX_ITER),
                 True,
             ),
         ]
@@ -443,40 +443,40 @@ def _run_improved_worker(out_dir: Path) -> None:
     E, nu = 100.0, 0.25
     for n_nodes in (65, 129):
         case_name = f"elasticity_2d_{n_nodes}x{n_nodes}"
-        mesh = fj.rectangle_quad(n_nodes - 1, n_nodes - 1)
-        space = fj.FunctionSpace(mesh, n_components=2)
-        physics = fj.LinearElasticity(E=E, nu=nu, dim=2, formulation="plane_stress")
+        mesh = fx.rectangle_quad(n_nodes - 1, n_nodes - 1)
+        space = fx.FunctionSpace(mesh, n_components=2)
+        physics = fx.LinearElasticity(E=E, nu=nu, dim=2, formulation="plane_stress")
         bcs = [
-            fj.DirichletBC.from_predicate(mesh, lambda x: x[:, 0] <= 1e-12, value=[0.0, 0.0]),
-            fj.DirichletBC.from_predicate(mesh, lambda x: x[:, 0] >= 1.0 - 1e-12, value=0.05, component=0),
-            fj.DirichletBC.from_predicate(
+            fx.DirichletBC.from_predicate(mesh, lambda x: x[:, 0] <= 1e-12, value=[0.0, 0.0]),
+            fx.DirichletBC.from_predicate(mesh, lambda x: x[:, 0] >= 1.0 - 1e-12, value=0.05, component=0),
+            fx.DirichletBC.from_predicate(
                 mesh,
                 lambda x: x[:, 0] >= 1.0 - 1e-12,
                 value=lambda x: 0.02 * (1.0 + np.sin(np.pi * x[:, 1])),
                 component=1,
             ),
         ]
-        prob = fj.Problem(space, physics, dirichlet_bcs=bcs)
+        prob = fx.Problem(space, physics, dirichlet_bcs=bcs)
 
         configs = [
             (
                 "full_auto",
-                fj.SolverConfig(method="cg", preconditioner="auto", rtol=LINEAR_RTOL, atol=LINEAR_ATOL, max_iter=LINEAR_MAX_ITER),
+                fx.SolverConfig(method="cg", preconditioner="auto", rtol=LINEAR_RTOL, atol=LINEAR_ATOL, max_iter=LINEAR_MAX_ITER),
                 False,
             ),
             (
                 "full_chebyshev",
-                fj.SolverConfig(method="cg", preconditioner="chebyshev", rtol=LINEAR_RTOL, atol=LINEAR_ATOL, max_iter=LINEAR_MAX_ITER),
+                fx.SolverConfig(method="cg", preconditioner="chebyshev", rtol=LINEAR_RTOL, atol=LINEAR_ATOL, max_iter=LINEAR_MAX_ITER),
                 False,
             ),
             (
                 "full_amg",
-                fj.SolverConfig(method="cg", preconditioner="amg", rtol=LINEAR_RTOL, atol=LINEAR_ATOL, max_iter=LINEAR_MAX_ITER),
+                fx.SolverConfig(method="cg", preconditioner="amg", rtol=LINEAR_RTOL, atol=LINEAR_ATOL, max_iter=LINEAR_MAX_ITER),
                 False,
             ),
             (
                 "cached_amg",
-                fj.SolverConfig(method="cg", preconditioner="amg", rtol=LINEAR_RTOL, atol=LINEAR_ATOL, max_iter=LINEAR_MAX_ITER),
+                fx.SolverConfig(method="cg", preconditioner="amg", rtol=LINEAR_RTOL, atol=LINEAR_ATOL, max_iter=LINEAR_MAX_ITER),
                 True,
             ),
         ]
@@ -487,26 +487,26 @@ def _run_improved_worker(out_dir: Path) -> None:
 
     # --- 3. 3D GPU Scalability (improved branch only) ---
     # 3a. 3D Heat Diffusion: 25x25x25 nodes (24x24x24 Hex8 = 15,625 DOFs)
-    mesh_h3 = fj.box_hex(24, 24, 24)
-    space_h3 = fj.FunctionSpace(mesh_h3, n_components=1)
-    prob_h3 = fj.Problem(
+    mesh_h3 = fx.box_hex(24, 24, 24)
+    space_h3 = fx.FunctionSpace(mesh_h3, n_components=1)
+    prob_h3 = fx.Problem(
         space_h3,
-        fj.HeatDiffusion(conductivity=1.0, dim=3),
+        fx.HeatDiffusion(conductivity=1.0, dim=3),
         dirichlet_bcs=[
-            fj.DirichletBC.from_predicate(
+            fx.DirichletBC.from_predicate(
                 mesh_h3,
                 lambda x: x[:, 0] <= 1e-12,
                 value=lambda x: np.sin(np.pi * x[:, 1]) * np.sin(np.pi * x[:, 2]),
             ),
-            fj.DirichletBC.from_predicate(mesh_h3, lambda x: x[:, 0] >= 1.0 - 1e-12, value=100.0),
+            fx.DirichletBC.from_predicate(mesh_h3, lambda x: x[:, 0] >= 1.0 - 1e-12, value=100.0),
         ],
     )
     h3_solvers, _ = _bench_problem(
         prob_h3,
         [
-            ("full_chebyshev", fj.SolverConfig(method="cg", preconditioner="chebyshev", rtol=LINEAR_RTOL, atol=LINEAR_ATOL, max_iter=LINEAR_MAX_ITER), False),
-            ("full_amg", fj.SolverConfig(method="cg", preconditioner="amg", rtol=LINEAR_RTOL, atol=LINEAR_ATOL, max_iter=LINEAR_MAX_ITER), False),
-            ("cached_amg", fj.SolverConfig(method="cg", preconditioner="amg", rtol=LINEAR_RTOL, atol=LINEAR_ATOL, max_iter=LINEAR_MAX_ITER), True),
+            ("full_chebyshev", fx.SolverConfig(method="cg", preconditioner="chebyshev", rtol=LINEAR_RTOL, atol=LINEAR_ATOL, max_iter=LINEAR_MAX_ITER), False),
+            ("full_amg", fx.SolverConfig(method="cg", preconditioner="amg", rtol=LINEAR_RTOL, atol=LINEAR_ATOL, max_iter=LINEAR_MAX_ITER), False),
+            ("cached_amg", fx.SolverConfig(method="cg", preconditioner="amg", rtol=LINEAR_RTOL, atol=LINEAR_ATOL, max_iter=LINEAR_MAX_ITER), True),
         ],
     )
     results["scalability_3d"]["heat_3d_25x25x25_hex8"] = {
@@ -515,22 +515,22 @@ def _run_improved_worker(out_dir: Path) -> None:
     }
 
     # 3b. 3D Linear Elasticity: 17x17x17 nodes (16x16x16 Hex8 = 14,739 DOFs)
-    mesh_e3 = fj.box_hex(16, 16, 16)
-    space_e3 = fj.FunctionSpace(mesh_e3, n_components=3)
-    prob_e3 = fj.Problem(
+    mesh_e3 = fx.box_hex(16, 16, 16)
+    space_e3 = fx.FunctionSpace(mesh_e3, n_components=3)
+    prob_e3 = fx.Problem(
         space_e3,
-        fj.LinearElasticity(E=100.0, nu=0.25, dim=3),
+        fx.LinearElasticity(E=100.0, nu=0.25, dim=3),
         dirichlet_bcs=[
-            fj.DirichletBC.from_predicate(mesh_e3, lambda x: x[:, 0] <= 1e-12, value=[0.0, 0.0, 0.0]),
-            fj.DirichletBC.from_predicate(mesh_e3, lambda x: x[:, 0] >= 1.0 - 1e-12, value=[0.05, 0.02, -0.01]),
+            fx.DirichletBC.from_predicate(mesh_e3, lambda x: x[:, 0] <= 1e-12, value=[0.0, 0.0, 0.0]),
+            fx.DirichletBC.from_predicate(mesh_e3, lambda x: x[:, 0] >= 1.0 - 1e-12, value=[0.05, 0.02, -0.01]),
         ],
     )
     e3_solvers, _ = _bench_problem(
         prob_e3,
         [
-            ("full_chebyshev", fj.SolverConfig(method="cg", preconditioner="chebyshev", rtol=LINEAR_RTOL, atol=LINEAR_ATOL, max_iter=LINEAR_MAX_ITER), False),
-            ("full_amg", fj.SolverConfig(method="cg", preconditioner="amg", rtol=LINEAR_RTOL, atol=LINEAR_ATOL, max_iter=LINEAR_MAX_ITER), False),
-            ("cached_amg", fj.SolverConfig(method="cg", preconditioner="amg", rtol=LINEAR_RTOL, atol=LINEAR_ATOL, max_iter=LINEAR_MAX_ITER), True),
+            ("full_chebyshev", fx.SolverConfig(method="cg", preconditioner="chebyshev", rtol=LINEAR_RTOL, atol=LINEAR_ATOL, max_iter=LINEAR_MAX_ITER), False),
+            ("full_amg", fx.SolverConfig(method="cg", preconditioner="amg", rtol=LINEAR_RTOL, atol=LINEAR_ATOL, max_iter=LINEAR_MAX_ITER), False),
+            ("cached_amg", fx.SolverConfig(method="cg", preconditioner="amg", rtol=LINEAR_RTOL, atol=LINEAR_ATOL, max_iter=LINEAR_MAX_ITER), True),
         ],
     )
     results["scalability_3d"]["elasticity_3d_17x17x17_hex8"] = {
@@ -548,7 +548,7 @@ def _run_improved_worker(out_dir: Path) -> None:
 # ---------------------------------------------------------------------------
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description="CUDA GPU Benchmark: baseline femx vs improved fe_jax")
+    parser = argparse.ArgumentParser(description="CUDA GPU Benchmark: baseline femx vs improved femx")
     parser.add_argument("--mode", choices=["orchestrate", "baseline", "improved"], default="orchestrate")
     parser.add_argument("--out-dir", type=Path, default=None)
     args = parser.parse_args()
@@ -563,7 +563,7 @@ def main() -> None:
         return
 
     print("=" * 80)
-    print("CUDA GPU BENCHMARK: Untouched Baseline `femx` vs Improved `fe_jax`")
+    print("CUDA GPU BENCHMARK: Untouched Baseline `femx` vs Improved `femx`")
     print("=" * 80)
     print(
         "NOTE (Baseline Elasticity Bug): Baseline `elastic_isotropic` sets the shear "

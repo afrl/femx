@@ -10,11 +10,11 @@ import jax.numpy as jnp
 import numpy as np
 import scipy.sparse as sp
 from scipy.spatial import cKDTree
+from jetsci.jax_linear import CSRMatrix
 
 from ..mesh.mesh import Mesh
 from ..reference.elements import get_reference_element
 from ..reference.quadrature import make_quadrature
-from ..solvers.sparse import CSRMatrix
 from .geometry import compute_facet_geometry
 from .space import FunctionSpace
 

@@ -1,4 +1,5 @@
 jax
+jetsci
 numpy
 scipy
 

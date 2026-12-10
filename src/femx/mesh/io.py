@@ -33,7 +33,7 @@ def _import_meshio() -> Any:
         import meshio  # type: ignore[import-untyped]
     except ImportError as exc:
         raise ImportError(
-            "Install optional dependency 'meshio' (e.g. `pip install 'fea-in-jax[io]'`) "
+            "Install optional dependency 'meshio' (e.g. `pip install 'femx[io]'`) "
             "to use VTU/VTK mesh file I/O."
         ) from exc
     return meshio
@@ -79,7 +79,7 @@ def write_vtu(
 
 
 def read_mesh(path: str | Path, *, dim: int | None = None) -> Mesh:
-    """Read a mesh file supported by ``meshio`` into a ``fe_jax.mesh.Mesh``."""
+    """Read a mesh file supported by ``meshio`` into a ``femx.mesh.Mesh``."""
     meshio = _import_meshio()
     mio = meshio.read(str(path))
 

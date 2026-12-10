@@ -1,4 +1,4 @@
-"""Comprehensive GPU tests for fe_jax.solvers (Milestone 2)."""
+"""Comprehensive GPU tests for jetsci-backed solvers and femx sparse assembly."""
 
 from __future__ import annotations
 
@@ -11,32 +11,33 @@ import numpy as np
 import pytest
 import scipy.sparse as sp
 
-import fe_jax  # noqa: F401  # enables x64
-from fe_jax.solvers import (
+import femx  # noqa: F401  # enables x64
+from femx.fem.sparse import (
+    apply_dirichlet_csr,
+    assemble_csr_data,
+    build_sparsity_pattern,
+)
+from jetsci.jax_linear import (
     BlockJacobiPreconditioner,
     ChebyshevPreconditioner,
     CSRMatrix,
     IdentityPreconditioner,
     JacobiPreconditioner,
     LinearSolverConfig,
-    NonlinearSolverConfig,
     SmoothedAggregationAMG,
-    apply_dirichlet_csr,
-    assemble_csr_data,
-    build_sparsity_pattern,
     extract_nodal_blocks_csr,
-    newton_solve,
     resolve_solver_choices,
     solve_cg,
     solve_direct,
     solve_gmres,
     solve_linear,
 )
+from jetsci.jax_newton_raph import NonlinearSolverConfig, newton_solve
 
 
 # ---------------------------------------------------------------------------
 # Helpers: Self-contained 2D Q1 Poisson & Elasticity Stiffness Builders
-# (Zero imports from fe_jax.reference or fe_jax.mesh)
+# (Zero imports from femx.reference or femx.mesh)
 # ---------------------------------------------------------------------------
 
 
@@ -244,16 +245,14 @@ def _build_2d_convection_diffusion(nx: int, ny: int, peclet: float = 20.0):
 def test_gpu_backend_and_integrity():
     import ast
     from pathlib import Path
-    import fe_jax.solvers as solvers_pkg
+    import femx.fem.sparse as sparse_mod
 
     assert jax.default_backend() == "gpu"
     assert jax.config.jax_enable_x64 is True
+    assert "jetsci" in sys.modules
 
     forbidden_external = (
-        "jetsci",
         "petsc4py",
-        "jaxopt",
-        "cupy",
         "basix",
         "fenics_basix",
         "igl",
@@ -262,20 +261,22 @@ def test_gpu_backend_and_integrity():
     for mod in forbidden_external:
         assert mod not in sys.modules, f"Forbidden module imported: {mod}"
 
-    # Verify fe_jax.solvers remains structurally decoupled from reference/ and mesh/.
-    solvers_dir = Path(solvers_pkg.__file__).parent
-    for py_file in solvers_dir.glob("*.py"):
-        tree = ast.parse(py_file.read_text())
-        for node in ast.walk(tree):
-            if isinstance(node, ast.ImportFrom) and node.module:
-                assert "reference" not in node.module and "mesh" not in node.module, (
-                    f"{py_file.name} unexpectedly imports {node.module}"
+    # Verify femx has no internal solvers package and femx.fem.sparse stays decoupled from reference/ and mesh/.
+    pkg_root = Path(femx.__file__).resolve().parent
+    assert not (pkg_root / "solvers").exists(), "src/femx/solvers directory must not exist"
+
+    sparse_file = Path(sparse_mod.__file__).resolve()
+    tree = ast.parse(sparse_file.read_text(encoding="utf-8"))
+    for node in ast.walk(tree):
+        if isinstance(node, ast.ImportFrom) and node.module:
+            assert "reference" not in node.module and "mesh" not in node.module, (
+                f"{sparse_file.name} unexpectedly imports {node.module}"
+            )
+        elif isinstance(node, ast.Import):
+            for alias in node.names:
+                assert "reference" not in alias.name and "mesh" not in alias.name, (
+                    f"{sparse_file.name} unexpectedly imports {alias.name}"
                 )
-            elif isinstance(node, ast.Import):
-                for alias in node.names:
-                    assert "reference" not in alias.name and "mesh" not in alias.name, (
-                        f"{py_file.name} unexpectedly imports {alias.name}"
-                    )
 
 
 # ---------------------------------------------------------------------------

@@ -1,5 +1,7 @@
 """Physics-agnostic finite element discretization, boundary conditions, assembly, and fields."""
 
+from jetsci.jax_linear import CSRMatrix
+
 from .assembly import (
     assemble_element_stiffness,
     assemble_external_load,
@@ -26,8 +28,19 @@ from .geometry import (
     compute_facet_geometry,
 )
 from .space import FunctionSpace
+from .sparse import (
+    SparsityPattern,
+    apply_dirichlet_csr,
+    assemble_csr_data,
+    build_sparsity_pattern,
+)
 
 __all__ = [
+    "CSRMatrix",
+    "SparsityPattern",
+    "build_sparsity_pattern",
+    "assemble_csr_data",
+    "apply_dirichlet_csr",
     "ElementGeometry",
     "FacetGeometry",
     "compute_element_geometry",

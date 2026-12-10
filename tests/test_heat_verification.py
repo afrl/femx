@@ -22,22 +22,22 @@ import jax.numpy as jnp
 import numpy as np
 import pytest
 
-import fe_jax as fj
+import femx as fx
 
 
 # ---------------------------------------------------------------------------
 # Helpers
 # ---------------------------------------------------------------------------
 
-def _distorted_quad_mesh(nx: int = 4, ny: int = 4, amp: float = 0.18) -> fj.Mesh:
-    base = fj.rectangle_quad(nx, ny)
+def _distorted_quad_mesh(nx: int = 4, ny: int = 4, amp: float = 0.18) -> fx.Mesh:
+    base = fx.rectangle_quad(nx, ny)
     verts = base.vertices.copy()
     x, y = verts[:, 0], verts[:, 1]
     hx, hy = 1.0 / nx, 1.0 / ny
     interior = (x > 1e-12) & (x < 1.0 - 1e-12) & (y > 1e-12) & (y < 1.0 - 1e-12)
     verts[interior, 0] += amp * hx * np.sin(2.0 * np.pi * x[interior]) * np.sin(np.pi * y[interior])
     verts[interior, 1] += amp * hy * np.sin(np.pi * x[interior]) * np.cos(2.0 * np.pi * y[interior])
-    return fj.Mesh(vertices=verts, cells=base.cells, cell_type=base.cell_type, degree=base.degree)
+    return fx.Mesh(vertices=verts, cells=base.cells, cell_type=base.cell_type, degree=base.degree)
 
 
 def _convergence_rates(hs: list[float], errs: list[float]) -> list[float]:
@@ -72,7 +72,7 @@ def _manufactured_2d_heat(k: float):
     return T_exact, grad_T_exact, flux_exact, source_Q
 
 
-def _boundary_heat_flux_integral_2d(sol: fj.Solution) -> float:
+def _boundary_heat_flux_integral_2d(sol: fx.Solution) -> float:
     """Compute boundary integral int_{dOmega} q_h . n dGamma via exact element traces on [0,1]^2."""
     mesh = sol.space.mesh
     assert mesh.dim == 2
@@ -138,16 +138,16 @@ def _boundary_heat_flux_integral_2d(sol: fj.Solution) -> float:
 def test_patch_1d_heat():
     """1D linear temperature patch test."""
     k = 4.5
-    mesh = fj.unit_interval(10, x0=0.0, x1=2.0)
-    space = fj.FunctionSpace(mesh, n_components=1)
-    physics = fj.HeatDiffusion(conductivity=k, dim=1)
+    mesh = fx.unit_interval(10, x0=0.0, x1=2.0)
+    space = fx.FunctionSpace(mesh, n_components=1)
+    physics = fx.HeatDiffusion(conductivity=k, dim=1)
 
     T_fn = lambda x: 3.5 * x[:, 0] + 10.0
     grad_const = np.array([3.5], dtype=np.float64)
     q_const = -k * grad_const
 
-    sol = fj.Problem(space, physics, dirichlet_bcs=[fj.DirichletBC.on_boundary(mesh, T_fn)]).solve(
-        fj.SolverConfig(method="direct")
+    sol = fx.Problem(space, physics, dirichlet_bcs=[fx.DirichletBC.on_boundary(mesh, T_fn)]).solve(
+        fx.SolverConfig(method="direct")
     )
     T_norm = float(np.linalg.norm(T_fn(mesh.vertices)))
     assert sol.l2_error(T_fn) / T_norm < 1e-12
@@ -162,22 +162,22 @@ def test_patch_1d_heat():
 def test_patch_2d_heat(mesh_kind: str, anisotropic: bool):
     """2D heat diffusion patch tests on tri, quad, distorted quad; isotropic & anisotropic K."""
     if mesh_kind == "tri":
-        mesh = fj.rectangle_tri(4, 4)
+        mesh = fx.rectangle_tri(4, 4)
     elif mesh_kind == "quad":
-        mesh = fj.rectangle_quad(4, 4)
+        mesh = fx.rectangle_quad(4, 4)
     else:
         mesh = _distorted_quad_mesh(4, 4)
 
     K = np.array([[3.2, 0.9], [0.9, 1.7]], dtype=np.float64) if anisotropic else 2.5
-    space = fj.FunctionSpace(mesh, n_components=1)
-    physics = fj.HeatDiffusion(conductivity=K, dim=2)
+    space = fx.FunctionSpace(mesh, n_components=1)
+    physics = fx.HeatDiffusion(conductivity=K, dim=2)
 
     grad_const = np.array([2.5, -4.0], dtype=np.float64)
     T_fn = lambda x: x @ grad_const + 1.2
     q_const = -(K @ grad_const) if anisotropic else -K * grad_const
 
-    sol = fj.Problem(space, physics, dirichlet_bcs=[fj.DirichletBC.on_boundary(mesh, T_fn)]).solve(
-        fj.SolverConfig(rtol=1e-13, atol=1e-14)
+    sol = fx.Problem(space, physics, dirichlet_bcs=[fx.DirichletBC.on_boundary(mesh, T_fn)]).solve(
+        fx.SolverConfig(rtol=1e-13, atol=1e-14)
     )
     T_ref = T_fn(mesh.vertices)
     assert float(np.linalg.norm(np.asarray(sol.u[:, 0]) - T_ref)) / float(np.linalg.norm(T_ref)) < 1e-11
@@ -191,21 +191,21 @@ def test_patch_2d_heat(mesh_kind: str, anisotropic: bool):
 @pytest.mark.parametrize("anisotropic", [False, True])
 def test_patch_3d_heat(mesh_kind: str, anisotropic: bool):
     """3D heat diffusion patch tests on tet and hex; isotropic & anisotropic SPD K."""
-    mesh = fj.box_tet(3, 3, 3) if mesh_kind == "tet" else fj.box_hex(3, 3, 3)
+    mesh = fx.box_tet(3, 3, 3) if mesh_kind == "tet" else fx.box_hex(3, 3, 3)
     K = (
         np.array([[4.0, 0.7, -0.3], [0.7, 2.5, 0.5], [-0.3, 0.5, 1.8]], dtype=np.float64)
         if anisotropic
         else 3.0
     )
-    space = fj.FunctionSpace(mesh, n_components=1)
-    physics = fj.HeatDiffusion(conductivity=K, dim=3)
+    space = fx.FunctionSpace(mesh, n_components=1)
+    physics = fx.HeatDiffusion(conductivity=K, dim=3)
 
     grad_const = np.array([1.5, -2.0, 3.2], dtype=np.float64)
     T_fn = lambda x: x @ grad_const + 5.0
     q_const = -(K @ grad_const) if anisotropic else -K * grad_const
 
-    sol = fj.Problem(space, physics, dirichlet_bcs=[fj.DirichletBC.on_boundary(mesh, T_fn)]).solve(
-        fj.SolverConfig(rtol=1e-13, atol=1e-14)
+    sol = fx.Problem(space, physics, dirichlet_bcs=[fx.DirichletBC.on_boundary(mesh, T_fn)]).solve(
+        fx.SolverConfig(rtol=1e-13, atol=1e-14)
     )
     T_ref = T_fn(mesh.vertices)
     assert float(np.linalg.norm(np.asarray(sol.u[:, 0]) - T_ref)) / float(np.linalg.norm(T_ref)) < 1e-11
@@ -228,14 +228,14 @@ def test_mixed_dirichlet_neumann_inward_heat_flux():
     Q = 6.0
     h_L = 4.5  # inward heat flux at x=L => k * T'(L) = h_L
 
-    mesh1 = fj.unit_interval(8, x0=0.0, x1=L, degree=2)
-    space1 = fj.FunctionSpace(mesh1, n_components=1)
-    phys1 = fj.HeatDiffusion(conductivity=k, dim=1)
-    bc_d1 = fj.DirichletBC.from_predicate(mesh1, lambda x: x[:, 0] <= 1e-12, value=T0)
-    bc_n1 = fj.NeumannBC.on_boundary(mesh1, lambda x: x[:, 0] >= L - 1e-12, value=h_L)
-    sol1 = fj.Problem(
+    mesh1 = fx.unit_interval(8, x0=0.0, x1=L, degree=2)
+    space1 = fx.FunctionSpace(mesh1, n_components=1)
+    phys1 = fx.HeatDiffusion(conductivity=k, dim=1)
+    bc_d1 = fx.DirichletBC.from_predicate(mesh1, lambda x: x[:, 0] <= 1e-12, value=T0)
+    bc_n1 = fx.NeumannBC.on_boundary(mesh1, lambda x: x[:, 0] >= L - 1e-12, value=h_L)
+    sol1 = fx.Problem(
         space1, phys1, dirichlet_bcs=[bc_d1], neumann_bcs=[bc_n1], body_force=lambda x: np.full(x.shape[0], Q)
-    ).solve(fj.SolverConfig(method="direct"))
+    ).solve(fx.SolverConfig(method="direct"))
 
     T_ex1 = lambda x: T0 + ((h_L + Q * L) / k) * x[:, 0] - (Q / (2.0 * k)) * (x[:, 0] ** 2)
     q_ex1 = lambda x: -k * (((h_L + Q * L) / k) - (Q / k) * x[:, 0])[:, None]
@@ -248,18 +248,18 @@ def test_mixed_dirichlet_neumann_inward_heat_flux():
     k_grad = K @ grad_const  # outward (K grad T) = -q
     T_ex2 = lambda x: x @ grad_const + 4.0
 
-    mesh2 = fj.rectangle_quad(6, 6)
-    space2 = fj.FunctionSpace(mesh2, n_components=1)
-    phys2 = fj.HeatDiffusion(conductivity=K, dim=2)
+    mesh2 = fx.rectangle_quad(6, 6)
+    space2 = fx.FunctionSpace(mesh2, n_components=1)
+    phys2 = fx.HeatDiffusion(conductivity=K, dim=2)
     bcs_d = [
-        fj.DirichletBC.from_predicate(mesh2, lambda x: (x[:, 0] <= 1e-12) | (x[:, 1] <= 1e-12), value=T_ex2)
+        fx.DirichletBC.from_predicate(mesh2, lambda x: (x[:, 0] <= 1e-12) | (x[:, 1] <= 1e-12), value=T_ex2)
     ]
     bcs_n = [
-        fj.NeumannBC.on_boundary(mesh2, lambda x: x[:, 0] >= 1.0 - 1e-12, value=float(k_grad[0])),
-        fj.NeumannBC.on_boundary(mesh2, lambda x: x[:, 1] >= 1.0 - 1e-12, value=float(k_grad[1])),
+        fx.NeumannBC.on_boundary(mesh2, lambda x: x[:, 0] >= 1.0 - 1e-12, value=float(k_grad[0])),
+        fx.NeumannBC.on_boundary(mesh2, lambda x: x[:, 1] >= 1.0 - 1e-12, value=float(k_grad[1])),
     ]
-    sol2 = fj.Problem(space2, phys2, dirichlet_bcs=bcs_d, neumann_bcs=bcs_n).solve(
-        fj.SolverConfig(rtol=1e-13, atol=1e-14)
+    sol2 = fx.Problem(space2, phys2, dirichlet_bcs=bcs_d, neumann_bcs=bcs_n).solve(
+        fx.SolverConfig(rtol=1e-13, atol=1e-14)
     )
     assert sol2.l2_error(T_ex2) < 1e-11
     q2 = sol2.compute_derived("heat_flux")
@@ -289,7 +289,7 @@ def test_heat_mesh_refinement_convergence(
     """Verify optimal FE convergence rates for T (L2, H1) and derived grad T & q (L2)."""
     k = 2.25
     T_ex, g_ex, q_ex, Q_fn = _manufactured_2d_heat(k)
-    physics = fj.HeatDiffusion(conductivity=k, dim=2)
+    physics = fx.HeatDiffusion(conductivity=k, dim=2)
 
     hs: list[float] = []
     T_l2_errs: list[float] = []
@@ -299,15 +299,15 @@ def test_heat_mesh_refinement_convergence(
 
     for n in ns:
         mesh = (
-            fj.rectangle_tri(n, n, degree=degree)
+            fx.rectangle_tri(n, n, degree=degree)
             if cell_kind == "tri"
-            else fj.rectangle_quad(n, n, degree=degree)
+            else fx.rectangle_quad(n, n, degree=degree)
         )
         qdeg = 2 * degree + 2
-        space = fj.FunctionSpace(mesh, n_components=1, quadrature_degree=qdeg)
-        bc = fj.DirichletBC.on_boundary(mesh, T_ex)
-        sol = fj.Problem(space, physics, dirichlet_bcs=[bc], body_force=Q_fn).solve(
-            fj.SolverConfig(rtol=1e-12, atol=1e-14)
+        space = fx.FunctionSpace(mesh, n_components=1, quadrature_degree=qdeg)
+        bc = fx.DirichletBC.on_boundary(mesh, T_ex)
+        sol = fx.Problem(space, physics, dirichlet_bcs=[bc], body_force=Q_fn).solve(
+            fx.SolverConfig(rtol=1e-12, atol=1e-14)
         )
 
         hs.append(1.0 / n)
@@ -335,15 +335,15 @@ def test_heat_physical_consistency_fourier_and_energy_conservation():
     """Verify Fourier's law, flux magnitude, and discrete energy conservation under refinement."""
     # Fourier's law & flux magnitude on anisotropic 2D problem
     K = np.array([[3.0, 0.75], [0.75, 1.4]], dtype=np.float64)
-    mesh = fj.rectangle_quad(10, 10)
-    space = fj.FunctionSpace(mesh, n_components=1)
-    phys_aniso = fj.HeatDiffusion(conductivity=K, dim=2)
-    sol_aniso = fj.Problem(
+    mesh = fx.rectangle_quad(10, 10)
+    space = fx.FunctionSpace(mesh, n_components=1)
+    phys_aniso = fx.HeatDiffusion(conductivity=K, dim=2)
+    sol_aniso = fx.Problem(
         space,
         phys_aniso,
-        dirichlet_bcs=[fj.DirichletBC.on_boundary(mesh, lambda x: np.sin(np.pi * x[:, 0]) + 0.5 * x[:, 1])],
+        dirichlet_bcs=[fx.DirichletBC.on_boundary(mesh, lambda x: np.sin(np.pi * x[:, 0]) + 0.5 * x[:, 1])],
         body_force=lambda x: np.full(x.shape[0], 5.0),
-    ).solve(fj.SolverConfig(rtol=1e-12, atol=1e-14))
+    ).solve(fx.SolverConfig(rtol=1e-12, atol=1e-14))
 
     grad_T = np.asarray(sol_aniso.compute_derived("temperature_gradient").quadrature_values)
     q = np.asarray(sol_aniso.compute_derived("heat_flux").quadrature_values)
@@ -356,20 +356,20 @@ def test_heat_physical_consistency_fourier_and_energy_conservation():
 
     # Discrete energy conservation: |int Q dOmega - int_{dOmega} q . n dGamma| / |int Q dOmega|
     k = 2.0
-    phys_iso = fj.HeatDiffusion(conductivity=k, dim=2)
+    phys_iso = fx.HeatDiffusion(conductivity=k, dim=2)
 
     # (a) Smooth source on Q1 mesh (n = 8, 16, 32): converges O(h^2) to 0
     Q_smooth = lambda x: 10.0 * np.sin(np.pi * x[:, 0]) * np.sin(np.pi * x[:, 1])
     rel_q1: list[float] = []
     for n in (8, 16, 32):
-        m = fj.rectangle_quad(n, n)
-        sp = fj.FunctionSpace(m, n_components=1, quadrature_degree=4)
-        sol = fj.Problem(
+        m = fx.rectangle_quad(n, n)
+        sp = fx.FunctionSpace(m, n_components=1, quadrature_degree=4)
+        sol = fx.Problem(
             sp,
             phys_iso,
-            dirichlet_bcs=[fj.DirichletBC.on_boundary(m, 0.0)],
+            dirichlet_bcs=[fx.DirichletBC.on_boundary(m, 0.0)],
             body_force=Q_smooth,
-        ).solve(fj.SolverConfig(rtol=1e-12, atol=1e-14))
+        ).solve(fx.SolverConfig(rtol=1e-12, atol=1e-14))
         x_q = np.asarray(sp.geometry.x_q).reshape(-1, 2)
         JxW = np.asarray(sp.geometry.JxW).reshape(-1)
         int_Q = float(np.sum(Q_smooth(x_q) * JxW))
@@ -383,14 +383,14 @@ def test_heat_physical_consistency_fourier_and_energy_conservation():
     Q_gen = lambda x: 10.0 + 4.0 * np.sin(np.pi * x[:, 0]) * np.sin(np.pi * x[:, 1])
     rel_q2: list[float] = []
     for n in (4, 8, 16):
-        m = fj.rectangle_quad(n, n, degree=2)
-        sp = fj.FunctionSpace(m, n_components=1, quadrature_degree=6)
-        sol = fj.Problem(
+        m = fx.rectangle_quad(n, n, degree=2)
+        sp = fx.FunctionSpace(m, n_components=1, quadrature_degree=6)
+        sol = fx.Problem(
             sp,
             phys_iso,
-            dirichlet_bcs=[fj.DirichletBC.on_boundary(m, 0.0)],
+            dirichlet_bcs=[fx.DirichletBC.on_boundary(m, 0.0)],
             body_force=Q_gen,
-        ).solve(fj.SolverConfig(rtol=1e-12, atol=1e-14))
+        ).solve(fx.SolverConfig(rtol=1e-12, atol=1e-14))
         x_q = np.asarray(sp.geometry.x_q).reshape(-1, 2)
         JxW = np.asarray(sp.geometry.JxW).reshape(-1)
         int_Q = float(np.sum(Q_gen(x_q) * JxW))
@@ -404,16 +404,16 @@ def test_heat_physical_consistency_fourier_and_energy_conservation():
 def test_heat_nodal_projections_exact_and_converging():
     """Verify lumped_l2 and consistent_l2 projections for heat_flux and temperature_gradient."""
     k = 2.5
-    physics = fj.HeatDiffusion(conductivity=k, dim=2)
+    physics = fx.HeatDiffusion(conductivity=k, dim=2)
 
     # Constant gradient/flux patch
     mesh_c = _distorted_quad_mesh(4, 4)
-    space_c = fj.FunctionSpace(mesh_c, n_components=1)
+    space_c = fx.FunctionSpace(mesh_c, n_components=1)
     g_const = np.array([1.7, -2.3], dtype=np.float64)
     q_const = -k * g_const
-    sol_c = fj.Problem(
-        space_c, physics, dirichlet_bcs=[fj.DirichletBC.on_boundary(mesh_c, lambda x: x @ g_const + 2.0)]
-    ).solve(fj.SolverConfig(rtol=1e-13, atol=1e-14))
+    sol_c = fx.Problem(
+        space_c, physics, dirichlet_bcs=[fx.DirichletBC.on_boundary(mesh_c, lambda x: x @ g_const + 2.0)]
+    ).solve(fx.SolverConfig(rtol=1e-13, atol=1e-14))
 
     for method in ("lumped_l2", "consistent_l2"):
         gn = np.asarray(sol_c.compute_derived("temperature_gradient").nodal_values(method=method))
@@ -430,11 +430,11 @@ def test_heat_nodal_projections_exact_and_converging():
         "q_consistent": [],
     }
     for n in (6, 12, 24):
-        m = fj.rectangle_quad(n, n)
-        sp = fj.FunctionSpace(m, n_components=1)
-        sol = fj.Problem(
-            sp, physics, dirichlet_bcs=[fj.DirichletBC.on_boundary(m, T_ex)], body_force=Q_fn
-        ).solve(fj.SolverConfig(rtol=1e-12, atol=1e-14))
+        m = fx.rectangle_quad(n, n)
+        sp = fx.FunctionSpace(m, n_components=1)
+        sol = fx.Problem(
+            sp, physics, dirichlet_bcs=[fx.DirichletBC.on_boundary(m, T_ex)], body_force=Q_fn
+        ).solve(fx.SolverConfig(rtol=1e-12, atol=1e-14))
         g_ref = g_ex(m.vertices)
         q_ref = q_ex(m.vertices)
         for tag, method in (("lumped", "lumped_l2"), ("consistent", "consistent_l2")):
@@ -471,7 +471,7 @@ def test_nonlinear_heat_kirchhoff_analytical_solution():
         return params["k0"] * (1.0 + params["alpha"] * T_q)
 
     # 1D P2 verification across 3 refinement levels (exact non-polynomial sqrt solution => O(h^3))
-    phys1 = fj.HeatDiffusion(
+    phys1 = fx.HeatDiffusion(
         conductivity=k_nl,
         dim=1,
         is_linear=False,
@@ -481,14 +481,14 @@ def test_nonlinear_heat_kirchhoff_analytical_solution():
     errs1: list[float] = []
     q_errs1: list[float] = []
     for nx in (8, 16, 32):
-        mesh1 = fj.unit_interval(nx, x0=0.0, x1=1.0, degree=2)
-        space1 = fj.FunctionSpace(mesh1, n_components=1, quadrature_degree=6)
+        mesh1 = fx.unit_interval(nx, x0=0.0, x1=1.0, degree=2)
+        space1 = fx.FunctionSpace(mesh1, n_components=1, quadrature_degree=6)
         bcs1 = [
-            fj.DirichletBC.from_predicate(mesh1, lambda x: x[:, 0] <= 1e-12, value=T0),
-            fj.DirichletBC.from_predicate(mesh1, lambda x: x[:, 0] >= 1.0 - 1e-12, value=T1),
+            fx.DirichletBC.from_predicate(mesh1, lambda x: x[:, 0] <= 1e-12, value=T0),
+            fx.DirichletBC.from_predicate(mesh1, lambda x: x[:, 0] >= 1.0 - 1e-12, value=T1),
         ]
-        sol1 = fj.Problem(space1, phys1, dirichlet_bcs=bcs1).solve(
-            fj.SolverConfig(method="direct", nonlinear_rtol=1e-12, nonlinear_atol=1e-13)
+        sol1 = fx.Problem(space1, phys1, dirichlet_bcs=bcs1).solve(
+            fx.SolverConfig(method="direct", nonlinear_rtol=1e-12, nonlinear_atol=1e-13)
         )
         assert bool(sol1.solver_info.converged)
         hs1.append(1.0 / nx)
@@ -504,20 +504,20 @@ def test_nonlinear_heat_kirchhoff_analytical_solution():
     assert 1.85 <= rq1 <= 2.15, f"1D nonlinear Kirchhoff P2 flux L2 rate {rq1:.3f} not ~2.0"
 
     # 2D slab (insulated top/bottom, Dirichlet left/right)
-    mesh2 = fj.rectangle_quad(12, 4, degree=2)
-    space2 = fj.FunctionSpace(mesh2, n_components=1, quadrature_degree=6)
-    phys2 = fj.HeatDiffusion(
+    mesh2 = fx.rectangle_quad(12, 4, degree=2)
+    space2 = fx.FunctionSpace(mesh2, n_components=1, quadrature_degree=6)
+    phys2 = fx.HeatDiffusion(
         conductivity=k_nl,
         dim=2,
         is_linear=False,
         params={"k0": jnp.asarray(k0), "alpha": jnp.asarray(alpha)},
     )
     bcs2 = [
-        fj.DirichletBC.from_predicate(mesh2, lambda x: x[:, 0] <= 1e-12, value=T0),
-        fj.DirichletBC.from_predicate(mesh2, lambda x: x[:, 0] >= 1.0 - 1e-12, value=T1),
+        fx.DirichletBC.from_predicate(mesh2, lambda x: x[:, 0] <= 1e-12, value=T0),
+        fx.DirichletBC.from_predicate(mesh2, lambda x: x[:, 0] >= 1.0 - 1e-12, value=T1),
     ]
-    sol2 = fj.Problem(space2, phys2, dirichlet_bcs=bcs2).solve(
-        fj.SolverConfig(method="direct", nonlinear_rtol=1e-12, nonlinear_atol=1e-13)
+    sol2 = fx.Problem(space2, phys2, dirichlet_bcs=bcs2).solve(
+        fx.SolverConfig(method="direct", nonlinear_rtol=1e-12, nonlinear_atol=1e-13)
     )
     assert bool(sol2.solver_info.converged)
     assert sol2.l2_error(T_exact) < 2e-5
@@ -531,24 +531,24 @@ def test_nonlinear_heat_ad_grad_and_jacfwd_vs_fd():
     def k_nl(T_q: jax.Array, params: dict[str, jax.Array]) -> jax.Array:
         return params["k0"] * (1.0 + params["alpha"] * T_q)
 
-    mesh = fj.rectangle_quad(4, 4)
-    space = fj.FunctionSpace(mesh, n_components=1)
-    physics = fj.HeatDiffusion(
+    mesh = fx.rectangle_quad(4, 4)
+    space = fx.FunctionSpace(mesh, n_components=1)
+    physics = fx.HeatDiffusion(
         conductivity=k_nl,
         dim=2,
         is_linear=False,
         params={"k0": jnp.asarray(2.0), "alpha": jnp.asarray(0.3)},
     )
     bcs = [
-        fj.DirichletBC.from_predicate(mesh, lambda x: x[:, 0] <= 1e-12, value=1.0),
-        fj.DirichletBC.from_predicate(mesh, lambda x: x[:, 0] >= 1.0 - 1e-12, value=3.0),
+        fx.DirichletBC.from_predicate(mesh, lambda x: x[:, 0] <= 1e-12, value=1.0),
+        fx.DirichletBC.from_predicate(mesh, lambda x: x[:, 0] >= 1.0 - 1e-12, value=3.0),
     ]
-    prob = fj.Problem(
+    prob = fx.Problem(
         space, physics, dirichlet_bcs=bcs, body_force=lambda x: 5.0 * np.ones(x.shape[0])
     )
 
     solve_fn = prob.differentiable_solve(
-        fj.SolverConfig(method="direct", nonlinear_rtol=1e-11, nonlinear_atol=1e-12)
+        fx.SolverConfig(method="direct", nonlinear_rtol=1e-11, nonlinear_atol=1e-12)
     )
 
     def u_of_theta(theta: jax.Array) -> jax.Array:
@@ -585,19 +585,19 @@ def test_nonlinear_heat_ad_grad_and_jacfwd_vs_fd():
 
 def test_linear_heat_ad_grad_and_jacfwd_vs_fd():
     """Verify jax.grad and jax.jacfwd w.r.t. conductivity for linear HeatDiffusion."""
-    mesh = fj.rectangle_quad(6, 6)
-    space = fj.FunctionSpace(mesh, n_components=1)
-    physics = fj.HeatDiffusion(conductivity=3.0, dim=2)
+    mesh = fx.rectangle_quad(6, 6)
+    space = fx.FunctionSpace(mesh, n_components=1)
+    physics = fx.HeatDiffusion(conductivity=3.0, dim=2)
     bcs = [
-        fj.DirichletBC.from_predicate(mesh, lambda x: x[:, 0] <= 1e-12, value=0.0),
-        fj.DirichletBC.from_predicate(mesh, lambda x: x[:, 0] >= 1.0 - 1e-12, value=10.0),
+        fx.DirichletBC.from_predicate(mesh, lambda x: x[:, 0] <= 1e-12, value=0.0),
+        fx.DirichletBC.from_predicate(mesh, lambda x: x[:, 0] >= 1.0 - 1e-12, value=10.0),
     ]
-    prob = fj.Problem(
+    prob = fx.Problem(
         space, physics, dirichlet_bcs=bcs, body_force=lambda x: 12.0 * np.sin(np.pi * x[:, 1])
     )
 
     solve_fn = prob.differentiable_solve(
-        fj.SolverConfig(method="cg", preconditioner="chebyshev", rtol=1e-12, atol=1e-14)
+        fx.SolverConfig(method="cg", preconditioner="chebyshev", rtol=1e-12, atol=1e-14)
     )
 
     def loss(k_val: jax.Array) -> jax.Array:

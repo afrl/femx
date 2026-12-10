@@ -24,16 +24,16 @@ import jax.numpy as jnp
 import numpy as np
 import pytest
 
-import fe_jax as fj
+import femx as fx
 
 
 # ---------------------------------------------------------------------------
 # Helpers
 # ---------------------------------------------------------------------------
 
-def _distorted_quad_mesh(nx: int = 4, ny: int = 4, amp: float = 0.18) -> fj.Mesh:
+def _distorted_quad_mesh(nx: int = 4, ny: int = 4, amp: float = 0.18) -> fx.Mesh:
     """Create a 2D quad mesh with smoothly distorted interior vertices (det J > 0)."""
-    base = fj.rectangle_quad(nx, ny)
+    base = fx.rectangle_quad(nx, ny)
     verts = base.vertices.copy()
     x = verts[:, 0]
     y = verts[:, 1]
@@ -42,7 +42,7 @@ def _distorted_quad_mesh(nx: int = 4, ny: int = 4, amp: float = 0.18) -> fj.Mesh
     interior = (x > 1e-12) & (x < 1.0 - 1e-12) & (y > 1e-12) & (y < 1.0 - 1e-12)
     verts[interior, 0] += amp * hx * np.sin(2.0 * np.pi * x[interior]) * np.sin(np.pi * y[interior])
     verts[interior, 1] += amp * hy * np.sin(np.pi * x[interior]) * np.cos(2.0 * np.pi * y[interior])
-    return fj.Mesh(vertices=verts, cells=base.cells, cell_type=base.cell_type, degree=base.degree)
+    return fx.Mesh(vertices=verts, cells=base.cells, cell_type=base.cell_type, degree=base.degree)
 
 
 def _convergence_rates(hs: list[float], errs: list[float]) -> list[float]:
@@ -123,15 +123,15 @@ def test_patch_1d_bar_dirichlet_and_traction():
     E = 210.0
     L = 2.5
     traction = 42.0
-    mesh = fj.unit_interval(12, x0=0.0, x1=L, degree=1)
-    space = fj.FunctionSpace(mesh, n_components=1)
-    physics = fj.LinearElasticity(E=E, nu=0.0, dim=1)
+    mesh = fx.unit_interval(12, x0=0.0, x1=L, degree=1)
+    space = fx.FunctionSpace(mesh, n_components=1)
+    physics = fx.LinearElasticity(E=E, nu=0.0, dim=1)
 
-    bc_left = fj.DirichletBC.from_predicate(mesh, lambda x: x[:, 0] <= 1e-12, value=0.0)
-    bc_right = fj.NeumannBC.on_boundary(mesh, lambda x: x[:, 0] >= L - 1e-12, value=traction)
+    bc_left = fx.DirichletBC.from_predicate(mesh, lambda x: x[:, 0] <= 1e-12, value=0.0)
+    bc_right = fx.NeumannBC.on_boundary(mesh, lambda x: x[:, 0] >= L - 1e-12, value=traction)
 
-    prob = fj.Problem(space, physics, dirichlet_bcs=[bc_left], neumann_bcs=[bc_right])
-    sol = prob.solve(fj.SolverConfig(method="direct"))
+    prob = fx.Problem(space, physics, dirichlet_bcs=[bc_left], neumann_bcs=[bc_right])
+    sol = prob.solve(fx.SolverConfig(method="direct"))
 
     u_exact = lambda x: (traction / E) * x[:, 0]
     eps_exact = lambda x: np.full((x.shape[0], 1, 1), traction / E)
@@ -152,23 +152,23 @@ def test_patch_2d_isotropic(formulation: str, mesh_kind: str):
     """2D linear elasticity patch tests on tri, quad, and distorted quad meshes."""
     E, nu = 100.0, 0.3
     if mesh_kind == "tri":
-        mesh = fj.rectangle_tri(4, 4)
+        mesh = fx.rectangle_tri(4, 4)
     elif mesh_kind == "quad":
-        mesh = fj.rectangle_quad(4, 4)
+        mesh = fx.rectangle_quad(4, 4)
     else:
         mesh = _distorted_quad_mesh(4, 4)
 
-    space = fj.FunctionSpace(mesh, n_components=2)
-    physics = fj.LinearElasticity(E=E, nu=nu, dim=2, formulation=formulation)
+    space = fx.FunctionSpace(mesh, n_components=2)
+    physics = fx.LinearElasticity(E=E, nu=nu, dim=2, formulation=formulation)
 
     # General affine displacement field u = A x + b with normal + shear strain
     A = np.array([[0.012, -0.007], [0.015, 0.009]], dtype=np.float64)
     b = np.array([0.002, -0.003], dtype=np.float64)
     u_fn = lambda x: x @ A.T + b
 
-    bc = fj.DirichletBC.on_boundary(mesh, u_fn)
-    prob = fj.Problem(space, physics, dirichlet_bcs=[bc])
-    sol = prob.solve(fj.SolverConfig(rtol=1e-13, atol=1e-14))
+    bc = fx.DirichletBC.on_boundary(mesh, u_fn)
+    prob = fx.Problem(space, physics, dirichlet_bcs=[bc])
+    sol = prob.solve(fx.SolverConfig(rtol=1e-13, atol=1e-14))
 
     eps_const = 0.5 * (A + A.T)
     C = np.asarray(physics.material_tangent(space.geometry.x_q, None))
@@ -188,9 +188,9 @@ def test_patch_2d_isotropic(formulation: str, mesh_kind: str):
 def test_patch_3d_isotropic(mesh_kind: str):
     """3D linear elasticity patch tests on tetrahedral and hexahedral meshes."""
     E, nu = 150.0, 0.28
-    mesh = fj.box_tet(3, 3, 3) if mesh_kind == "tet" else fj.box_hex(3, 3, 3)
-    space = fj.FunctionSpace(mesh, n_components=3)
-    physics = fj.LinearElasticity(E=E, nu=nu, dim=3)
+    mesh = fx.box_tet(3, 3, 3) if mesh_kind == "tet" else fx.box_hex(3, 3, 3)
+    space = fx.FunctionSpace(mesh, n_components=3)
+    physics = fx.LinearElasticity(E=E, nu=nu, dim=3)
 
     A = np.array(
         [[0.010, 0.004, -0.003], [-0.002, 0.014, 0.006], [0.005, -0.004, 0.008]],
@@ -199,9 +199,9 @@ def test_patch_3d_isotropic(mesh_kind: str):
     b = np.array([0.001, -0.002, 0.003], dtype=np.float64)
     u_fn = lambda x: x @ A.T + b
 
-    bc = fj.DirichletBC.on_boundary(mesh, u_fn)
-    prob = fj.Problem(space, physics, dirichlet_bcs=[bc])
-    sol = prob.solve(fj.SolverConfig(rtol=1e-13, atol=1e-14))
+    bc = fx.DirichletBC.on_boundary(mesh, u_fn)
+    prob = fx.Problem(space, physics, dirichlet_bcs=[bc])
+    sol = prob.solve(fx.SolverConfig(rtol=1e-13, atol=1e-14))
 
     eps_const = 0.5 * (A + A.T)
     C = np.asarray(physics.material_tangent(space.geometry.x_q, None))
@@ -220,14 +220,14 @@ def test_patch_2d_and_3d_orthotropic():
     """Patch tests for 2D plane-stress orthotropic and 3D 9-parameter orthotropic elasticity."""
     # 2D orthotropic on distorted quad
     mesh2 = _distorted_quad_mesh(4, 4)
-    space2 = fj.FunctionSpace(mesh2, n_components=2)
-    phys2 = fj.LinearElasticity.orthotropic(
+    space2 = fx.FunctionSpace(mesh2, n_components=2)
+    phys2 = fx.LinearElasticity.orthotropic(
         dim=2, E_x=180.0, E_y=20.0, nu_xy=0.25, G_xy=12.0
     )
     A2 = np.array([[0.01, 0.006], [-0.004, 0.02]], dtype=np.float64)
     u_fn2 = lambda x: x @ A2.T
-    sol2 = fj.Problem(space2, phys2, dirichlet_bcs=[fj.DirichletBC.on_boundary(mesh2, u_fn2)]).solve(
-        fj.SolverConfig(rtol=1e-13, atol=1e-14)
+    sol2 = fx.Problem(space2, phys2, dirichlet_bcs=[fx.DirichletBC.on_boundary(mesh2, u_fn2)]).solve(
+        fx.SolverConfig(rtol=1e-13, atol=1e-14)
     )
     eps2 = 0.5 * (A2 + A2.T)
     # Independent analytical 2D plane-stress orthotropic constitutive law
@@ -248,9 +248,9 @@ def test_patch_2d_and_3d_orthotropic():
     assert s2.l2_error(lambda x: np.broadcast_to(sig2_exact, (x.shape[0], 2, 2))) / s2.l2_norm() < 1e-11
 
     # 3D orthotropic on hex mesh
-    mesh3 = fj.box_hex(3, 3, 3)
-    space3 = fj.FunctionSpace(mesh3, n_components=3)
-    phys3 = fj.LinearElasticity.orthotropic(
+    mesh3 = fx.box_hex(3, 3, 3)
+    space3 = fx.FunctionSpace(mesh3, n_components=3)
+    phys3 = fx.LinearElasticity.orthotropic(
         dim=3,
         E_x=160.0,
         E_y=40.0,
@@ -267,8 +267,8 @@ def test_patch_2d_and_3d_orthotropic():
         dtype=np.float64,
     )
     u_fn3 = lambda x: x @ A3.T
-    sol3 = fj.Problem(space3, phys3, dirichlet_bcs=[fj.DirichletBC.on_boundary(mesh3, u_fn3)]).solve(
-        fj.SolverConfig(rtol=1e-13, atol=1e-14)
+    sol3 = fx.Problem(space3, phys3, dirichlet_bcs=[fx.DirichletBC.on_boundary(mesh3, u_fn3)]).solve(
+        fx.SolverConfig(rtol=1e-13, atol=1e-14)
     )
     eps3 = 0.5 * (A3 + A3.T)
     S_norm = np.array(
@@ -326,20 +326,20 @@ def test_elasticity_mesh_refinement_convergence(
     eps_l2_errs: list[float] = []
     sig_l2_errs: list[float] = []
 
-    physics = fj.LinearElasticity(E=E, nu=nu, dim=2, formulation=formulation)
+    physics = fx.LinearElasticity(E=E, nu=nu, dim=2, formulation=formulation)
 
     for n in ns:
         mesh = (
-            fj.rectangle_tri(n, n, degree=degree)
+            fx.rectangle_tri(n, n, degree=degree)
             if cell_kind == "tri"
-            else fj.rectangle_quad(n, n, degree=degree)
+            else fx.rectangle_quad(n, n, degree=degree)
         )
         # Use higher quadrature degree for smooth manufactured source & error norm accuracy
         qdeg = 2 * degree + 2
-        space = fj.FunctionSpace(mesh, n_components=2, quadrature_degree=qdeg)
-        bc = fj.DirichletBC.on_boundary(mesh, u_ex)
-        prob = fj.Problem(space, physics, dirichlet_bcs=[bc], body_force=b_fn)
-        sol = prob.solve(fj.SolverConfig(rtol=1e-12, atol=1e-14))
+        space = fx.FunctionSpace(mesh, n_components=2, quadrature_degree=qdeg)
+        bc = fx.DirichletBC.on_boundary(mesh, u_ex)
+        prob = fx.Problem(space, physics, dirichlet_bcs=[bc], body_force=b_fn)
+        sol = prob.solve(fx.SolverConfig(rtol=1e-12, atol=1e-14))
 
         hs.append(1.0 / n)
         u_l2_errs.append(sol.l2_error(u_ex))
@@ -366,12 +366,12 @@ def test_elasticity_physical_consistency_and_von_mises():
     """Verify symmetry, constitutive law, energy >= 0, and von Mises in 1D/2D/3D."""
     E, nu = 120.0, 0.3
     u_ex, _, _, _, b_fn = _manufactured_2d_elasticity(E, nu, "plane_strain")
-    mesh = fj.rectangle_quad(10, 10)
-    space = fj.FunctionSpace(mesh, n_components=2)
-    physics = fj.LinearElasticity(E=E, nu=nu, dim=2, formulation="plane_strain")
-    sol = fj.Problem(
-        space, physics, dirichlet_bcs=[fj.DirichletBC.on_boundary(mesh, u_ex)], body_force=b_fn
-    ).solve(fj.SolverConfig(rtol=1e-12, atol=1e-14))
+    mesh = fx.rectangle_quad(10, 10)
+    space = fx.FunctionSpace(mesh, n_components=2)
+    physics = fx.LinearElasticity(E=E, nu=nu, dim=2, formulation="plane_strain")
+    sol = fx.Problem(
+        space, physics, dirichlet_bcs=[fx.DirichletBC.on_boundary(mesh, u_ex)], body_force=b_fn
+    ).solve(fx.SolverConfig(rtol=1e-12, atol=1e-14))
 
     eps = np.asarray(sol.compute_derived("strain").quadrature_values)
     sig = np.asarray(sol.compute_derived("stress").quadrature_values)
@@ -395,12 +395,12 @@ def test_elasticity_physical_consistency_and_von_mises():
     sigma0 = 25.0
 
     # (a) 2D plane stress uniaxial tension (sigma_xx = sigma0, sigma_yy = sigma_xy = sigma_zz = 0)
-    mesh2 = fj.rectangle_quad(4, 4)
-    space2 = fj.FunctionSpace(mesh2, n_components=2)
-    p_ps = fj.LinearElasticity(E=E, nu=nu, dim=2, formulation="plane_stress")
+    mesh2 = fx.rectangle_quad(4, 4)
+    space2 = fx.FunctionSpace(mesh2, n_components=2)
+    p_ps = fx.LinearElasticity(E=E, nu=nu, dim=2, formulation="plane_stress")
     u_ps = lambda x: np.stack([(sigma0 / E) * x[:, 0], -(nu * sigma0 / E) * x[:, 1]], axis=-1)
-    sol_ps = fj.Problem(space2, p_ps, dirichlet_bcs=[fj.DirichletBC.on_boundary(mesh2, u_ps)]).solve(
-        fj.SolverConfig(rtol=1e-13, atol=1e-14)
+    sol_ps = fx.Problem(space2, p_ps, dirichlet_bcs=[fx.DirichletBC.on_boundary(mesh2, u_ps)]).solve(
+        fx.SolverConfig(rtol=1e-13, atol=1e-14)
     )
     vm_ps = np.asarray(sol_ps.compute_derived("von_mises").quadrature_values)
     assert float(np.max(np.abs(vm_ps - abs(sigma0)))) < 1e-12
@@ -408,36 +408,36 @@ def test_elasticity_physical_consistency_and_von_mises():
     # (b) 2D plane strain:
     #   (i) With sigma_xx = sigma0, sigma_yy = 0 => sigma_zz = nu * sigma0,
     #       exact plane-strain von Mises = sqrt(1 - nu + nu^2) * |sigma0|.
-    p_pe = fj.LinearElasticity(E=E, nu=nu, dim=2, formulation="plane_strain")
+    p_pe = fx.LinearElasticity(E=E, nu=nu, dim=2, formulation="plane_strain")
     eps_xx_pe = sigma0 * (1.0 - nu**2) / E
     eps_yy_pe = -nu * (1.0 + nu) * sigma0 / E
     u_pe = lambda x: np.stack([eps_xx_pe * x[:, 0], eps_yy_pe * x[:, 1]], axis=-1)
-    sol_pe = fj.Problem(space2, p_pe, dirichlet_bcs=[fj.DirichletBC.on_boundary(mesh2, u_pe)]).solve(
-        fj.SolverConfig(rtol=1e-13, atol=1e-14)
+    sol_pe = fx.Problem(space2, p_pe, dirichlet_bcs=[fx.DirichletBC.on_boundary(mesh2, u_pe)]).solve(
+        fx.SolverConfig(rtol=1e-13, atol=1e-14)
     )
     vm_pe = np.asarray(sol_pe.compute_derived("von_mises").quadrature_values)
     expected_vm_pe = math.sqrt(1.0 - nu + nu * nu) * abs(sigma0)
     assert float(np.max(np.abs(vm_pe - expected_vm_pe))) < 1e-12
 
     #   (ii) Plane strain with nu=0 gives exact uniaxial sigma_zz = 0 => vm == |sigma_xx|.
-    p_pe0 = fj.LinearElasticity(E=E, nu=0.0, dim=2, formulation="plane_strain")
+    p_pe0 = fx.LinearElasticity(E=E, nu=0.0, dim=2, formulation="plane_strain")
     u_pe0 = lambda x: np.stack([(sigma0 / E) * x[:, 0], np.zeros(x.shape[0])], axis=-1)
-    sol_pe0 = fj.Problem(space2, p_pe0, dirichlet_bcs=[fj.DirichletBC.on_boundary(mesh2, u_pe0)]).solve(
-        fj.SolverConfig(rtol=1e-13, atol=1e-14)
+    sol_pe0 = fx.Problem(space2, p_pe0, dirichlet_bcs=[fx.DirichletBC.on_boundary(mesh2, u_pe0)]).solve(
+        fx.SolverConfig(rtol=1e-13, atol=1e-14)
     )
     vm_pe0 = np.asarray(sol_pe0.compute_derived("von_mises").quadrature_values)
     assert float(np.max(np.abs(vm_pe0 - abs(sigma0)))) < 1e-12
 
     # (c) 3D uniaxial tension (sigma_xx = sigma0, all other components 0) => vm == |sigma_xx|.
-    mesh3 = fj.box_hex(2, 2, 2)
-    space3 = fj.FunctionSpace(mesh3, n_components=3)
-    p_3d = fj.LinearElasticity(E=E, nu=nu, dim=3)
+    mesh3 = fx.box_hex(2, 2, 2)
+    space3 = fx.FunctionSpace(mesh3, n_components=3)
+    p_3d = fx.LinearElasticity(E=E, nu=nu, dim=3)
     u_3d = lambda x: np.stack(
         [(sigma0 / E) * x[:, 0], -(nu * sigma0 / E) * x[:, 1], -(nu * sigma0 / E) * x[:, 2]],
         axis=-1,
     )
-    sol_3d = fj.Problem(space3, p_3d, dirichlet_bcs=[fj.DirichletBC.on_boundary(mesh3, u_3d)]).solve(
-        fj.SolverConfig(rtol=1e-13, atol=1e-14)
+    sol_3d = fx.Problem(space3, p_3d, dirichlet_bcs=[fx.DirichletBC.on_boundary(mesh3, u_3d)]).solve(
+        fx.SolverConfig(rtol=1e-13, atol=1e-14)
     )
     vm_3d = np.asarray(sol_3d.compute_derived("von_mises").quadrature_values)
     assert float(np.max(np.abs(vm_3d - abs(sigma0)))) < 1e-12
@@ -446,15 +446,15 @@ def test_elasticity_physical_consistency_and_von_mises():
 def test_elasticity_nodal_projections_exact_and_converging():
     """Verify both lumped_l2 and consistent_l2 projections on constant and smooth fields."""
     E, nu = 100.0, 0.25
-    physics = fj.LinearElasticity(E=E, nu=nu, dim=2, formulation="plane_stress")
+    physics = fx.LinearElasticity(E=E, nu=nu, dim=2, formulation="plane_stress")
 
     # 1. Constant strain/stress patch: both projections must be exact at all nodes.
     mesh_c = _distorted_quad_mesh(4, 4)
-    space_c = fj.FunctionSpace(mesh_c, n_components=2)
+    space_c = fx.FunctionSpace(mesh_c, n_components=2)
     A = np.array([[0.01, 0.005], [-0.003, 0.02]], dtype=np.float64)
-    sol_c = fj.Problem(
-        space_c, physics, dirichlet_bcs=[fj.DirichletBC.on_boundary(mesh_c, lambda x: x @ A.T)]
-    ).solve(fj.SolverConfig(rtol=1e-13, atol=1e-14))
+    sol_c = fx.Problem(
+        space_c, physics, dirichlet_bcs=[fx.DirichletBC.on_boundary(mesh_c, lambda x: x @ A.T)]
+    ).solve(fx.SolverConfig(rtol=1e-13, atol=1e-14))
     eps_const = 0.5 * (A + A.T)
     C = np.asarray(physics.material_tangent(space_c.geometry.x_q, None))
     sig_const = np.einsum("ijkl,kl->ij", C, eps_const)
@@ -474,11 +474,11 @@ def test_elasticity_nodal_projections_exact_and_converging():
         "stress_consistent": [],
     }
     for n in (6, 12, 24):
-        mesh = fj.rectangle_quad(n, n)
-        space = fj.FunctionSpace(mesh, n_components=2)
-        sol = fj.Problem(
-            space, physics, dirichlet_bcs=[fj.DirichletBC.on_boundary(mesh, u_ex)], body_force=b_fn
-        ).solve(fj.SolverConfig(rtol=1e-12, atol=1e-14))
+        mesh = fx.rectangle_quad(n, n)
+        space = fx.FunctionSpace(mesh, n_components=2)
+        sol = fx.Problem(
+            space, physics, dirichlet_bcs=[fx.DirichletBC.on_boundary(mesh, u_ex)], body_force=b_fn
+        ).solve(fx.SolverConfig(rtol=1e-12, atol=1e-14))
         eps_ref = eps_ex(mesh.vertices)
         sig_ref = sig_ex(mesh.vertices)
         for name, fo, ref in (
@@ -505,17 +505,17 @@ def test_hyperelasticity_homogeneous_deformation_and_symmetry(model: str):
     mu = E / (2.0 * (1.0 + nu))
     lam = E * nu / ((1.0 + nu) * (1.0 - 2.0 * nu))
 
-    mesh = fj.rectangle_quad(4, 4)
-    space = fj.FunctionSpace(mesh, n_components=2)
-    physics = fj.Hyperelasticity(E=E, nu=nu, dim=2, model=model)
+    mesh = fx.rectangle_quad(4, 4)
+    space = fx.FunctionSpace(mesh, n_components=2)
+    physics = fx.Hyperelasticity(E=E, nu=nu, dim=2, model=model)
 
     # Finite homogeneous deformation: stretch + shear (F = I + H)
     H = np.array([[0.18, 0.12], [0.05, -0.07]], dtype=np.float64)
     F_exact = np.eye(2) + H
     u_fn = lambda x: x @ H.T
 
-    prob = fj.Problem(space, physics, dirichlet_bcs=[fj.DirichletBC.on_boundary(mesh, u_fn)])
-    sol = prob.solve(fj.SolverConfig(rtol=1e-13, atol=1e-14, nonlinear_rtol=1e-12, nonlinear_atol=1e-14))
+    prob = fx.Problem(space, physics, dirichlet_bcs=[fx.DirichletBC.on_boundary(mesh, u_fn)])
+    sol = prob.solve(fx.SolverConfig(rtol=1e-13, atol=1e-14, nonlinear_rtol=1e-12, nonlinear_atol=1e-14))
     assert bool(sol.solver_info.converged)
 
     # Exact displacement on interior nodes (homogeneous F satisfies div P = 0 identically)
@@ -548,21 +548,21 @@ def test_hyperelasticity_homogeneous_deformation_and_symmetry(model: str):
 def test_hyperelasticity_zero_displacement_linearization_matches_linear_elasticity(model: str):
     """Tangent stiffness at u=0 and infinitesimal-load response match LinearElasticity."""
     E, nu = 80.0, 0.28
-    mesh = fj.rectangle_quad(4, 4)
-    space = fj.FunctionSpace(mesh, n_components=2)
+    mesh = fx.rectangle_quad(4, 4)
+    space = fx.FunctionSpace(mesh, n_components=2)
 
-    bc_left = fj.DirichletBC.from_predicate(mesh, lambda x: x[:, 0] <= 1e-12, value=0.0)
-    bc_right = fj.NeumannBC.on_boundary(mesh, lambda x: x[:, 0] >= 1.0 - 1e-12, value=[1e-6, 0.5e-6])
+    bc_left = fx.DirichletBC.from_predicate(mesh, lambda x: x[:, 0] <= 1e-12, value=0.0)
+    bc_right = fx.NeumannBC.on_boundary(mesh, lambda x: x[:, 0] >= 1.0 - 1e-12, value=[1e-6, 0.5e-6])
 
-    prob_lin = fj.Problem(
+    prob_lin = fx.Problem(
         space,
-        fj.LinearElasticity(E=E, nu=nu, dim=2, formulation="plane_strain"),
+        fx.LinearElasticity(E=E, nu=nu, dim=2, formulation="plane_strain"),
         dirichlet_bcs=[bc_left],
         neumann_bcs=[bc_right],
     )
-    prob_hyp = fj.Problem(
+    prob_hyp = fx.Problem(
         space,
-        fj.Hyperelasticity(E=E, nu=nu, dim=2, model=model),
+        fx.Hyperelasticity(E=E, nu=nu, dim=2, model=model),
         dirichlet_bcs=[bc_left],
         neumann_bcs=[bc_right],
     )
@@ -575,8 +575,8 @@ def test_hyperelasticity_zero_displacement_linearization_matches_linear_elastici
     )
     assert rel_K < 1e-12
 
-    sol_lin = prob_lin.solve(fj.SolverConfig(method="direct"))
-    sol_hyp = prob_hyp.solve(fj.SolverConfig(method="direct", nonlinear_rtol=1e-12, nonlinear_atol=1e-14))
+    sol_lin = prob_lin.solve(fx.SolverConfig(method="direct"))
+    sol_hyp = prob_hyp.solve(fx.SolverConfig(method="direct", nonlinear_rtol=1e-12, nonlinear_atol=1e-14))
     rel_u = float(
         np.linalg.norm(np.asarray(sol_hyp.u_flat) - np.asarray(sol_lin.u_flat))
         / np.linalg.norm(np.asarray(sol_lin.u_flat))
@@ -587,16 +587,16 @@ def test_hyperelasticity_zero_displacement_linearization_matches_linear_elastici
 @pytest.mark.parametrize("model", ["neo_hookean", "st_venant_kirchhoff"])
 def test_hyperelasticity_ad_grad_and_jacfwd_vs_fd(model: str):
     """Verify jax.grad and jax.jacfwd of Hyperelasticity.differentiable_solve vs central FD."""
-    mesh = fj.rectangle_quad(3, 3)
-    space = fj.FunctionSpace(mesh, n_components=2)
-    physics = fj.Hyperelasticity(E=100.0, nu=0.25, dim=2, model=model)
+    mesh = fx.rectangle_quad(3, 3)
+    space = fx.FunctionSpace(mesh, n_components=2)
+    physics = fx.Hyperelasticity(E=100.0, nu=0.25, dim=2, model=model)
 
-    bc_left = fj.DirichletBC.from_predicate(mesh, lambda x: x[:, 0] <= 1e-12, value=0.0)
-    bc_right = fj.NeumannBC.on_boundary(mesh, lambda x: x[:, 0] >= 1.0 - 1e-12, value=[8.0, 2.0])
-    prob = fj.Problem(space, physics, dirichlet_bcs=[bc_left], neumann_bcs=[bc_right])
+    bc_left = fx.DirichletBC.from_predicate(mesh, lambda x: x[:, 0] <= 1e-12, value=0.0)
+    bc_right = fx.NeumannBC.on_boundary(mesh, lambda x: x[:, 0] >= 1.0 - 1e-12, value=[8.0, 2.0])
+    prob = fx.Problem(space, physics, dirichlet_bcs=[bc_left], neumann_bcs=[bc_right])
 
     solve_fn = prob.differentiable_solve(
-        fj.SolverConfig(method="direct", nonlinear_rtol=1e-11, nonlinear_atol=1e-12)
+        fx.SolverConfig(method="direct", nonlinear_rtol=1e-11, nonlinear_atol=1e-12)
     )
 
     def params_from_vec(theta: jax.Array) -> dict[str, jax.Array]:
@@ -636,17 +636,17 @@ def test_hyperelasticity_ad_grad_and_jacfwd_vs_fd(model: str):
 
 def test_linear_elasticity_ad_grad_and_jacfwd_vs_fd():
     """Verify jax.grad and jax.jacfwd w.r.t. (E, nu) for LinearElasticity."""
-    mesh = fj.rectangle_quad(6, 6)
-    space = fj.FunctionSpace(mesh, n_components=2)
-    physics = fj.LinearElasticity(E=100.0, nu=0.28, dim=2, formulation="plane_stress")
+    mesh = fx.rectangle_quad(6, 6)
+    space = fx.FunctionSpace(mesh, n_components=2)
+    physics = fx.LinearElasticity(E=100.0, nu=0.28, dim=2, formulation="plane_stress")
 
-    bc_left = fj.DirichletBC.from_predicate(mesh, lambda x: x[:, 0] <= 1e-12, value=0.0)
-    bc_right = fj.NeumannBC.on_boundary(mesh, lambda x: x[:, 0] >= 1.0 - 1e-12, value=[5.0, -3.0])
-    prob = fj.Problem(space, physics, dirichlet_bcs=[bc_left], neumann_bcs=[bc_right])
+    bc_left = fx.DirichletBC.from_predicate(mesh, lambda x: x[:, 0] <= 1e-12, value=0.0)
+    bc_right = fx.NeumannBC.on_boundary(mesh, lambda x: x[:, 0] >= 1.0 - 1e-12, value=[5.0, -3.0])
+    prob = fx.Problem(space, physics, dirichlet_bcs=[bc_left], neumann_bcs=[bc_right])
 
     # Exercise iterative CG AD path (custom_linear_solve)
     solve_fn = prob.differentiable_solve(
-        fj.SolverConfig(method="cg", preconditioner="block_jacobi", rtol=1e-12, atol=1e-14)
+        fx.SolverConfig(method="cg", preconditioner="block_jacobi", rtol=1e-12, atol=1e-14)
     )
 
     def u_of_theta(theta: jax.Array) -> jax.Array:
