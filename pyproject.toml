@@ -4,41 +4,26 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "fea-in-jax"
-version = "0.1.0"
-description = "Finite element analysis utilities written in JAX."
+version = "0.2.0"
+description = "GPU-accelerated multi-physics finite element analysis library written in JAX."
 readme = "README.md"
 requires-python = ">=3.10"
 license = { file = "LICENSE" }
 dependencies = [
-    "fenics-basix",
-    "flax",
     "jax",
-    "jaxopt",
-    "jetsci",
-    "libigl",
-    "matplotlib",
-    "meshio",
-    "mpi4py",
-    "numba",
     "numpy",
-    "psutil",
     "scipy",
 ]
 
 [project.optional-dependencies]
-cuda12 = [
-    "cupy-cuda12x",
-    "jax[cuda12]",
+io = [
+    "meshio",
 ]
-cuda13 = [
-    "cupy-cuda13x",
-    "jax[cuda13]",
+cuda12 = [
+    "jax[cuda12]",
 ]
 dev = [
     "pytest",
-]
-pardiso = [
-    "pypardiso",
 ]
 
 [tool.setuptools.packages.find]
@@ -46,7 +31,7 @@ where = ["src"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
-pythonpath = ["src", "tests"]
+pythonpath = ["src"]
 norecursedirs = [
     "amgx",
     "exploring_jax",
@@ -60,6 +45,5 @@ addopts = [
     "--strict-markers",
 ]
 markers = [
-    "truss: truss-element regression and integration tests",
     "slow: tests that are too expensive for the default fast suite",
 ]

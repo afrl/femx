@@ -1,23 +1,12 @@
+jax
 numpy
-numba
-meshio
-# CPU-only version
-#jax
-# GPU version with CUDA 12
-#jax[cuda12]
-#cupy-cuda12x
-# GPU version with CUDA 13 (recommended)
-#jax[cuda13]
-#cupy-cuda13x
-jaxopt
-libigl
-matplotlib
-mpi4py
-fenics-basix
-psutil
 scipy
-flax
-# Standalone differentiable solver library
-jetsci
-# Intel MKL Pardiso solver (optional)
-#pypardiso
+
+# Optional CUDA 12 GPU backend
+# jax[cuda12]
+
+# Optional mesh I/O (VTU/VTK)
+# meshio
+
+# Development & testing
+# pytest
