@@ -1,97 +1,151 @@
-# FEA in JAX
+# `fe_jax` (`fea-in-jax`)
 
-`fea-in-jax` is a Finite Element Analysis (FEA) library written in JAX. It leverages JAX's composable function transformations—JIT compilation, automatic differentiation, and vectorization—to provide a high-performance solver capable of running on GPUs and TPUs.
+`fe_jax` is a GPU-accelerated, differentiable, multi-physics Finite Element Analysis (FEA) library written from first principles in Python and JAX (`float64` precision by default).
 
-## Features
+## Highlights
 
-*   **GPU Acceleration**: Native support for hardware acceleration via JAX.
-*   **Differentiability**: Differentiate through the physics simulation for gradient-based optimization and machine learning integration.
-*   **Batched Computation**: Designed to efficiently handle large batches of elements and quadrature points.
+- **Zero External FEA Frameworks**: Reference elements (P1/P2/Q1/Q2 in 1D, 2D, and 3D), positive-weight Gauss/Duffy-Jacobi quadrature, structured meshing and uniform refinement, vectorized GPU assembly, sparse CSR operators, preconditioners, and linear/nonlinear solvers are implemented from first principles using only `jax`, `numpy`, and `scipy` (with optional `meshio` for VTU I/O).
+- **GPU (CUDA) Optimized Solvers**:
+  - Precomputed `int32` CSR sparsity pattern & single-kernel GPU scatter-add assembly.
+  - Analytical-tangent single-`einsum` linear element stiffness evaluation with automatic `vmap(jacfwd)` fallback for nonlinear/custom physics.
+  - $O(\text{nnz})$ symmetric Dirichlet elimination preserving exact SPD structure.
+  - GPU-native preconditioners: `JacobiPreconditioner`, `BlockJacobiPreconditioner` (with exact roller-BC block masking), `ChebyshevPreconditioner` (100% on-device & AD-safe), and first-principles `SmoothedAggregationAMG` (vectorized setup + GPU symmetric V-cycle).
+  - Pure-JAX GPU `solve_cg`, right-preconditioned restarted `solve_gmres`, `solve_direct`, and damped `newton_solve` with Armijo backtracking and IEEE-754 `NaN` guards.
+- **End-to-End Automatic Differentiation**: Forward (`jax.jacfwd`) and reverse (`jax.grad`) sensitivities via `Problem.differentiable_solve()` using `jax.lax.custom_linear_solve` and Implicit Function Theorem `@jax.custom_jvp` for nonlinear solves.
+- **Multi-Physics & Derived Quantities**: Linear elasticity (isotropic & orthotropic, 1D / 2D plane strain & plane stress / 3D), finite-strain hyperelasticity (compressible Neo-Hookean & St. Venant-Kirchhoff), and linear/anisotropic/nonlinear heat diffusion share the exact same discretization, assembly, solver, and post-processing infrastructure.
 
-## Project Structure
+## Package Structure
 
-*   `src/fe_jax`: Core library source code, including element definitions, quadrature rules, and solver implementations.
-*   `tests`: extensive test suite that also serves as a catalogue of usage examples.
-*   `docs`: Documentation and theoretical background.
+```text
+src/fe_jax/
+├── reference/   # CellType, ReferenceElement (deg 1 & 2), QuadratureRule
+├── mesh/        # Mesh, boundary queries, refinement, quadratic elevation, generators, optional VTU I/O
+├── solvers/     # SparsityPattern, CSRMatrix, Jacobi/BlockJacobi/Chebyshev/AMG, CG/GMRES/Direct/Newton
+├── fem/         # ElementGeometry, FacetGeometry, FunctionSpace, BCs/Constraints, Assembly, FieldOutput
+├── physics/     # PhysicsModel, DerivedQuantitySpec, LinearElasticity, Hyperelasticity, HeatDiffusion
+├── problem.py   # SolverConfig, Problem, Solution
+└── __init__.py  # Authoritative top-level public API
+```
 
-## Getting Started
+## Installation
 
-### Prerequisites
+```bash
+python -m venv .venv
+source .venv/bin/activate
 
-*   Python 3.10+
-*   [CUDA Toolkit](https://developer.nvidia.com/cuda-toolkit) (optional, strictly for GPU acceleration)
+# Core (CPU)
+pip install -e .
 
-### Installation
+# CUDA 12 GPU + optional VTU I/O + pytest
+pip install -e ".[cuda12,io,dev]"
+```
 
-1.  **Clone the repository:**
-    ```bash
-    git clone <repository_url>
-    cd fea-in-jax
-    ```
+## Quick Start
 
-2.  **Set up a virtual environment (recommended):**
-    ```bash
-    python -m venv .venv
-    source .venv/bin/activate  # On Windows: .venv\Scripts\activate
-    ```
+### 2D Linear Elasticity with Stress & Strain Output
 
-3.  **Install dependencies:**
-    ```bash
-    pip install -r requirements.txt
-    ```
-    *Note: `jax` installation instructions vary depending on your hardware (CPU, GPU, TPU). Please refer to the [JAX installation guide](https://github.com/google/jax#installation) if the default pip install does not match your system configuration.*
+```python
+import jax.numpy as jnp
+import fe_jax as fe
 
-    For development, install the package in editable mode with the test dependency:
-    ```bash
-    pip install -e ".[dev]"
-    ```
+mesh = fe.rectangle_quad(32, 32, bounds=((0.0, 2.0), (0.0, 1.0)), degree=1)
+space = fe.FunctionSpace(mesh, n_components=2)
+physics = fe.LinearElasticity(E=210.0, nu=0.3, dim=2, formulation="plane_stress")
 
-4.  **(Optional) Install `pyamgx`:**
-    To enable GPU-accelerated algebraic multigrid preconditioners:
-    1.  Install NVIDIA's [AMGX](https://github.com/NVIDIA/AMGX?tab=readme-ov-file#quickstart).
-    2.  Install [pyamgx](https://pyamgx.readthedocs.io/en/latest/install.html).
+left_clamp = fe.DirichletBC.from_predicate(
+    mesh, lambda x: jnp.isclose(x[:, 0], 0.0), value=[0.0, 0.0]
+)
+right_traction = fe.NeumannBC.on_boundary(
+    mesh, lambda x: jnp.isclose(x[:, 0], 2.0), value=[1.0, 0.0]
+)
+
+problem = fe.Problem(space, physics, dirichlet_bcs=[left_clamp], neumann_bcs=[right_traction])
+sol = problem.solve(fe.SolverConfig(method="cg", preconditioner="auto"))
+
+stress = sol.compute_derived("stress")       # FieldOutput: (E, Q, 2, 2)
+strain = sol.compute_derived("strain")       # FieldOutput: (E, Q, 2, 2)
+vm = sol.compute_derived("von_mises")        # FieldOutput: (E, Q)
+nodal_vm = vm.nodal_values("consistent_l2")  # Consistent L2 nodal projection
+```
+
+### 2D Heat Diffusion with Fourier Heat Flux
+
+```python
+import jax.numpy as jnp
+import fe_jax as fe
+
+mesh = fe.rectangle_quad(64, 64, degree=1)
+space = fe.FunctionSpace(mesh, n_components=1)
+physics = fe.HeatDiffusion(conductivity=2.5, dim=2)
+
+bcs = [
+    fe.DirichletBC.from_predicate(mesh, lambda x: jnp.isclose(x[:, 0], 0.0), value=0.0),
+    fe.DirichletBC.from_predicate(mesh, lambda x: jnp.isclose(x[:, 0], 1.0), value=100.0),
+]
+
+problem = fe.Problem(space, physics, dirichlet_bcs=bcs)
+sol = problem.solve(fe.SolverConfig(method="cg", preconditioner="amg"))
+
+flux = sol.compute_derived("heat_flux")  # q = -k * grad(T)
+cell_flux = flux.cell_values             # Volume-weighted element averages
+```
+
+### Extending to Custom Physics
+
+Subclass `fe.PhysicsModel` to add any scalar or vector weak-form PDE and derived quantities without touching core FEA infrastructure:
+
+```python
+import jax.numpy as jnp
+import fe_jax as fe
+
+class ScreenedPoisson(fe.PhysicsModel):
+    is_linear = True
+    is_symmetric = True
+
+    def __init__(self, k: float, c: float, dim: int = 2):
+        self.dim = dim
+        self.n_components = 1
+        self._params = {"k": jnp.asarray(k, dtype=jnp.float64), "c": jnp.asarray(c, dtype=jnp.float64)}
+
+    def default_params(self):
+        return dict(self._params)
+
+    def residual_integrand(self, u_q, grad_u_q, x_q, params):
+        return params["c"] * u_q, params["k"] * grad_u_q
+
+    def material_tangent(self, x_q, params):
+        return (params["k"] * jnp.eye(self.dim))[None, :, None, :]
+
+    def reaction_tangent(self, x_q, params):
+        return jnp.array([[params["c"]]])
+
+    def derived_quantities(self):
+        return {
+            "flux": fe.DerivedQuantitySpec(
+                name="flux",
+                evaluator=lambda u_q, grad_u_q, x_q, p: -p["k"] * grad_u_q[..., 0, :],
+            )
+        }
+```
+
+### Differentiating Through a Solve
+
+```python
+import jax
+
+solve_u = problem.differentiable_solve()
+grad_params = jax.grad(lambda p: jnp.sum(solve_u(p) ** 2))(physics.default_params())
+```
 
 ## Running Tests
 
-To verify the installation and run the test suite:
-
 ```bash
-pytest tests
+XLA_PYTHON_CLIENT_PREALLOCATE=false XLA_PYTHON_CLIENT_MEM_FRACTION=0.45 pytest tests -v
 ```
-
-## Usage
-
-The `tests` directory contains numerous examples demonstrating how to define meshes, apply boundary conditions, and solve boundary value problems.
-
-*   **Basic Linear Elasticity**: See `tests/test_simple_fea_solve.py` for a straightforward example.
-*   **Complex Scenarios**: See `tests/test_fea_solve.py`.
 
 ## Theory and Implementation
 
-For detailed information on the nonlinear solver derivation, handling of Dirichlet boundary conditions, and internal variable definitions, please refer to [docs/theory.md](docs/theory.md).
-
-## Resources
-
-*   **JAX Interoperability**: [External Callbacks](https://apxml.com/courses/advanced-jax/chapter-5-jax-interoperability-custom-operations/using-jax-pure-callback)
-*   **Scientific Computing in JAX**:
-    *   [Wrapping Scipy KD trees](https://robertdyro.com/articles/jax_advanced/)
-    *   [HPC Lecture Notes](https://tbetcke.github.io/hpc_lecture_notes/intro.html)
-*   **Performance Optimization**:
-    *   [JAX GPU Performance Tips](https://jax.readthedocs.io/en/latest/gpu_performance_tips.html)
-    *   [JAX AOT Compilation](https://jax.readthedocs.io/en/latest/aot.html)
-    *   [Multi-Process/Distributed Support](https://jax.readthedocs.io/en/latest/gpu_performance_tips.html#multi-process)
-
-### Profiling Performance
-
-*   [JAX Profiling Docs](https://jax.readthedocs.io/en/latest/profiling.html)
-*   [NVIDIA JAX Toolbox](https://github.com/NVIDIA/JAX-Toolbox/blob/main/docs/profiling.md)
-*   [NSys-JAX Wrapper](https://github.com/NVIDIA/JAX-Toolbox/blob/main/docs/nsys-jax.md)
-*   [JAX Device Memory Profiling](https://jax.readthedocs.io/en/latest/device_memory_profiling.html)
-*   [jax-smi (GPU Memory Tracking)](https://github.com/ayaka14732/jax-smi)
-
-To profile time and memory for JIT-compiled sections:
-1.  Collect trace: `jax.profiler.start_trace("<directory>/prof")`
-2.  Visualize: using TensorBoard or `xprof`.
+See [docs/theory.md](docs/theory.md) for mathematical conventions, weak-form formulations, boundary condition elimination, derived-quantity projection, and implicit differentiation details.
 
 ## Public Release Information
 

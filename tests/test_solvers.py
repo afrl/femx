@@ -242,10 +242,14 @@ def _build_2d_convection_diffusion(nx: int, ny: int, peclet: float = 20.0):
 
 
 def test_gpu_backend_and_integrity():
+    import ast
+    from pathlib import Path
+    import fe_jax.solvers as solvers_pkg
+
     assert jax.default_backend() == "gpu"
     assert jax.config.jax_enable_x64 is True
 
-    forbidden = (
+    forbidden_external = (
         "jetsci",
         "petsc4py",
         "jaxopt",
@@ -254,11 +258,24 @@ def test_gpu_backend_and_integrity():
         "fenics_basix",
         "igl",
         "libigl",
-        "fe_jax.reference",
-        "fe_jax.mesh",
     )
-    for mod in forbidden:
+    for mod in forbidden_external:
         assert mod not in sys.modules, f"Forbidden module imported: {mod}"
+
+    # Verify fe_jax.solvers remains structurally decoupled from reference/ and mesh/.
+    solvers_dir = Path(solvers_pkg.__file__).parent
+    for py_file in solvers_dir.glob("*.py"):
+        tree = ast.parse(py_file.read_text())
+        for node in ast.walk(tree):
+            if isinstance(node, ast.ImportFrom) and node.module:
+                assert "reference" not in node.module and "mesh" not in node.module, (
+                    f"{py_file.name} unexpectedly imports {node.module}"
+                )
+            elif isinstance(node, ast.Import):
+                for alias in node.names:
+                    assert "reference" not in alias.name and "mesh" not in alias.name, (
+                        f"{py_file.name} unexpectedly imports {alias.name}"
+                    )
 
 
 # ---------------------------------------------------------------------------

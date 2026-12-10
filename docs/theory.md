@@ -1,54 +1,76 @@
 # Theory and Implementation Details
 
-## Nonlinear Solver
+## 1. Universal Tensor & Indexing Conventions
 
-To derive Newton's method, it is convenient to start with a Taylor series expansion of the residual function:
+Throughout `fe_jax`, batched element-quadrature arrays follow consistent index ordering:
 
-$$ R(u_i) = R(u_{i-1}) + \frac{\partial \textbf{R}}{\partial \textbf{u}} \Delta \textbf{u} + O(||\Delta \textbf{u}||^2) $$
+- Primary field at quadrature points: `u_q` of shape `(E, Q, U)` where `E` is the number of elements, `Q` is the number of quadrature points per element, and `U` is the number of field components.
+- Physical field gradient: `grad_u_q` of shape `(E, Q, U, D)` with
+  $$(\nabla u)_{e, q, i, j} = \frac{\partial u_i}{\partial x_j} = \sum_{a=0}^{N-1} u_{e, a, i} \frac{\partial \phi_a}{\partial x_j}(\xi_q),$$
+  where component index `i` comes first and spatial derivative index `j` comes second.
+- Node-interleaved global DOF numbering: $\text{dof}(v, i) = v \cdot U + i$, keeping nodal $U \times U$ blocks contiguous for block-Jacobi and smoothed-aggregation AMG.
+- User spatial callables `fn(x)` (for BCs, body forces, interpolation, and analytical error norms) always receive a 2D array `x` of shape `(M, D)`.
 
-We want to solve for $ R(u_i) = 0 $, so rearrange the equations to solve for $\Delta \textbf{u}$:
+## 2. General Multi-Physics Weak Form
 
-$$ \frac{\partial \textbf{R}}{\partial \textbf{u}} \Delta \textbf{u} \approx -R(u_{i-1}) $$
+Every `PhysicsModel` defines a local constitutive map
 
-By iterating, $u_i$ will quadratically converge given the $R(u)$ meets certain conditions.
+$$\big(r_u(u, \nabla u, x; p),\; r_{\nabla u}(u, \nabla u, x; p)\big) = \text{residual\_integrand}(u_q, \nabla u_q, x_q, p)$$
 
-To enforce Dirichlet boundary conditions (BCs), we typically use in-place elimination, which effectively eliminates the constrained degrees of freedom (DoFs) while leaving the respective rows / columns in the system of equations. Let $\textbf{U}_i$ be a vector that is the values of the Dirichlet BCs where applicable and 0 elsewhere. The Jacobian, $\frac{\partial \textbf{R}}{\partial \textbf{u}}$, can be modified to have 0's in the rows / columns and 1 on the diagonal for the constrained DoFs, but the RHS must be modified as well.
+producing the element weak-form internal residual
 
-If we let $\textbf{D}_i$ be the indices of the Dirichlet DoFs, then the incremental solution for the Dirichlet BCs can be calculated
+$$R_{e, a, i} = \sum_{q=0}^{Q-1} \left( \sum_{j=0}^{D-1} \frac{\partial \phi_a}{\partial x_j} (r_{\nabla u})_{e,q,i,j} + \phi_a (r_u)_{e,q,i} \right) \det(J_{e,q}) W_q.$$
 
-$$ [\Delta \textbf{U}_i]_j = 
-    \{\begin{array}{lr} 
-        [\textbf{U}_i]_j - [\textbf{u}_{i-1}]_j, & \text{if } j \in \textbf{D}_i] \\
-        0, & \text{otherwise}
-    \end{array}\} $$
+External volumetric body forces $b(x)$ and boundary tractions/fluxes $\bar{t}(x)$ contribute
 
-The adjusted system of equations that is typically solved becomes
+$$f_{e, a, i} = \int_{\Omega_e} \phi_a b_i\, d\Omega + \int_{\partial\Omega_e \cap \Gamma_N} \phi_a \bar{t}_i\, d\Gamma.$$
 
-$$ \frac{\partial \textbf{R}}{\partial \textbf{u}} \Delta \textbf{u} = -R(u_{i-1}) - \frac{\partial \textbf{R}}{\partial \textbf{u}} \Delta \textbf{U}_i $$
+### Constitutive Models
 
-However, in `calculate_residual_w_dirichlet`, the residual calculated is:
+- **Linear Elasticity** (`LinearElasticity`, $U = D$): $\varepsilon = \frac{1}{2}(\nabla u + \nabla u^T)$, $\sigma = \mathbb{C} : \varepsilon$, $r_{\nabla u} = \sigma$, with exact 4th-order tangent $\mathbb{C}_{ijkl} = \partial \sigma_{ij} / \partial (\nabla u)_{kl}$ supporting 1D, 2D plane strain, 2D plane stress, 3D isotropic, and 2D/3D orthotropic materials.
+- **Hyperelasticity** (`Hyperelasticity`, $U = D$): $F = I + \nabla u$, $r_{\nabla u} = P = \partial W / \partial F$ for compressible Neo-Hookean ($W = \frac{\mu}{2}(\operatorname{tr}(F^T F) - D) - \mu \ln J + \frac{\lambda}{2}(\ln J)^2$) and St. Venant-Kirchhoff ($S = \lambda \operatorname{tr}(E) I + 2\mu E$, $P = F S$).
+- **Heat Diffusion** (`HeatDiffusion`, $U = 1$): $-\nabla \cdot (k \nabla T) = Q$ with Fourier heat flux $q = -k \nabla T$ and weak-form integrand $r_{\nabla u} = +k \nabla T$, supporting scalar isotropic, SPD anisotropic tensors $K$, spatially varying fields, and nonlinear temperature-dependent $k(T)$.
 
-$$ \textbf{R} =  \frac{\partial \textbf{R}}{\partial \textbf{u}} \textbf{v} $$
+## 3. Fast Tangent Assembly & GPU Sparse Operators
 
-where $\textbf{v}$ is adjusted to include the Dirichlet BCs. Importantly, this means, that $\textbf{R}$ already incorporates the RHS term
+For linear models supplying `material_tangent` $C_{ijkl}$ (and optional `reaction_tangent` $M_{ik}$), element stiffness matrices are computed without AD overhead via factorized batched contractions:
 
-$$ - \frac{\partial \textbf{R}}{\partial \textbf{u}} \Delta \textbf{U}_i $$
+$$K_{e, a U + i, b U + k} = \sum_{j,l} C_{i j k l} \left(\sum_q \frac{\partial \phi_a}{\partial x_j} \frac{\partial \phi_b}{\partial x_l} \text{JxW}_{e,q}\right) + M_{ik} \sum_q \phi_a \phi_b \text{JxW}_{e,q}.$$
 
-## Variables Indicating Dimensions of Arrays
-Superscripts will be used to denote the rank, since within the programming implementation the shape of arrays will not include the rank index. The rank index is useful to discuss the distributed algorithm but does not affect the stored quantities.
-* $\mathcal{R}$: total # of MPI ranks
-* $\mathcal{B}^i$: # of batches of elements used for computations on the $i^\mathsf{th}$ MPI rank
-* $\mathcal{V}^i$: # of nodes used for computations on the $i^\mathsf{th}$ MPI rank
-* $\mathcal{E}^i_j$: # of elements in the $j^\mathsf{th}$ batch on the $i^\mathsf{th}$ rank
-* $\mathcal{D}$: # of dimensions in the global coordinate system, which is also # components for displacement
-* $\mathcal{I}^i_j$: # of dimensions in the isoparametric coordinate system for the $j^\mathsf{th}$ batch of elements, on the $i^\mathsf{th}$ rank. (should match $\mathcal{D}$ for solid elements)
-* $\mathcal{N}^i_j$: # of nodes for each element in the $j^\mathsf{th}$ batch of elements on the $i^\mathsf{th}$ rank.
-* $\mathcal{Q}^i_j$: # of quadrature points in each element for the $j^\mathsf{th}$ batch of elements on the $i^\mathsf{th}$ rank.
-* $\mathcal{M}^i_j$: # of material parameters in the constitutive model for the $j^\mathsf{th}$ batch of elements on the $i^\mathsf{th}$ rank.
-* $\mathcal{S}$: # of strain components (generally determined by $\mathcal{D}$ and/or $\mathcal{U}$)
-* $\mathcal{U}$: # of components of the solution per basis function
-* $\mathcal{F}^i$: total # of degrees of freedom on the $i^\mathsf{th}$ rank. 
-* $\mathcal{P}^i$: # patches on MPI rank $i$
-* $\mathcal{K}^i_{j}$: # of vertices on patch $j$ on MPI rank $i$
-* $\mathcal{L}^i_{j}$: # of elements on patch $j$ on MPI rank $i$
-* $\mathcal{G}^i_{j}$: # of degrees of freedom on patch $j$ on MPI rank $i$
+For nonlinear or custom models returning `material_tangent = None`, element tangents are computed automatically on GPU via `jax.vmap(jax.jacfwd(...))`. Element matrices scatter-add into a precomputed `int32` CSR sparsity pattern in a single fused GPU kernel (`assemble_csr_data`), and matrix-vector products execute via cuSPARSE-backed `jax.experimental.sparse.BCSR`.
+
+## 4. Boundary Conditions & Constraint Elimination
+
+### Symmetric Dirichlet Elimination
+
+Given constrained DOF mask $m$ and prescribed values $g_D$ (zero on free DOFs), linear systems undergo $O(\text{nnz})$ symmetric elimination on GPU:
+
+$$K_{\text{bc}} = (I - P_D) K (I - P_D) + P_D, \qquad b_{\text{mod}} = (I - P_D)(b - K g_D) + g_D,$$
+
+preserving symmetry and positive-definiteness for Preconditioned Conjugate Gradient (PCG).
+
+### Periodic & Multi-Point Constraints
+
+Linear constraints (combining Dirichlet BCs, `PeriodicBC`, and `MultiPointConstraint`) are consolidated in `float64` via Gaussian substitution into the affine parameterization
+
+$$u = T \hat{u} + g,$$
+
+yielding the symmetric reduced system $(T^T K T)\hat{u} = T^T (b - K g)$ (and $T^T R(T \hat{u} + g) = 0$ for nonlinear problems).
+
+## 5. Preconditioners, Nonlinear Solves & Implicit Differentiation
+
+- **Preconditioners**: `JacobiPreconditioner`, `BlockJacobiPreconditioner` (closed-form batched $2\times 2$/$3\times 3$ nodal inverses with roller-BC masking), `ChebyshevPreconditioner` (Lanczos spectral-radius estimation + SPD Chebyshev polynomial, 100% on-device), and `SmoothedAggregationAMG` (vectorized heavy-edge double-pairwise aggregation, smoothed prolongators, symmetric SPD V-cycle running 100% on GPU).
+- **Nonlinear Newton-Raphson** (`newton_solve`): Projects initial guess onto Dirichlet values before step 0, defines a symmetric-Jacobian masked residual $R_{\text{bc}}(u, p)$ using $u_{\text{eff}} = \text{where}(m, g_D, u)$, and applies Armijo backtracking with an explicit IEEE-754 `NaN`/`Inf` guard so inverted trial states ($\det F \le 0$) are always rejected.
+- **Automatic Differentiation**:
+  - Linear Krylov solvers wrap `jax.lax.custom_linear_solve` (symmetric for CG; with explicit `transpose_solve` for GMRES).
+  - Nonlinear solves implement the Implicit Function Theorem via `@jax.custom_jvp` + `jax.lax.custom_linear_solve`, solving $J_u \dot{u} = -J_p \dot{p}$ at the converged root $u^*$ so both `jax.jacfwd` and `jax.grad` compute exact sensitivities without differentiating through Newton iterations.
+
+## 6. Derived Quantity Post-Processing
+
+Every derived quantity evaluates at quadrature points as a `FieldOutput(name, quadrature_values, quadrature_coords, JxW, space)` supporting:
+
+1. **Quadrature-point values**: exact Gauss-point evaluation (`quadrature_values`) and quadrature $L^2(\Omega)$ error norms (`l2_error`).
+2. **Volume-weighted cell averages**: $\bar{q}_e = \frac{\sum_q q_{e,q} \text{JxW}_{e,q}}{\sum_q \text{JxW}_{e,q}}$ (`cell_values`).
+3. **Nodal projection** (`nodal_values(method=...)`):
+   - `"lumped_l2"`: $\hat{q}_I = \frac{\sum_{e,q} \phi_{q,a} q_{e,q} \text{JxW}_{e,q}}{\sum_{e,q} \phi_{q,a} \text{JxW}_{e,q}}$.
+   - `"consistent_l2"`: solves the global scalar mass system $M \hat{q} = b$ per tensor component in parallel via `jax.vmap` + matrix-free batched element mass matvecs + lumped-mass Jacobi-PCG on GPU.

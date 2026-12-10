@@ -38,6 +38,9 @@ class HeatDiffusion(PhysicsModel):
             self._mode = "callable"
             self._conductivity_fn = conductivity
             self.is_linear = False if is_linear is None else bool(is_linear)
+            # Temperature-dependent k(T) produces a non-symmetric Newton tangent
+            # d/dT_b int k(T) grad(T).grad(phi_a) due to the k'(T) phi_b term.
+            self.is_symmetric = self.is_linear
             self._default_params = params
             return
 
