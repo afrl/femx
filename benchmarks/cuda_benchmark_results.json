@@ -1,0 +1,780 @@
+{
+  "protocol": {
+    "n_runs": 5,
+    "warmup_runs": 1,
+    "linear_rtol": 1e-10,
+    "linear_atol": 1e-12,
+    "vram_cap_mib": 3072.0,
+    "xla_preallocate": "false",
+    "xla_mem_fraction": "0.45",
+    "baseline_elasticity_note": "Baseline uses elastic_orthotropic(E, E, nu, E/(2*(1+nu))) to avoid baseline's (1-2*nu)/nu shear bug in elastic_isotropic."
+  },
+  "gpu": {
+    "device_kind": "NVIDIA RTX A3000 Laptop GPU",
+    "nvidia_smi_name": "NVIDIA RTX A3000 Laptop GPU",
+    "total_vram_mib": 6144.0,
+    "baseline_peak_jax_vram_mib": 258.5,
+    "baseline_nvidia_smi_end_mib": 405.0,
+    "improved_peak_jax_vram_mib": 517.994384765625,
+    "improved_nvidia_smi_end_mib": 683.0,
+    "vram_within_cap": true
+  },
+  "baseline": {
+    "backend": "gpu",
+    "device_kind": "NVIDIA RTX A3000 Laptop GPU",
+    "fe_jax_file": "/home/ballarmk/dev/femx/src/fe_jax/__init__.py",
+    "nvidia_smi_start": {
+      "gpu_name": "NVIDIA RTX A3000 Laptop GPU",
+      "total_vram_mib": 6144.0,
+      "used_vram_mib": 113.0
+    },
+    "cases": {
+      "heat_2d_101x101": {
+        "n_dofs": 10201,
+        "solvers": {
+          "MF_CG_JACOBI": {
+            "median_ms": 570.6317899985152,
+            "min_ms": 568.1361469996773,
+            "max_ms": 571.5557570001693,
+            "all_ms": [
+              569.1992360007134,
+              571.5557570001693,
+              568.1361469996773,
+              570.6317899985152,
+              570.9738799996558
+            ],
+            "residual_norm": 1.411186209999288e-07
+          },
+          "CSR_CG_JACOBI": {
+            "median_ms": 116.23704000157886,
+            "min_ms": 112.9021320011816,
+            "max_ms": 140.79772300101467,
+            "all_ms": [
+              113.20240600070974,
+              116.48618999970495,
+              140.79772300101467,
+              116.23704000157886,
+              112.9021320011816
+            ],
+            "residual_norm": 1.4111861896254376e-07
+          }
+        }
+      },
+      "heat_2d_201x201": {
+        "n_dofs": 40401,
+        "solvers": {
+          "MF_CG_JACOBI": {
+            "median_ms": 5183.734446000017,
+            "min_ms": 5167.693171000792,
+            "max_ms": 5194.748796999193,
+            "all_ms": [
+              5194.607707999239,
+              5183.734446000017,
+              5194.748796999193,
+              5178.75795999862,
+              5167.693171000792
+            ],
+            "residual_norm": 1.9397832996333702e-07
+          },
+          "CSR_CG_JACOBI": {
+            "median_ms": 377.1238480003376,
+            "min_ms": 370.21942300088995,
+            "max_ms": 381.379972999639,
+            "all_ms": [
+              381.379972999639,
+              375.79862300117384,
+              370.21942300088995,
+              380.63415400029044,
+              377.1238480003376
+            ],
+            "residual_norm": 1.939783734146312e-07
+          }
+        }
+      },
+      "elasticity_2d_65x65": {
+        "n_dofs": 8450,
+        "solvers": {
+          "MF_CG_JACOBI": {
+            "median_ms": 1483.903813001234,
+            "min_ms": 1479.30038999948,
+            "max_ms": 1496.316308999667,
+            "all_ms": [
+              1483.992836001562,
+              1496.316308999667,
+              1479.30038999948,
+              1483.903813001234,
+              1482.1690030003083
+            ],
+            "residual_norm": 4.241269335281401e-09
+          },
+          "CSR_CG_JACOBI": {
+            "median_ms": 164.26321499966434,
+            "min_ms": 158.27597499992407,
+            "max_ms": 187.7470830004313,
+            "all_ms": [
+              187.7470830004313,
+              166.412754000703,
+              158.27597499992407,
+              161.8449099987629,
+              164.26321499966434
+            ],
+            "residual_norm": 4.241276139488166e-09
+          }
+        }
+      },
+      "elasticity_2d_129x129": {
+        "n_dofs": 33282,
+        "solvers": {
+          "MF_CG_JACOBI": {
+            "median_ms": 12097.695115999159,
+            "min_ms": 12077.051190999555,
+            "max_ms": 12114.539452000827,
+            "all_ms": [
+              12089.242091000415,
+              12097.695115999159,
+              12114.539452000827,
+              12103.07640100109,
+              12077.051190999555
+            ],
+            "residual_norm": 6.079677065278849e-09
+          },
+          "CSR_CG_JACOBI": {
+            "median_ms": 729.2340929998318,
+            "min_ms": 716.4039889994456,
+            "max_ms": 735.2619169996615,
+            "all_ms": [
+              735.2619169996615,
+              729.2340929998318,
+              726.2674089997745,
+              730.342525001106,
+              716.4039889994456
+            ],
+            "residual_norm": 6.079687811309802e-09
+          }
+        }
+      }
+    },
+    "peak_jax_vram_mib": 258.5,
+    "nvidia_smi_end": {
+      "gpu_name": "NVIDIA RTX A3000 Laptop GPU",
+      "total_vram_mib": 6144.0,
+      "used_vram_mib": 405.0
+    }
+  },
+  "improved": {
+    "backend": "gpu",
+    "device_kind": "NVIDIA RTX A3000 Laptop GPU",
+    "fe_jax_file": "/home/ballarmk/dev/femx-improved/src/fe_jax/__init__.py",
+    "nvidia_smi_start": {
+      "gpu_name": "NVIDIA RTX A3000 Laptop GPU",
+      "total_vram_mib": 6144.0,
+      "used_vram_mib": 113.0
+    },
+    "cases": {
+      "heat_2d_101x101": {
+        "n_dofs": 10201,
+        "solvers": {
+          "full_auto": {
+            "median_ms": 9.437781000087853,
+            "min_ms": 9.186130999296438,
+            "max_ms": 9.719506999317673,
+            "all_ms": [
+              9.719506999317673,
+              9.484711999903084,
+              9.33633199929318,
+              9.186130999296438,
+              9.437781000087853
+            ],
+            "iterations": 46,
+            "residual_norm": 6.791856138545146e-08,
+            "converged": true,
+            "resolved_method": "cg",
+            "resolved_preconditioner": "chebyshev"
+          },
+          "full_chebyshev": {
+            "median_ms": 9.369351999339415,
+            "min_ms": 9.209822999764583,
+            "max_ms": 10.353671999837388,
+            "all_ms": [
+              9.369351999339415,
+              9.209822999764583,
+              9.793310000532074,
+              10.353671999837388,
+              9.236040999894612
+            ],
+            "iterations": 46,
+            "residual_norm": 6.783247768561636e-08,
+            "converged": true,
+            "resolved_method": "cg",
+            "resolved_preconditioner": "chebyshev"
+          },
+          "full_amg": {
+            "median_ms": 236.5343869987555,
+            "min_ms": 154.3317460000253,
+            "max_ms": 288.3162309990439,
+            "all_ms": [
+              154.3317460000253,
+              288.3162309990439,
+              243.6654639986955,
+              156.59981699900527,
+              236.5343869987555
+            ],
+            "iterations": 9,
+            "residual_norm": 1.8659676831993056e-08,
+            "converged": true,
+            "resolved_method": "cg",
+            "resolved_preconditioner": "amg"
+          },
+          "cached_amg": {
+            "median_ms": 8.065521000389708,
+            "min_ms": 7.938418000776437,
+            "max_ms": 13.239101999715785,
+            "all_ms": [
+              7.992834000106086,
+              7.938418000776437,
+              9.526564999760012,
+              13.239101999715785,
+              8.065521000389708
+            ],
+            "iterations": 9,
+            "residual_norm": 1.8659718583509082e-08,
+            "converged": true,
+            "resolved_method": "cg",
+            "resolved_preconditioner": "amg"
+          }
+        }
+      },
+      "heat_2d_201x201": {
+        "n_dofs": 40401,
+        "solvers": {
+          "full_auto": {
+            "median_ms": 79.25601799979631,
+            "min_ms": 78.67604700004449,
+            "max_ms": 79.82172799893306,
+            "all_ms": [
+              79.82172799893306,
+              79.25601799979631,
+              79.38124899919785,
+              78.87814800051274,
+              78.67604700004449
+            ],
+            "iterations": 45,
+            "residual_norm": 1.5850845860731653e-07,
+            "converged": true,
+            "resolved_method": "cg",
+            "resolved_preconditioner": "chebyshev"
+          },
+          "full_chebyshev": {
+            "median_ms": 78.72061499983829,
+            "min_ms": 78.1395270005305,
+            "max_ms": 80.33082700058003,
+            "all_ms": [
+              78.1395270005305,
+              78.60390099995129,
+              78.72061499983829,
+              79.64772900049866,
+              80.33082700058003
+            ],
+            "iterations": 45,
+            "residual_norm": 1.5830139737678227e-07,
+            "converged": true,
+            "resolved_method": "cg",
+            "resolved_preconditioner": "chebyshev"
+          },
+          "full_amg": {
+            "median_ms": 552.3850360004872,
+            "min_ms": 500.2744529992924,
+            "max_ms": 587.978165000095,
+            "all_ms": [
+              500.2744529992924,
+              587.978165000095,
+              552.3850360004872,
+              535.6362589991477,
+              559.8492230001284
+            ],
+            "iterations": 8,
+            "residual_norm": 1.3765862034209345e-07,
+            "converged": true,
+            "resolved_method": "cg",
+            "resolved_preconditioner": "amg"
+          },
+          "cached_amg": {
+            "median_ms": 38.88304100109963,
+            "min_ms": 37.92998499920941,
+            "max_ms": 47.2897979998379,
+            "all_ms": [
+              47.2897979998379,
+              39.79799099943193,
+              38.61176899954444,
+              38.88304100109963,
+              37.92998499920941
+            ],
+            "iterations": 8,
+            "residual_norm": 1.376584728091204e-07,
+            "converged": true,
+            "resolved_method": "cg",
+            "resolved_preconditioner": "amg"
+          }
+        }
+      },
+      "elasticity_2d_65x65": {
+        "n_dofs": 8450,
+        "solvers": {
+          "full_auto": {
+            "median_ms": 18.881997999415034,
+            "min_ms": 18.752694999420783,
+            "max_ms": 19.1418699996575,
+            "all_ms": [
+              18.878885999583872,
+              18.752694999420783,
+              19.1418699996575,
+              18.881997999415034,
+              19.053840000196942
+            ],
+            "iterations": 81,
+            "residual_norm": 4.376138446000302e-09,
+            "converged": true,
+            "resolved_method": "cg",
+            "resolved_preconditioner": "chebyshev"
+          },
+          "full_chebyshev": {
+            "median_ms": 18.302880998817272,
+            "min_ms": 17.782216000341577,
+            "max_ms": 19.26583200111054,
+            "all_ms": [
+              18.618264999531675,
+              18.302880998817272,
+              17.782216000341577,
+              19.26583200111054,
+              17.846020000433782
+            ],
+            "iterations": 81,
+            "residual_norm": 4.376178759394204e-09,
+            "converged": true,
+            "resolved_method": "cg",
+            "resolved_preconditioner": "chebyshev"
+          },
+          "full_amg": {
+            "median_ms": 182.9507519996696,
+            "min_ms": 147.21635699970648,
+            "max_ms": 185.1165560001391,
+            "all_ms": [
+              147.21635699970648,
+              167.93192600016482,
+              183.5533729990857,
+              185.1165560001391,
+              182.9507519996696
+            ],
+            "iterations": 15,
+            "residual_norm": 1.5616570261941105e-09,
+            "converged": true,
+            "resolved_method": "cg",
+            "resolved_preconditioner": "amg"
+          },
+          "cached_amg": {
+            "median_ms": 17.85913999992772,
+            "min_ms": 17.54131500092626,
+            "max_ms": 20.219291998728295,
+            "all_ms": [
+              20.219291998728295,
+              20.08896699953766,
+              17.807865999202477,
+              17.85913999992772,
+              17.54131500092626
+            ],
+            "iterations": 15,
+            "residual_norm": 1.5616593139087377e-09,
+            "converged": true,
+            "resolved_method": "cg",
+            "resolved_preconditioner": "amg"
+          }
+        }
+      },
+      "elasticity_2d_129x129": {
+        "n_dofs": 33282,
+        "solvers": {
+          "full_auto": {
+            "median_ms": 223.8902289991529,
+            "min_ms": 222.88764199947764,
+            "max_ms": 224.4900410005357,
+            "all_ms": [
+              224.4900410005357,
+              223.988322999503,
+              222.88764199947764,
+              223.48086900092312,
+              223.8902289991529
+            ],
+            "iterations": 80,
+            "residual_norm": 3.4867450432283747e-09,
+            "converged": true,
+            "resolved_method": "cg",
+            "resolved_preconditioner": "chebyshev"
+          },
+          "full_chebyshev": {
+            "median_ms": 223.2307669983129,
+            "min_ms": 221.79799799960165,
+            "max_ms": 227.87820499979716,
+            "all_ms": [
+              223.2307669983129,
+              221.79799799960165,
+              227.87820499979716,
+              225.11552600008145,
+              222.21153999998933
+            ],
+            "iterations": 80,
+            "residual_norm": 3.4867738026882484e-09,
+            "converged": true,
+            "resolved_method": "cg",
+            "resolved_preconditioner": "chebyshev"
+          },
+          "full_amg": {
+            "median_ms": 601.3761769991106,
+            "min_ms": 586.6283449995535,
+            "max_ms": 668.4174170004553,
+            "all_ms": [
+              668.4174170004553,
+              601.3761769991106,
+              586.6283449995535,
+              588.0752410012065,
+              615.9246810002514
+            ],
+            "iterations": 15,
+            "residual_norm": 1.9086565539395925e-09,
+            "converged": true,
+            "resolved_method": "cg",
+            "resolved_preconditioner": "amg"
+          },
+          "cached_amg": {
+            "median_ms": 46.11642700001539,
+            "min_ms": 45.02349900030822,
+            "max_ms": 103.07636399920739,
+            "all_ms": [
+              103.07636399920739,
+              46.35166000116442,
+              45.148437000534614,
+              45.02349900030822,
+              46.11642700001539
+            ],
+            "iterations": 15,
+            "residual_norm": 1.9086538753053686e-09,
+            "converged": true,
+            "resolved_method": "cg",
+            "resolved_preconditioner": "amg"
+          }
+        }
+      }
+    },
+    "scalability_3d": {
+      "heat_3d_25x25x25_hex8": {
+        "n_dofs": 15625,
+        "solvers": {
+          "full_chebyshev": {
+            "median_ms": 27.042526000514044,
+            "min_ms": 26.723662000222248,
+            "max_ms": 27.978979000181425,
+            "all_ms": [
+              27.978979000181425,
+              26.723662000222248,
+              26.767052000650438,
+              27.923714000280597,
+              27.042526000514044
+            ],
+            "iterations": 14,
+            "residual_norm": 1.3747230675391774e-07,
+            "converged": true,
+            "resolved_method": "cg",
+            "resolved_preconditioner": "chebyshev"
+          },
+          "full_amg": {
+            "median_ms": 2874.6272130010766,
+            "min_ms": 2834.1067630008183,
+            "max_ms": 2918.0085430016334,
+            "all_ms": [
+              2918.0085430016334,
+              2866.3347870005964,
+              2834.1067630008183,
+              2891.8074339999293,
+              2874.6272130010766
+            ],
+            "iterations": 11,
+            "residual_norm": 7.142987987767903e-08,
+            "converged": true,
+            "resolved_method": "cg",
+            "resolved_preconditioner": "amg"
+          },
+          "cached_amg": {
+            "median_ms": 287.5736339992727,
+            "min_ms": 286.71372000098927,
+            "max_ms": 299.47717399954854,
+            "all_ms": [
+              286.9037959990237,
+              286.71372000098927,
+              288.283441999738,
+              287.5736339992727,
+              299.47717399954854
+            ],
+            "iterations": 11,
+            "residual_norm": 7.143026779238711e-08,
+            "converged": true,
+            "resolved_method": "cg",
+            "resolved_preconditioner": "amg"
+          }
+        }
+      },
+      "elasticity_3d_17x17x17_hex8": {
+        "n_dofs": 14739,
+        "solvers": {
+          "full_chebyshev": {
+            "median_ms": 80.8466970011068,
+            "min_ms": 80.83185600116849,
+            "max_ms": 90.43395300068369,
+            "all_ms": [
+              81.37527500002761,
+              80.8466970011068,
+              80.83185600116849,
+              80.83870399968873,
+              90.43395300068369
+            ],
+            "iterations": 24,
+            "residual_norm": 1.6091772416735252e-10,
+            "converged": true,
+            "resolved_method": "cg",
+            "resolved_preconditioner": "chebyshev"
+          },
+          "full_amg": {
+            "median_ms": 1384.1093850005564,
+            "min_ms": 1310.8083959996293,
+            "max_ms": 1442.1633209985885,
+            "all_ms": [
+              1442.1633209985885,
+              1310.8083959996293,
+              1384.1093850005564,
+              1311.545565000415,
+              1419.080411998948
+            ],
+            "iterations": 16,
+            "residual_norm": 1.8202856377399837e-10,
+            "converged": true,
+            "resolved_method": "cg",
+            "resolved_preconditioner": "amg"
+          },
+          "cached_amg": {
+            "median_ms": 169.9096530010138,
+            "min_ms": 169.13596000085818,
+            "max_ms": 174.1132639999705,
+            "all_ms": [
+              169.9096530010138,
+              169.13596000085818,
+              169.87078600141103,
+              174.1132639999705,
+              169.92612399917562
+            ],
+            "iterations": 16,
+            "residual_norm": 1.8202862644651058e-10,
+            "converged": true,
+            "resolved_method": "cg",
+            "resolved_preconditioner": "amg"
+          }
+        }
+      }
+    },
+    "peak_jax_vram_mib": 517.994384765625,
+    "nvidia_smi_end": {
+      "gpu_name": "NVIDIA RTX A3000 Laptop GPU",
+      "total_vram_mib": 6144.0,
+      "used_vram_mib": 683.0
+    }
+  },
+  "comparisons": {
+    "heat_2d_101x101": {
+      "n_dofs": 10201,
+      "rel_l2_diff_vs_baseline": 1.0611192855478785e-09,
+      "agreement_passed": true,
+      "baseline_mf_cg_jacobi_ms": 570.6317899985152,
+      "baseline_csr_cg_jacobi_ms": 116.23704000157886,
+      "improved_full_auto_ms": 9.437781000087853,
+      "improved_full_chebyshev_ms": 9.369351999339415,
+      "improved_full_amg_ms": 236.5343869987555,
+      "improved_best_full_name": "full_chebyshev",
+      "improved_best_full_ms": 9.369351999339415,
+      "improved_cached_amg_ms": 8.065521000389708,
+      "speedup_best_full_vs_csr": 12.406091692336263,
+      "speedup_best_full_vs_mf": 60.904082805165984,
+      "speedup_auto_vs_csr": 12.316140838667145,
+      "speedup_auto_vs_mf": 60.46249536762968,
+      "speedup_cached_amg_vs_csr": 14.411597216839748,
+      "speedup_cached_amg_vs_mf": 70.7495262824241
+    },
+    "heat_2d_201x201": {
+      "n_dofs": 40401,
+      "rel_l2_diff_vs_baseline": 5.050264920640989e-10,
+      "agreement_passed": true,
+      "baseline_mf_cg_jacobi_ms": 5183.734446000017,
+      "baseline_csr_cg_jacobi_ms": 377.1238480003376,
+      "improved_full_auto_ms": 79.25601799979631,
+      "improved_full_chebyshev_ms": 78.72061499983829,
+      "improved_full_amg_ms": 552.3850360004872,
+      "improved_best_full_name": "full_chebyshev",
+      "improved_best_full_ms": 78.72061499983829,
+      "improved_cached_amg_ms": 38.88304100109963,
+      "speedup_best_full_vs_csr": 4.790661861586222,
+      "speedup_best_full_vs_mf": 65.84977068599713,
+      "speedup_auto_vs_csr": 4.758299212071275,
+      "speedup_auto_vs_mf": 65.40493172409114,
+      "speedup_cached_amg_vs_csr": 9.698928846374757,
+      "speedup_cached_amg_vs_mf": 133.31607591734965
+    },
+    "elasticity_2d_65x65": {
+      "n_dofs": 8450,
+      "rel_l2_diff_vs_baseline": 1.3131006242959128e-08,
+      "agreement_passed": true,
+      "baseline_mf_cg_jacobi_ms": 1483.903813001234,
+      "baseline_csr_cg_jacobi_ms": 164.26321499966434,
+      "improved_full_auto_ms": 18.881997999415034,
+      "improved_full_chebyshev_ms": 18.302880998817272,
+      "improved_full_amg_ms": 182.9507519996696,
+      "improved_best_full_name": "full_chebyshev",
+      "improved_best_full_ms": 18.302880998817272,
+      "improved_cached_amg_ms": 17.85913999992772,
+      "speedup_best_full_vs_csr": 8.974719062549715,
+      "speedup_best_full_vs_mf": 81.07487630483548,
+      "speedup_auto_vs_csr": 8.699461519101593,
+      "speedup_auto_vs_mf": 78.58828356232246,
+      "speedup_cached_amg_vs_csr": 9.197711367979037,
+      "speedup_cached_amg_vs_mf": 83.08932081876506
+    },
+    "elasticity_2d_129x129": {
+      "n_dofs": 33282,
+      "rel_l2_diff_vs_baseline": 1.2744533450739635e-08,
+      "agreement_passed": true,
+      "baseline_mf_cg_jacobi_ms": 12097.695115999159,
+      "baseline_csr_cg_jacobi_ms": 729.2340929998318,
+      "improved_full_auto_ms": 223.8902289991529,
+      "improved_full_chebyshev_ms": 223.2307669983129,
+      "improved_full_amg_ms": 601.3761769991106,
+      "improved_best_full_name": "full_chebyshev",
+      "improved_best_full_ms": 223.2307669983129,
+      "improved_cached_amg_ms": 46.11642700001539,
+      "speedup_best_full_vs_csr": 3.2667275340470567,
+      "speedup_best_full_vs_mf": 54.19367266739978,
+      "speedup_auto_vs_csr": 3.257105485396555,
+      "speedup_auto_vs_mf": 54.03404681874228,
+      "speedup_cached_amg_vs_csr": 15.812892291061239,
+      "speedup_cached_amg_vs_mf": 262.3294106456929
+    }
+  },
+  "scalability_3d": {
+    "heat_3d_25x25x25_hex8": {
+      "n_dofs": 15625,
+      "solvers": {
+        "full_chebyshev": {
+          "median_ms": 27.042526000514044,
+          "min_ms": 26.723662000222248,
+          "max_ms": 27.978979000181425,
+          "all_ms": [
+            27.978979000181425,
+            26.723662000222248,
+            26.767052000650438,
+            27.923714000280597,
+            27.042526000514044
+          ],
+          "iterations": 14,
+          "residual_norm": 1.3747230675391774e-07,
+          "converged": true,
+          "resolved_method": "cg",
+          "resolved_preconditioner": "chebyshev"
+        },
+        "full_amg": {
+          "median_ms": 2874.6272130010766,
+          "min_ms": 2834.1067630008183,
+          "max_ms": 2918.0085430016334,
+          "all_ms": [
+            2918.0085430016334,
+            2866.3347870005964,
+            2834.1067630008183,
+            2891.8074339999293,
+            2874.6272130010766
+          ],
+          "iterations": 11,
+          "residual_norm": 7.142987987767903e-08,
+          "converged": true,
+          "resolved_method": "cg",
+          "resolved_preconditioner": "amg"
+        },
+        "cached_amg": {
+          "median_ms": 287.5736339992727,
+          "min_ms": 286.71372000098927,
+          "max_ms": 299.47717399954854,
+          "all_ms": [
+            286.9037959990237,
+            286.71372000098927,
+            288.283441999738,
+            287.5736339992727,
+            299.47717399954854
+          ],
+          "iterations": 11,
+          "residual_norm": 7.143026779238711e-08,
+          "converged": true,
+          "resolved_method": "cg",
+          "resolved_preconditioner": "amg"
+        }
+      }
+    },
+    "elasticity_3d_17x17x17_hex8": {
+      "n_dofs": 14739,
+      "solvers": {
+        "full_chebyshev": {
+          "median_ms": 80.8466970011068,
+          "min_ms": 80.83185600116849,
+          "max_ms": 90.43395300068369,
+          "all_ms": [
+            81.37527500002761,
+            80.8466970011068,
+            80.83185600116849,
+            80.83870399968873,
+            90.43395300068369
+          ],
+          "iterations": 24,
+          "residual_norm": 1.6091772416735252e-10,
+          "converged": true,
+          "resolved_method": "cg",
+          "resolved_preconditioner": "chebyshev"
+        },
+        "full_amg": {
+          "median_ms": 1384.1093850005564,
+          "min_ms": 1310.8083959996293,
+          "max_ms": 1442.1633209985885,
+          "all_ms": [
+            1442.1633209985885,
+            1310.8083959996293,
+            1384.1093850005564,
+            1311.545565000415,
+            1419.080411998948
+          ],
+          "iterations": 16,
+          "residual_norm": 1.8202856377399837e-10,
+          "converged": true,
+          "resolved_method": "cg",
+          "resolved_preconditioner": "amg"
+        },
+        "cached_amg": {
+          "median_ms": 169.9096530010138,
+          "min_ms": 169.13596000085818,
+          "max_ms": 174.1132639999705,
+          "all_ms": [
+            169.9096530010138,
+            169.13596000085818,
+            169.87078600141103,
+            174.1132639999705,
+            169.92612399917562
+          ],
+          "iterations": 16,
+          "residual_norm": 1.8202862644651058e-10,
+          "converged": true,
+          "resolved_method": "cg",
+          "resolved_preconditioner": "amg"
+        }
+      }
+    }
+  }
+}
