@@ -2,6 +2,7 @@
 *.ncu-rep
 *.prof
 *.png
+!examples/**/figures/*.png
 *.npy
 *.log
 .DS_Store
