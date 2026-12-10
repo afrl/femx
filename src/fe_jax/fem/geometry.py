@@ -1,0 +1,299 @@
+"""Batched element and facet isoparametric geometry kernels (100% JAX, float64)."""
+
+from __future__ import annotations
+
+from typing import Any
+
+import jax
+import jax.numpy as jnp
+import numpy as np
+
+from ..reference.elements import ReferenceElement
+from ..reference.quadrature import QuadratureRule
+
+
+def _is_concrete(x: jax.Array) -> bool:
+    return not isinstance(x, jax.core.Tracer)
+
+
+@jax.tree_util.register_pytree_node_class
+class ElementGeometry:
+    """Precomputed batched volumetric quadrature geometry on GPU/CPU.
+
+    Attributes
+    ----------
+    phi : jax.Array of shape (Q, N), float64
+        Reference shape functions evaluated at quadrature points.
+    dphi_dx : jax.Array of shape (E, Q, N, D), float64
+        Physical shape function gradients ``d(phi_a) / d(x_d)``.
+    JxW : jax.Array of shape (E, Q), float64
+        Physical quadrature integration weights ``det(J) * W_q``.
+    det_J : jax.Array of shape (E, Q), float64
+        Jacobian determinants at quadrature points.
+    x_q : jax.Array of shape (E, Q, D), float64
+        Physical coordinates of quadrature points.
+    element_volumes : jax.Array of shape (E,), float64
+        Integrated volume (or length/area) of each element.
+    """
+
+    def __init__(
+        self,
+        phi: jax.Array,
+        dphi_dx: jax.Array,
+        JxW: jax.Array,
+        det_J: jax.Array,
+        x_q: jax.Array,
+        element_volumes: jax.Array,
+    ) -> None:
+        self.phi = phi
+        self.dphi_dx = dphi_dx
+        self.JxW = JxW
+        self.det_J = det_J
+        self.x_q = x_q
+        self.element_volumes = element_volumes
+
+    def tree_flatten(self) -> tuple[tuple[jax.Array, ...], None]:
+        return (
+            self.phi,
+            self.dphi_dx,
+            self.JxW,
+            self.det_J,
+            self.x_q,
+            self.element_volumes,
+        ), None
+
+    @classmethod
+    def tree_unflatten(
+        cls, aux_data: Any, children: tuple[jax.Array, ...]
+    ) -> ElementGeometry:
+        return cls(*children)
+
+
+@jax.tree_util.register_pytree_node_class
+class FacetGeometry:
+    """Precomputed batched boundary-facet quadrature geometry on GPU/CPU.
+
+    Attributes
+    ----------
+    phi : jax.Array of shape (Q_f, N_f), float64
+        Facet reference shape functions at facet quadrature points.
+    x_q : jax.Array of shape (F, Q_f, D), float64
+        Physical coordinates of facet quadrature points.
+    dsW : jax.Array of shape (F, Q_f), float64
+        Surface/edge measure times quadrature weight ``ds * W_q`` (1.0 in 1D).
+    normals : jax.Array of shape (F, Q_f, D), float64
+        Outward unit normal vectors at facet quadrature points.
+    """
+
+    def __init__(
+        self,
+        phi: jax.Array,
+        x_q: jax.Array,
+        dsW: jax.Array,
+        normals: jax.Array,
+    ) -> None:
+        self.phi = phi
+        self.x_q = x_q
+        self.dsW = dsW
+        self.normals = normals
+
+    def tree_flatten(self) -> tuple[tuple[jax.Array, ...], None]:
+        return (self.phi, self.x_q, self.dsW, self.normals), None
+
+    @classmethod
+    def tree_unflatten(
+        cls, aux_data: Any, children: tuple[jax.Array, ...]
+    ) -> FacetGeometry:
+        return cls(*children)
+
+
+def _closed_form_det_and_inv(J: jax.Array) -> tuple[jax.Array, jax.Array]:
+    """Closed-form determinant and inverse for batched ``(..., D, D)`` matrices, D in {1, 2, 3}."""
+    dim = J.shape[-1]
+    if dim == 1:
+        det = J[..., 0, 0]
+        inv = (1.0 / det)[..., None, None]
+        return det, inv
+
+    if dim == 2:
+        a = J[..., 0, 0]
+        b = J[..., 0, 1]
+        c = J[..., 1, 0]
+        d = J[..., 1, 1]
+        det = a * d - b * c
+        inv_det = 1.0 / det
+        row0 = jnp.stack([d * inv_det, -b * inv_det], axis=-1)
+        row1 = jnp.stack([-c * inv_det, a * inv_det], axis=-1)
+        inv = jnp.stack([row0, row1], axis=-2)
+        return det, inv
+
+    if dim == 3:
+        a00, a01, a02 = J[..., 0, 0], J[..., 0, 1], J[..., 0, 2]
+        a10, a11, a12 = J[..., 1, 0], J[..., 1, 1], J[..., 1, 2]
+        a20, a21, a22 = J[..., 2, 0], J[..., 2, 1], J[..., 2, 2]
+
+        c00 = a11 * a22 - a12 * a21
+        c01 = -(a10 * a22 - a12 * a20)
+        c02 = a10 * a21 - a11 * a20
+
+        c10 = -(a01 * a22 - a02 * a21)
+        c11 = a00 * a22 - a02 * a20
+        c12 = -(a00 * a21 - a01 * a20)
+
+        c20 = a01 * a12 - a02 * a11
+        c21 = -(a00 * a12 - a02 * a10)
+        c22 = a00 * a11 - a01 * a10
+
+        det = a00 * c00 + a01 * c01 + a02 * c02
+        inv_det = 1.0 / det
+
+        # Adjugate = transpose of cofactor matrix.
+        row0 = jnp.stack([c00 * inv_det, c10 * inv_det, c20 * inv_det], axis=-1)
+        row1 = jnp.stack([c01 * inv_det, c11 * inv_det, c21 * inv_det], axis=-1)
+        row2 = jnp.stack([c02 * inv_det, c12 * inv_det, c22 * inv_det], axis=-1)
+        inv = jnp.stack([row0, row1, row2], axis=-2)
+        return det, inv
+
+    raise ValueError(f"Unsupported spatial dimension D={dim}; expected 1, 2, or 3.")
+
+
+def compute_element_geometry(
+    vertices: np.ndarray | jax.Array,
+    cells: np.ndarray | jax.Array,
+    ref_element: ReferenceElement,
+    quadrature: QuadratureRule,
+) -> ElementGeometry:
+    """Compute batched physical element geometry at all quadrature points.
+
+    Validates ``det(J) > 0`` at all quadrature points when evaluated eagerly.
+    """
+    verts = jnp.asarray(vertices, dtype=jnp.float64)
+    cell_idx = jnp.asarray(cells, dtype=jnp.int32)
+    if verts.ndim != 2:
+        raise ValueError(f"Expected vertices of shape (V, D), got {verts.shape}.")
+    dim = verts.shape[1]
+    if dim != ref_element.parametric_dim:
+        raise ValueError(
+            f"Spatial dimension D={dim} does not match reference element "
+            f"parametric dimension P={ref_element.parametric_dim}."
+        )
+    if cell_idx.ndim != 2 or cell_idx.shape[1] != ref_element.n_nodes:
+        raise ValueError(
+            f"Expected cells of shape (E, {ref_element.n_nodes}), got {cell_idx.shape}."
+        )
+
+    phi_np, dphi_dxi_np = ref_element.tabulate(quadrature.points)
+    phi = jnp.asarray(phi_np, dtype=jnp.float64)  # (Q, N)
+    dphi_dxi = jnp.asarray(dphi_dxi_np, dtype=jnp.float64)  # (Q, N, D)
+    weights = jnp.asarray(quadrature.weights, dtype=jnp.float64)  # (Q,)
+
+    cell_coords = verts[cell_idx]  # (E, N, D)
+    # J[e, q, p, d] = d(x_d) / d(xi_p) = sum_a x[e, a, d] * dphi_dxi[q, a, p]
+    J = jnp.einsum("end,qnp->eqpd", cell_coords, dphi_dxi)
+    det_J, inv_J = _closed_form_det_and_inv(J)
+
+    if cell_idx.shape[0] > 0 and _is_concrete(det_J):
+        min_det = float(jnp.min(det_J))
+        if not np.isfinite(min_det) or min_det <= 0.0:
+            raise ValueError(
+                f"Inverted or degenerate element detected during geometry setup "
+                f"(min det(J) = {min_det:.6e})."
+            )
+
+    # inv_J[..., d, p] = d(xi_p) / d(x_d)
+    dphi_dx = jnp.einsum("qnp,eqdp->eqnd", dphi_dxi, inv_J)
+    JxW = det_J * weights[None, :]
+    x_q = jnp.einsum("qn,end->eqd", phi, cell_coords)
+    element_volumes = jnp.sum(JxW, axis=1)
+
+    return ElementGeometry(
+        phi=phi,
+        dphi_dx=dphi_dx,
+        JxW=JxW,
+        det_J=det_J,
+        x_q=x_q,
+        element_volumes=element_volumes,
+    )
+
+
+def compute_facet_geometry(
+    vertices: np.ndarray | jax.Array,
+    facets: np.ndarray | jax.Array,
+    facet_ref_element: ReferenceElement | None = None,
+    facet_quadrature: QuadratureRule | None = None,
+) -> FacetGeometry:
+    """Compute batched boundary-facet quadrature geometry for 1D, 2D, and 3D meshes.
+
+    For 1D domains (``D == 1``), boundary facets are 0D points so
+    ``facet_ref_element`` and ``facet_quadrature`` may be ``None``.
+    """
+    verts = jnp.asarray(vertices, dtype=jnp.float64)
+    facet_idx = jnp.asarray(facets, dtype=jnp.int32)
+    if verts.ndim != 2:
+        raise ValueError(f"Expected vertices of shape (V, D), got {verts.shape}.")
+    if facet_idx.ndim != 2:
+        raise ValueError(f"Expected facets of shape (F, N_f), got {facet_idx.shape}.")
+    dim = verts.shape[1]
+    n_facets = facet_idx.shape[0]
+
+    if dim == 1:
+        if facet_idx.shape[1] != 1:
+            raise ValueError(
+                f"Expected 1 node per 0D point facet in 1D, got {facet_idx.shape[1]}."
+            )
+        phi = jnp.ones((1, 1), dtype=jnp.float64)
+        x_q = verts[facet_idx]  # (F, 1, 1)
+        dsW = jnp.ones((n_facets, 1), dtype=jnp.float64)
+        if verts.shape[0] > 0:
+            mid = 0.5 * (jnp.min(verts[:, 0]) + jnp.max(verts[:, 0]))
+            normals = jnp.where(x_q >= mid, 1.0, -1.0)
+        else:
+            normals = jnp.ones((n_facets, 1, 1), dtype=jnp.float64)
+        return FacetGeometry(phi=phi, x_q=x_q, dsW=dsW, normals=normals)
+
+    if facet_ref_element is None or facet_quadrature is None:
+        raise ValueError(
+            f"facet_ref_element and facet_quadrature are required for D={dim}."
+        )
+    if facet_ref_element.parametric_dim != dim - 1:
+        raise ValueError(
+            f"Facet reference parametric_dim={facet_ref_element.parametric_dim} "
+            f"incompatible with spatial dimension D={dim}."
+        )
+    if facet_idx.shape[1] != facet_ref_element.n_nodes:
+        raise ValueError(
+            f"Expected {facet_ref_element.n_nodes} nodes per facet, got {facet_idx.shape[1]}."
+        )
+
+    phi_np, dphi_np = facet_ref_element.tabulate(facet_quadrature.points)
+    phi = jnp.asarray(phi_np, dtype=jnp.float64)  # (Q_f, N_f)
+    dphi = jnp.asarray(dphi_np, dtype=jnp.float64)  # (Q_f, N_f, D-1)
+    weights = jnp.asarray(facet_quadrature.weights, dtype=jnp.float64)  # (Q_f,)
+
+    fcoords = verts[facet_idx]  # (F, N_f, D)
+    x_q = jnp.einsum("qn,fnd->fqd", phi, fcoords)  # (F, Q_f, D)
+
+    if dim == 2:
+        # Tangent vector t = dx/dxi along oriented boundary curve.
+        t = jnp.einsum("fnd,qn->fqd", fcoords, dphi[:, :, 0])  # (F, Q_f, 2)
+        ds = jnp.linalg.norm(t, axis=-1)  # (F, Q_f)
+        n_raw = jnp.stack([t[..., 1], -t[..., 0]], axis=-1)
+    elif dim == 3:
+        t0 = jnp.einsum("fnd,qn->fqd", fcoords, dphi[:, :, 0])  # (F, Q_f, 3)
+        t1 = jnp.einsum("fnd,qn->fqd", fcoords, dphi[:, :, 1])  # (F, Q_f, 3)
+        n_raw = jnp.cross(t0, t1)  # (F, Q_f, 3)
+        ds = jnp.linalg.norm(n_raw, axis=-1)  # (F, Q_f) = sqrt(det(J_f^T J_f))
+    else:
+        raise ValueError(f"Unsupported spatial dimension D={dim}; expected 1, 2, or 3.")
+
+    if n_facets > 0 and _is_concrete(ds):
+        min_ds = float(jnp.min(ds))
+        if not np.isfinite(min_ds) or min_ds <= 0.0:
+            raise ValueError(
+                f"Degenerate boundary facet detected (min ds = {min_ds:.6e})."
+            )
+
+    safe_ds = jnp.where(ds > 0.0, ds, 1.0)
+    normals = n_raw / safe_ds[..., None]
+    dsW = ds * weights[None, :]
+    return FacetGeometry(phi=phi, x_q=x_q, dsW=dsW, normals=normals)
