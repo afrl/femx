@@ -565,11 +565,9 @@ def resolve_solver_choices(
             if not symmetric:
                 prec = "block_jacobi" if block_size > 1 else "jacobi"
             elif traced:
-                prec = "block_jacobi" if block_size > 1 else "chebyshev"
-            elif n_dofs > 25_000 or reuse_operator:
+                prec = "chebyshev"
+            elif reuse_operator or n_dofs > 100_000:
                 prec = "amg"
-            elif block_size > 1:
-                prec = "block_jacobi"
             else:
                 prec = "chebyshev"
         else:
@@ -629,10 +627,20 @@ def build_preconditioner(
         )
     if name == "chebyshev":
         if is_csr:
+            n_dofs = A_or_matvec.shape[0]
+            if n_dofs > 20_000:
+                deg, er, wdtype = 12, 0.005, "float32"
+            elif n_dofs > 2048:
+                deg, er, wdtype = 6, 0.025, "float32"
+            else:
+                deg, er, wdtype = 3, 0.06, "float64"
             return ChebyshevPreconditioner.from_csr(
                 A_or_matvec,
                 diag_idx=diag_idx,
+                degree=deg,
+                eig_ratio=er,
                 constrained_mask=constrained_mask,
+                work_dtype=wdtype,
             )
         if diag is None:
             raise ValueError(

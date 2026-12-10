@@ -747,19 +747,22 @@ def test_solve_linear_auto_policy_and_ad_safety():
         256, cfg, is_csr=True, symmetric=True, block_size=1,
         has_diag=True, has_nodal_blocks=False, reuse_operator=False, traced=False,
     ) == ("direct", "none")
-    # Medium scalar CSR -> cg + chebyshev
+    # Medium scalar & vector CSR (single-shot) -> cg + chebyshev (zero host transfer!)
     assert resolve_solver_choices(
         5000, cfg, is_csr=True, symmetric=True, block_size=1,
         has_diag=True, has_nodal_blocks=False, reuse_operator=False, traced=False,
     ) == ("cg", "chebyshev")
-    # Medium vector CSR -> cg + block_jacobi
     assert resolve_solver_choices(
         5000, cfg, is_csr=True, symmetric=True, block_size=2,
         has_diag=True, has_nodal_blocks=False, reuse_operator=False, traced=False,
-    ) == ("cg", "block_jacobi")
-    # Large CSR or reuse_operator -> cg + amg
+    ) == ("cg", "chebyshev")
     assert resolve_solver_choices(
         30000, cfg, is_csr=True, symmetric=True, block_size=1,
+        has_diag=True, has_nodal_blocks=False, reuse_operator=False, traced=False,
+    ) == ("cg", "chebyshev")
+    # Huge CSR (> 100k) or reuse_operator=True -> cg + amg
+    assert resolve_solver_choices(
+        120000, cfg, is_csr=True, symmetric=True, block_size=1,
         has_diag=True, has_nodal_blocks=False, reuse_operator=False, traced=False,
     ) == ("cg", "amg")
     assert resolve_solver_choices(
@@ -768,11 +771,11 @@ def test_solve_linear_auto_policy_and_ad_safety():
     ) == ("cg", "amg")
     # Inside JAX trace -> AD-safe on-device preconditioner (never host AMG!)
     assert resolve_solver_choices(
-        30000, cfg, is_csr=True, symmetric=True, block_size=1,
+        120000, cfg, is_csr=True, symmetric=True, block_size=1,
         has_diag=True, has_nodal_blocks=False, reuse_operator=True, traced=True,
     ) == ("cg", "chebyshev")
     assert resolve_solver_choices(
-        30000, LinearSolverConfig(method="cg", preconditioner="amg"),
+        120000, LinearSolverConfig(method="cg", preconditioner="amg"),
         is_csr=True, symmetric=True, block_size=2,
         has_diag=True, has_nodal_blocks=False, reuse_operator=True, traced=True,
     ) == ("cg", "block_jacobi")
@@ -781,7 +784,7 @@ def test_solve_linear_auto_policy_and_ad_safety():
     K, b, pattern, mask, _ = _build_2d_poisson_q1(24, 24)  # 625 DOFs -> CG + Chebyshev
 
     def solve_scaled(scale):
-        K_s = CSRMatrix(data=scale * K.data, indices=K.indices, indptr=K.indptr, shape=K.shape)
+        K_s = K.scaled(scale)
         x, _ = solve_linear(
             K_s,
             b,
@@ -799,6 +802,46 @@ def test_solve_linear_auto_policy_and_ad_safety():
     g_rev = jax.grad(lambda sc: jnp.sum(solve_scaled(sc) ** 2))(s)
     expected_g = float(2.0 * jnp.dot(x_val, -x_val / s))
     assert abs(float(g_rev) - expected_g) / abs(expected_g) < 1e-7
+
+
+def test_amg_deterministic_shapes_and_scaled_fp32_chebyshev():
+    """Verify deterministic AMG pytree shapes (zero JIT cache busting) and scale-invariant FP32 Chebyshev."""
+    # 1. Repeated GPU assembly + AMG setup must yield identical pytree treedef and leaf shapes
+    for builder, bsz in [(_build_2d_poisson_q1, 1), (_build_2d_elasticity_q1, 2)]:
+        ref_td = None
+        ref_shapes = None
+        for _ in range(4):
+            K, _, _, mask, _ = builder(32, 32)
+            amg = SmoothedAggregationAMG.from_csr(K, block_size=bsz, constrained_mask=mask)
+            leaves, td = jax.tree_util.tree_flatten(amg)
+            shapes = [(a.shape, a.dtype) for a in leaves]
+            if ref_td is None:
+                ref_td, ref_shapes = td, shapes
+            else:
+                assert td == ref_td
+                assert shapes == ref_shapes
+
+    # 2. Scale-invariant FP32 Chebyshev inside FP64 PCG must converge to 1e-10 at extreme scales (E=1e11, 1e-11)
+    K, b, pattern, mask, _ = _build_2d_poisson_q1(32, 32)
+    assert K.ell_data is not None and K.ell_indices is not None
+    x_ref, info_ref = solve_cg(K.matvec, b, rtol=1e-12, atol=1e-14)
+    assert bool(info_ref.converged)
+
+    for scale in (1e11, 1e-11):
+        K_s = K.scaled(jnp.asarray(scale, dtype=jnp.float64))
+        b_s = b * scale
+        cheb32 = ChebyshevPreconditioner.from_csr(
+            K_s,
+            diag_idx=pattern.diag_idx,
+            degree=6,
+            eig_ratio=0.025,
+            constrained_mask=mask,
+            work_dtype="float32",
+        )
+        x_s, info_s = jax.jit(lambda rhs: solve_cg(K_s.matvec, rhs, M=cheb32, rtol=1e-10, atol=1e-30))(b_s)
+        assert bool(info_s.converged)
+        assert float(info_s.relative_residual) < 1e-9
+        np.testing.assert_allclose(np.asarray(x_s), np.asarray(x_ref), rtol=1e-7, atol=1e-9)
 
 
 # ---------------------------------------------------------------------------

@@ -339,6 +339,11 @@ class Problem:
         # Caches for JIT-compiled GPU kernels and reused linear operators.
         self._jit_cache: dict[tuple[Any, ...], Callable[..., Any]] = {}
         self._operator_cache: dict[tuple[Any, ...], Any] = {}
+        self._empty_x0: jax.Array = jnp.zeros((1,), dtype=jnp.float64)
+        self._has_nonzero_dirichlet: bool = (
+            self._dirichlet.n_constrained > 0
+            and bool(jnp.any(self._dirichlet.values != 0.0))
+        )
 
     @property
     def compiled_dirichlet(self) -> CompiledDirichletBC:
@@ -424,12 +429,14 @@ class Problem:
         pattern = self.space.sparsity_pattern
         u_comp = self.space.n_components
         sym = self.physics.is_symmetric
+        has_nz_dir = self._has_nonzero_dirichlet
 
         @jax.jit
         def _fused(p, ext_load, g_full, mask, x0):
             K_raw = assemble_tangent_csr(self.space, self.physics, None, p)
             K_bc = apply_dirichlet_csr(K_raw, pattern, mask)
-            b_mod = jnp.where(mask, g_full, ext_load - K_raw.matvec(g_full))
+            rhs_free = ext_load - K_raw.matvec(g_full) if has_nz_dir else ext_load
+            b_mod = jnp.where(mask, g_full, rhs_free)
             if method == "direct":
                 return solve_direct(K_bc, b_mod, symmetric=sym)
             prec = build_preconditioner(
@@ -454,12 +461,14 @@ class Problem:
             return fn
 
         pattern = self.space.sparsity_pattern
+        has_nz_dir = self._has_nonzero_dirichlet
 
         @jax.jit
         def _assemble(p, ext_load, g_full, mask):
             K_raw = assemble_tangent_csr(self.space, self.physics, None, p)
             K_bc = apply_dirichlet_csr(K_raw, pattern, mask)
-            b_mod = jnp.where(mask, g_full, ext_load - K_raw.matvec(g_full))
+            rhs_free = ext_load - K_raw.matvec(g_full) if has_nz_dir else ext_load
+            b_mod = jnp.where(mask, g_full, rhs_free)
             return K_raw, K_bc, b_mod
 
         self._jit_cache[key] = _assemble
@@ -601,7 +610,7 @@ class Problem:
         )
 
         has_x0 = u0 is not None
-        x0_arr = jnp.asarray(u0, dtype=jnp.float64) if has_x0 else jnp.zeros((1,), dtype=jnp.float64)
+        x0_arr = jnp.asarray(u0, dtype=jnp.float64) if has_x0 else self._empty_x0
 
         if not is_csr:
             fused_mf = self._get_linear_mf_fused_jit(method, prec_name, lin_cfg, has_x0)
@@ -611,8 +620,7 @@ class Problem:
             op_key = (method, prec_name)
             cached = self._operator_cache.get(op_key) if (reuse_operator and use_default_params) else None
             if cached is not None:
-                K_raw, K_bc, prec = cached
-                b_mod = jnp.where(mask, g_full, ext_load - K_raw.matvec(g_full))
+                K_raw, K_bc, b_mod, prec = cached
             else:
                 assemble_fn = self._get_linear_csr_assemble_jit()
                 K_raw, K_bc, b_mod = assemble_fn(params, ext_load, g_full, mask)
@@ -635,7 +643,7 @@ class Problem:
                         constrained_mask=mask,
                     )
                 if reuse_operator and use_default_params:
-                    self._operator_cache[op_key] = (K_raw, K_bc, prec)
+                    self._operator_cache[op_key] = (K_raw, K_bc, b_mod, prec)
 
             solve_only = self._get_csr_solve_only_jit(method, prec_name, lin_cfg, has_x0)
             return solve_only(K_bc, b_mod, prec, x0_arr)
@@ -727,10 +735,10 @@ class Problem:
         mask = self._dirichlet.constrained_mask
         g_full = self._dirichlet.full_values
         ext_load = self._external_load
-        pattern = self.space.sparsity_pattern
         u_comp = self.space.n_components
         nl_cfg = cfg.to_nonlinear_config()
         lin_cfg = nl_cfg.linear
+        pattern = self.space.sparsity_pattern if lin_cfg.operator == "csr" else None
         if ad_safe and lin_cfg.preconditioner == "amg":
             lin_cfg = LinearSolverConfig(
                 method=lin_cfg.method,
@@ -760,6 +768,7 @@ class Problem:
         ) -> tuple[jax.Array, LinearSolveInfo]:
             u_eff = jnp.where(mask, g_full, u)
             if lin_cfg.operator == "csr":
+                assert pattern is not None
                 K_raw = assemble_tangent_csr(self.space, self.physics, u_eff, p_in)
                 K_bc = apply_dirichlet_csr(K_raw, pattern, mask)
                 if transpose and not self.physics.is_symmetric:
@@ -964,6 +973,9 @@ class Problem:
 
         if self.physics.is_linear:
             if cs is not None:
+                # Eagerly materialize lazy sparsity pattern outside @jax.jit to avoid tracer leaks.
+                _ = self.space.sparsity_pattern
+
                 @jax.jit
                 def _solve_lin_constrained(params: Any) -> jax.Array:
                     K_raw = assemble_tangent_csr(self.space, self.physics, None, params)
@@ -980,11 +992,12 @@ class Problem:
 
                 return _solve_lin_constrained
 
-            pattern = self.space.sparsity_pattern
+            pattern = self.space.sparsity_pattern if lin_cfg.operator == "csr" else None
 
             @jax.jit
             def _solve_lin_standard(params: Any) -> jax.Array:
                 if lin_cfg.operator == "csr":
+                    assert pattern is not None
                     K_raw = assemble_tangent_csr(self.space, self.physics, None, params)
                     K_bc = apply_dirichlet_csr(K_raw, pattern, mask)
                     b_mod = jnp.where(mask, g_full, ext_load - K_raw.matvec(g_full))
@@ -1022,6 +1035,10 @@ class Problem:
                 return u_sol
 
             return _solve_lin_standard
+
+        # Eagerly materialize lazy sparsity pattern outside @jax.jit to avoid tracer leaks.
+        if cs is None and lin_cfg.operator == "csr":
+            _ = self.space.sparsity_pattern
 
         @jax.jit
         def _solve_nonlinear(params: Any) -> jax.Array:
