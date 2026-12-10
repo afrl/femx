@@ -77,6 +77,8 @@ class FunctionSpace:
 
         self._sparsity_pattern: SparsityPattern | None = None
         self._lumped_mass_diag: jax.Array | None = None
+        self._consistent_mass_diag: jax.Array | None = None
+        self._has_positive_lumped_mass: bool | None = None
 
     @property
     def mesh(self) -> Mesh:
@@ -135,7 +137,13 @@ class FunctionSpace:
 
     @property
     def lumped_mass_diag(self) -> jax.Array:
-        """Lazily computed scalar nodal lumped mass vector of shape ``(V,)``, ``float64``."""
+        """Lazily computed scalar nodal row-sum lumped mass vector of shape ``(V,)``, ``float64``.
+
+        Note: On quadratic simplex elements (P2 triangles and P2 tetrahedra),
+        corner shape functions have zero or negative integrals, so row-sum
+        lumped mass is singular/indefinite; check :attr:`has_positive_lumped_mass`
+        or use :attr:`consistent_mass_diag`.
+        """
         if self._lumped_mass_diag is None:
             m_e = jnp.einsum("qn,eq->en", self._geometry.phi, self._geometry.JxW)
             self._lumped_mass_diag = (
@@ -144,6 +152,38 @@ class FunctionSpace:
                 .add(m_e)
             )
         return self._lumped_mass_diag
+
+    @property
+    def consistent_mass_diag(self) -> jax.Array:
+        """Lazily computed strictly positive diagonal of the consistent scalar mass matrix ``(V,)``."""
+        if self._consistent_mass_diag is None:
+            m_e = jnp.einsum(
+                "qn,qn,eq->en",
+                self._geometry.phi,
+                self._geometry.phi,
+                self._geometry.JxW,
+            )
+            self._consistent_mass_diag = (
+                jnp.zeros((self.n_nodes,), dtype=jnp.float64)
+                .at[self._cells_jax]
+                .add(m_e)
+            )
+        return self._consistent_mass_diag
+
+    @property
+    def has_positive_lumped_mass(self) -> bool:
+        """True iff every entry of :attr:`lumped_mass_diag` is strictly positive."""
+        if self._has_positive_lumped_mass is None:
+            if self.n_nodes == 0:
+                self._has_positive_lumped_mass = True
+            else:
+                m = self.lumped_mass_diag
+                max_abs = float(jnp.max(jnp.abs(m)))
+                min_val = float(jnp.min(m))
+                self._has_positive_lumped_mass = bool(
+                    max_abs > 0.0 and min_val > 1e-12 * max_abs
+                )
+        return self._has_positive_lumped_mass
 
     def dof_index(
         self,

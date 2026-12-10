@@ -214,8 +214,18 @@ def solve_cg(
     if x0 is not None:
         x0 = jnp.asarray(x0, dtype=b.dtype)
         r0 = b - matvec(x0)
-        dx, (iters, res_norm, converged) = jax.lax.custom_linear_solve(
-            matvec, r0, solve=_cg_solve, symmetric=True, has_aux=True
+        r0_norm = jnp.linalg.norm(r0)
+        one = jnp.asarray(1.0, dtype=b.dtype)
+        rtol_scale = jax.lax.stop_gradient(
+            jnp.minimum(b_norm / jnp.maximum(r0_norm, jnp.asarray(1e-30, dtype=b.dtype)), one)
+        )
+        rtol_eff = jnp.asarray(rtol, dtype=b.dtype) * rtol_scale
+
+        def _cg_solve_x0(mv, rhs):
+            return _cg_core(mv, rhs, apply_M, rtol=rtol_eff, atol=atol, max_iter=max_iter)
+
+        dx, (iters, res_norm, _) = jax.lax.custom_linear_solve(
+            matvec, r0, solve=_cg_solve_x0, symmetric=True, has_aux=True
         )
         x = x0 + dx
         tol = jnp.maximum(
@@ -438,11 +448,35 @@ def solve_gmres(
     if x0 is not None:
         x0 = jnp.asarray(x0, dtype=b.dtype)
         r0 = b - matvec(x0)
-        dx, (iters, res_norm, converged) = jax.lax.custom_linear_solve(
+        r0_norm = jnp.linalg.norm(r0)
+        one = jnp.asarray(1.0, dtype=b.dtype)
+        rtol_scale = jax.lax.stop_gradient(
+            jnp.minimum(b_norm / jnp.maximum(r0_norm, jnp.asarray(1e-30, dtype=b.dtype)), one)
+        )
+        rtol_eff = jnp.asarray(rtol, dtype=b.dtype) * rtol_scale
+
+        def _primal_solve_x0(mv, rhs):
+            return _gmres_core(
+                mv, rhs, apply_M, rtol=rtol_eff, atol=atol, restart=restart, max_iter=max_iter
+            )
+
+        def _transpose_solve_x0(mv_T, rhs_T):
+            op_T = mv_T if transpose_matvec is None or _is_traced(rhs_T) else transpose_matvec
+            return _gmres_core(
+                op_T,
+                rhs_T,
+                apply_M_T,
+                rtol=rtol_eff,
+                atol=atol,
+                restart=restart,
+                max_iter=max_iter,
+            )
+
+        dx, (iters, res_norm, _) = jax.lax.custom_linear_solve(
             matvec,
             r0,
-            solve=_primal_solve,
-            transpose_solve=_transpose_solve,
+            solve=_primal_solve_x0,
+            transpose_solve=_transpose_solve_x0,
             symmetric=False,
             has_aux=True,
         )

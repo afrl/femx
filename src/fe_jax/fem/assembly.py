@@ -177,29 +177,45 @@ def assemble_element_stiffness(
 
         return K_5d.reshape(n_elem, n_edofs, n_edofs)
 
-    # General AD tangent path via vmap(jacfwd) capturing params cleanly in closure.
+    # General AD tangent path via vmap(jacfwd), slicing per-element parameter
+    # leaves along axis 0 while keeping uniform/scalar/tensor params broadcast.
     u_vec = space.zeros() if u_flat is None else u_flat
     u_e = u_vec.reshape(space.n_nodes, u_comp)[space.cells].reshape(n_elem, n_edofs)
     phi = geom.phi
+    n_quad = geom.x_q.shape[1]
+
+    p_eff = physics.default_params() if params is None else params
+    param_axes = physics.param_element_axes(p_eff, n_elem, n_quad)
 
     def _single_elem_residual(
         u_el_flat: jax.Array,
         dphi_el: jax.Array,
         jxw_el: jax.Array,
         xq_el: jax.Array,
+        p_el: Any,
     ) -> jax.Array:
         u_el = u_el_flat.reshape(n_loc, u_comp)
         u_q = jnp.einsum("qn,nu->qu", phi, u_el)[None, ...]
         grad_u_q = jnp.einsum("qnd,nu->qud", dphi_el, u_el)[None, ...]
-        val_f, grad_f = physics.residual_integrand(u_q, grad_u_q, xq_el[None, ...], params)
+        # Restore leading element axis of size 1 for sliced per-element leaves.
+        p_batched = jax.tree_util.tree_map(
+            lambda leaf, ax: leaf[None, ...] if ax == 0 else leaf,
+            p_el,
+            param_axes,
+            is_leaf=lambda x: x is None,
+        )
+        val_f, grad_f = physics.residual_integrand(
+            u_q, grad_u_q, xq_el[None, ...], p_batched
+        )
         r_el = jnp.einsum("qnd,qud,q->nu", dphi_el, grad_f[0], jxw_el)
         if val_f is not None:
             r_el = r_el + jnp.einsum("qn,qu,q->nu", phi, val_f[0], jxw_el)
         return r_el.ravel()
 
     return jax.vmap(
-        jax.jacfwd(_single_elem_residual, argnums=0), in_axes=(0, 0, 0, 0)
-    )(u_e, geom.dphi_dx, geom.JxW, geom.x_q)
+        jax.jacfwd(_single_elem_residual, argnums=0),
+        in_axes=(0, 0, 0, 0, param_axes),
+    )(u_e, geom.dphi_dx, geom.JxW, geom.x_q, p_eff)
 
 
 def assemble_tangent_csr(

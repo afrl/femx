@@ -67,6 +67,18 @@ class HeatDiffusion(PhysicsModel):
                 raise ValueError("Spatially varying conductivity must be strictly positive.")
             self._mode = "spatial_scalar"
         elif k_arr.ndim in (3, 4) and k_arr.shape[-2:] == (dim, dim):
+            if _is_concrete(k_arr) and k_arr.size > 0:
+                K_np = np.asarray(k_arr, dtype=np.float64)
+                K_T = np.swapaxes(K_np, -1, -2)
+                max_norm = max(1.0, float(np.max(np.abs(K_np))))
+                if float(np.max(np.abs(K_np - K_T))) > 1e-10 * max_norm:
+                    raise ValueError(
+                        "Spatially varying conductivity tensor K must be symmetric."
+                    )
+                if float(np.min(np.linalg.eigvalsh(K_np))) <= 0.0:
+                    raise ValueError(
+                        "Spatially varying conductivity tensor K must be strictly positive definite."
+                    )
             self._mode = "spatial_tensor"
         else:
             raise ValueError(
@@ -77,6 +89,24 @@ class HeatDiffusion(PhysicsModel):
 
     def default_params(self) -> Any:
         return self._default_params
+
+    def param_element_axes(
+        self,
+        params: Any,
+        n_elements: int,
+        n_quad: int,
+    ) -> Any:
+        if self._mode in ("isotropic_scalar", "anisotropic_tensor"):
+            return jax.tree_util.tree_map(lambda _: None, params)
+        if self._mode in ("spatial_scalar", "spatial_tensor"):
+            if (
+                isinstance(params, (jax.Array, np.ndarray))
+                and params.ndim >= 1
+                and params.shape[0] == n_elements
+            ):
+                return 0
+            return jax.tree_util.tree_map(lambda _: None, params)
+        return super().param_element_axes(params, n_elements, n_quad)
 
     def _eval_conductivity_tensor(
         self,
@@ -137,7 +167,7 @@ class HeatDiffusion(PhysicsModel):
         return jnp.einsum("eqij,eqj->eqi", K, grad_T)
 
     def material_tangent(self, x_q: jax.Array, params: Any) -> jax.Array | None:
-        if not self.is_linear:
+        if not self.is_linear or self._mode == "callable":
             return None
         K = self._eval_conductivity_tensor(None, x_q, params)
         if K.ndim == 2:

@@ -843,6 +843,57 @@ def test_amg_deterministic_shapes_and_scaled_fp32_chebyshev():
         assert float(info_s.relative_residual) < 1e-9
         np.testing.assert_allclose(np.asarray(x_s), np.asarray(x_ref), rtol=1e-7, atol=1e-9)
 
+    # 3. Standalone float32 vector input to FP32-work Chebyshev and AMG must still apply op_scale!
+    K_big = K.scaled(jnp.asarray(1e6, dtype=jnp.float64))
+    cheb32_big = ChebyshevPreconditioner.from_csr(
+        K_big, diag_idx=pattern.diag_idx, degree=4, constrained_mask=mask, work_dtype="float32"
+    )
+    amg32_big = SmoothedAggregationAMG.from_csr(
+        K_big, block_size=1, constrained_mask=mask, work_dtype="float32"
+    )
+    r64 = jnp.where(mask, 0.0, b * 1e3)
+    r32 = r64.astype(jnp.float32)
+    np.testing.assert_allclose(
+        np.asarray(cheb32_big.apply(r32)),
+        np.asarray(cheb32_big.apply(r64).astype(jnp.float32)),
+        rtol=1e-4,
+        atol=1e-7,
+    )
+    np.testing.assert_allclose(
+        np.asarray(amg32_big.apply(r32)),
+        np.asarray(amg32_big.apply(r64).astype(jnp.float32)),
+        rtol=1e-4,
+        atol=1e-7,
+    )
+
+    # 4. Poor initial guess x0 (||b - A x0|| >> ||b|| and b == 0) in CG and GMRES must converge!
+    x0_bad = jnp.where(mask, 0.0, jnp.full_like(b, 10.0))
+    assert float(jnp.linalg.norm(b - K.matvec(x0_bad))) > 100.0 * float(jnp.linalg.norm(b))
+    x_cg_bad, info_cg_bad = solve_cg(K.matvec, b, x0=x0_bad, rtol=1e-9, atol=1e-12, max_iter=1000)
+    assert bool(info_cg_bad.converged)
+    assert float(info_cg_bad.relative_residual) <= 1e-9
+
+    x_cg_zero_b, info_cg_zero_b = solve_cg(
+        K.matvec, jnp.zeros_like(b), x0=x0_bad, rtol=1e-9, atol=1e-10, max_iter=1000
+    )
+    assert bool(info_cg_zero_b.converged)
+    assert float(info_cg_zero_b.residual_norm) <= 1e-10
+
+    A_ns, b_ns = _build_2d_convection_diffusion(10, 10, peclet=15.0)
+    x0_ns_bad = jnp.full_like(b_ns, 10.0)
+    assert float(jnp.linalg.norm(b_ns - A_ns.matvec(x0_ns_bad))) > 100.0 * float(jnp.linalg.norm(b_ns))
+    x_gm_bad, info_gm_bad = solve_gmres(
+        A_ns.matvec, b_ns, x0=x0_ns_bad, rtol=1e-9, atol=1e-12, restart=25, max_iter=500
+    )
+    assert bool(info_gm_bad.converged)
+    assert float(info_gm_bad.relative_residual) <= 1e-9
+
+    x_gm_zero_b, info_gm_zero_b = solve_gmres(
+        A_ns.matvec, jnp.zeros_like(b_ns), x0=x0_ns_bad, rtol=1e-9, atol=1e-10, restart=25, max_iter=500
+    )
+    assert bool(info_gm_zero_b.converged)
+    assert float(info_gm_zero_b.residual_norm) <= 1e-10
+
 
 # ---------------------------------------------------------------------------
 # 5. Nonlinear Solver, Armijo NaN Guard & Implicit Differentiation Tests

@@ -62,9 +62,18 @@ class FieldOutput:
         ----------
         method : ``"lumped_l2"`` or ``"consistent_l2"``, default ``"lumped_l2"``
             - ``"lumped_l2"``: row-sum lumped mass $L^2$ projection ($O(EQ)$ on GPU).
+              On element types whose row-sum lumped mass has zero or negative
+              entries (such as P2 triangles and P2 tetrahedra), automatically
+              delegates to ``"consistent_l2"`` for exact $L^2$ projection.
             - ``"consistent_l2"``: global consistent mass $L^2$ projection solved via
-              matrix-free batched element mass matvec + lumped-mass Jacobi-PCG on GPU.
+              matrix-free batched element mass matvec + consistent-mass-diagonal
+              Jacobi-PCG on GPU.
         """
+        if method not in ("lumped_l2", "consistent_l2"):
+            raise ValueError(
+                f"Unknown nodal projection method {method!r}; expected 'lumped_l2' or 'consistent_l2'."
+            )
+
         n_elem, n_quad = self.JxW.shape
         n_nodes = self.space.n_nodes
         val_shape = self.val_shape
@@ -77,39 +86,32 @@ class FieldOutput:
         rhs_e = jnp.einsum("qn,eqk,eq->enk", phi, q_flat, self.JxW)
         rhs = jnp.zeros((n_nodes, k_comp), dtype=jnp.float64).at[cells].add(rhs_e)
 
-        m_lump = self.space.lumped_mass_diag
-        safe_m = jnp.where(m_lump > 0.0, m_lump, 1.0)
-
-        if method == "lumped_l2":
-            nodal = rhs / safe_m[:, None]
+        if method == "lumped_l2" and self.space.has_positive_lumped_mass:
+            m_lump = self.space.lumped_mass_diag
+            nodal = rhs / m_lump[:, None]
             return nodal.reshape((n_nodes,) + val_shape)
 
-        if method == "consistent_l2":
-            M_e = jnp.einsum("qn,qm,eq->enm", phi, phi, self.JxW)  # (E, N, N)
-            prec = JacobiPreconditioner(inv_diag=1.0 / safe_m)
+        M_e = jnp.einsum("qn,qm,eq->enm", phi, phi, self.JxW)  # (E, N, N)
+        prec = JacobiPreconditioner.from_diagonal(self.space.consistent_mass_diag)
 
-            def _mass_matvec(v: jax.Array) -> jax.Array:
-                y_e = jnp.einsum("enm,em->en", M_e, v[cells])
-                return jnp.zeros((n_nodes,), dtype=v.dtype).at[cells].add(y_e)
+        def _mass_matvec(v: jax.Array) -> jax.Array:
+            y_e = jnp.einsum("enm,em->en", M_e, v[cells])
+            return jnp.zeros((n_nodes,), dtype=v.dtype).at[cells].add(y_e)
 
-            def _solve_one_comp(b_col: jax.Array) -> jax.Array:
-                x_col, _ = solve_cg(
-                    _mass_matvec,
-                    b_col,
-                    M=prec,
-                    rtol=1e-12,
-                    atol=1e-14,
-                    max_iter=500,
-                    preconditioner_name="jacobi",
-                )
-                return x_col
+        def _solve_one_comp(b_col: jax.Array) -> jax.Array:
+            x_col, _ = solve_cg(
+                _mass_matvec,
+                b_col,
+                M=prec,
+                rtol=1e-13,
+                atol=1e-15,
+                max_iter=500,
+                preconditioner_name="jacobi",
+            )
+            return x_col
 
-            nodal = jax.vmap(_solve_one_comp, in_axes=1, out_axes=1)(rhs)
-            return nodal.reshape((n_nodes,) + val_shape)
-
-        raise ValueError(
-            f"Unknown nodal projection method {method!r}; expected 'lumped_l2' or 'consistent_l2'."
-        )
+        nodal = jax.vmap(_solve_one_comp, in_axes=1, out_axes=1)(rhs)
+        return nodal.reshape((n_nodes,) + val_shape)
 
     def l2_error(self, exact_fn: Callable[[jax.Array], Any]) -> float:
         """Compute exact quadrature $L^2(\\Omega)$ error against ``exact_fn(x)`` (receiving ``(M, D)``)."""

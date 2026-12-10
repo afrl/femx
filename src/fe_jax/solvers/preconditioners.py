@@ -587,6 +587,8 @@ class ChebyshevPreconditioner:
                 self.op_scale if self.op_scale is not None else jnp.asarray(1.0, dtype=in_dtype)
             )
             z_free = jnp.where(has_rhs, x_curr.astype(in_dtype) * out_scale, zero_in)
+        elif self.op_scale is not None:
+            z_free = x_curr / self.op_scale.astype(in_dtype)
         else:
             z_free = x_curr
 
@@ -1335,7 +1337,7 @@ class SmoothedAggregationAMG:
                 zero_in,
             )
         else:
-            z_free = self._vcycle(0, r_free)
+            z_free = self._vcycle(0, r_free) / self.op_scale.astype(in_dtype)
 
         return jnp.where(
             self.dirichlet_mask,

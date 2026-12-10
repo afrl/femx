@@ -7,6 +7,7 @@ from dataclasses import dataclass
 from typing import Any, Callable
 
 import jax
+import numpy as np
 
 
 @dataclass(frozen=True)
@@ -76,3 +77,38 @@ class PhysicsModel(ABC):
     def default_params(self) -> Any:
         """Return default JAX pytree/array of physical model parameters."""
         return None
+
+    def param_element_axes(
+        self,
+        params: Any,
+        n_elements: int,
+        n_quad: int,
+    ) -> Any:
+        """Return a pytree matching ``params`` with ``0`` for per-element leaves and ``None`` otherwise.
+
+        Used by the automatic-differentiation element-stiffness assembly path to
+        slice spatially varying ``(E, ...)`` or ``(E, Q, ...)`` parameter leaves
+        per element without colliding with uniform ``(D, D)`` or ``(U, D, U, D)``
+        constitutive tensors.
+        """
+        dim = self.dim
+        u = self.n_components
+
+        def _leaf_axis(leaf: Any) -> int | None:
+            if not isinstance(leaf, (jax.Array, np.ndarray)):
+                return None
+            shape = leaf.shape
+            ndim = leaf.ndim
+            if ndim == 0 or shape[0] != n_elements:
+                return None
+            if ndim == 1:
+                return 0
+            if ndim == 2:
+                if shape == (dim, dim) or shape == (u, u):
+                    return None
+                return 0
+            if ndim == 4 and shape == (u, dim, u, dim):
+                return None
+            return 0
+
+        return jax.tree_util.tree_map(_leaf_axis, params)

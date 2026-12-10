@@ -858,6 +858,8 @@ class Problem:
                 K_raw = assemble_tangent_csr(self.space, self.physics, u_full, p_in)
                 K_red = cs.reduce_matrix_csr(K_raw)
                 if transpose and not self.physics.is_symmetric:
+                    if lin_cfg.method == "direct":
+                        return solve_direct(K_red.todense().T, rhs, symmetric=False)
                     return solve_linear(
                         K_red.rmatvec,
                         rhs,
