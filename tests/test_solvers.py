@@ -827,9 +827,9 @@ def test_amg_deterministic_shapes_and_scaled_fp32_chebyshev():
     x_ref, info_ref = solve_cg(K.matvec, b, rtol=1e-12, atol=1e-14)
     assert bool(info_ref.converged)
 
-    for scale in (1e11, 1e-11):
-        K_s = K.scaled(jnp.asarray(scale, dtype=jnp.float64))
-        b_s = b * scale
+    for scale in (1e11, 1e-11, 1e-25):
+        K_s = apply_dirichlet_csr(K.scaled(jnp.asarray(scale, dtype=jnp.float64)), pattern, mask)
+        b_s = jnp.where(mask, 0.0, b * scale)
         cheb32 = ChebyshevPreconditioner.from_csr(
             K_s,
             diag_idx=pattern.diag_idx,
@@ -838,10 +838,30 @@ def test_amg_deterministic_shapes_and_scaled_fp32_chebyshev():
             constrained_mask=mask,
             work_dtype="float32",
         )
-        x_s, info_s = jax.jit(lambda rhs: solve_cg(K_s.matvec, rhs, M=cheb32, rtol=1e-10, atol=1e-30))(b_s)
+        x_s, info_s = jax.jit(lambda rhs: solve_cg(K_s.matvec, rhs, M=cheb32, rtol=1e-10, atol=1e-300))(b_s)
         assert bool(info_s.converged)
         assert float(info_s.relative_residual) < 1e-9
         np.testing.assert_allclose(np.asarray(x_s), np.asarray(x_ref), rtol=1e-7, atol=1e-9)
+
+        amg32 = SmoothedAggregationAMG.from_csr(
+            K_s, block_size=1, constrained_mask=mask, work_dtype="float32"
+        )
+        x_a, info_a = jax.jit(lambda rhs: solve_cg(K_s.matvec, rhs, M=amg32, rtol=1e-10, atol=1e-300))(b_s)
+        assert bool(info_a.converged)
+        assert float(info_a.relative_residual) < 1e-9
+        np.testing.assert_allclose(np.asarray(x_a), np.asarray(x_ref), rtol=1e-7, atol=1e-9)
+
+    # 2b. Scale-invariant 2x2 and 3x3 BlockJacobiPreconditioner across extreme stiffness scales
+    rng = np.random.default_rng(77)
+    for u in (2, 3):
+        M_raw = rng.normal(size=(8, u, u))
+        B_spd = np.einsum("nji,njk->nik", M_raw, M_raw) + 2.0 * np.eye(u)[None]
+        for s_val in (1e-50, 1e-11, 1e11, 1e50):
+            B_scaled = jnp.asarray(B_spd * s_val, dtype=jnp.float64)
+            bj = BlockJacobiPreconditioner.from_blocks(B_scaled)
+            prod = jnp.einsum("nij,njk->nik", bj.inv_blocks, B_scaled)
+            err = float(jnp.max(jnp.abs(prod - jnp.eye(u)[None])))
+            assert err < 1e-12, f"BlockJacobi {u}x{u} failed at scale {s_val}: err={err}"
 
     # 3. Standalone float32 vector input to FP32-work Chebyshev and AMG must still apply op_scale!
     K_big = K.scaled(jnp.asarray(1e6, dtype=jnp.float64))

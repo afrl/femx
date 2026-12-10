@@ -63,14 +63,12 @@ class JacobiPreconditioner:
     ) -> JacobiPreconditioner:
         d = jnp.asarray(diag)
         one = jnp.asarray(1.0, dtype=d.dtype)
+        eps = jnp.asarray(1e-300 if d.dtype == jnp.float64 else 1e-30, dtype=d.dtype)
         if constrained_mask is not None:
             mask = jnp.asarray(constrained_mask, dtype=jnp.bool_)
             d = jnp.where(mask, one, d)
-        inv_diag = jnp.where(
-            jnp.abs(d) > 1e-30,
-            one / jnp.where(jnp.abs(d) > 1e-30, d, one),
-            one,
-        )
+        ok = jnp.abs(d) > eps
+        inv_diag = jnp.where(ok, one / jnp.where(ok, d, one), one)
         return cls(inv_diag=inv_diag)
 
     @classmethod
@@ -91,39 +89,56 @@ class JacobiPreconditioner:
 
 
 def _invert_blocks_2x2(blocks: jax.Array) -> jax.Array:
-    """Closed-form batched analytical inverse for ``(V, 2, 2)`` blocks on GPU."""
-    a00 = blocks[:, 0, 0]
-    a01 = blocks[:, 0, 1]
-    a10 = blocks[:, 1, 0]
-    a11 = blocks[:, 1, 1]
-    det = a00 * a11 - a01 * a10
-    scale = jnp.maximum(jnp.abs(a00 * a11) + jnp.abs(a01 * a10), 1.0)
-    ok = jnp.abs(det) > 1e-30 * scale
-    safe_det = jnp.where(ok, det, 1.0)
-    inv_det = 1.0 / safe_det
+    """Scale-invariant closed-form batched analytical inverse for ``(V, 2, 2)`` blocks."""
+    dtype = blocks.dtype
+    eps_s = jnp.asarray(1e-300 if dtype == jnp.float64 else 1e-35, dtype=dtype)
+    one = jnp.asarray(1.0, dtype=dtype)
 
-    inv = jnp.stack(
+    s = jnp.max(jnp.abs(blocks), axis=(-2, -1))
+    has_scale = s > eps_s
+    safe_s = jnp.where(has_scale, s, one)
+    b = blocks / safe_s[:, None, None]
+
+    a00 = b[:, 0, 0]
+    a01 = b[:, 0, 1]
+    a10 = b[:, 1, 0]
+    a11 = b[:, 1, 1]
+    det_s = a00 * a11 - a01 * a10
+    det_tol = jnp.asarray(1e-14 if dtype == jnp.float64 else 1e-6, dtype=dtype)
+    ok = has_scale & (jnp.abs(det_s) > det_tol)
+    safe_det = jnp.where(ok, det_s, one)
+    inv_det = one / safe_det
+
+    inv_b = jnp.stack(
         [
             jnp.stack([a11 * inv_det, -a01 * inv_det], axis=-1),
             jnp.stack([-a10 * inv_det, a00 * inv_det], axis=-1),
         ],
         axis=-2,
     )
+    inv = inv_b / safe_s[:, None, None]
+
     diag = jnp.diagonal(blocks, axis1=-2, axis2=-1)
-    safe_diag = jnp.where(
-        jnp.abs(diag) > 1e-30,
-        1.0 / jnp.where(jnp.abs(diag) > 1e-30, diag, 1.0),
-        1.0,
-    )
-    diag_fallback = jnp.einsum("ni,ij->nij", safe_diag, jnp.eye(2, dtype=blocks.dtype))
+    d_ok = jnp.abs(diag) > eps_s
+    safe_diag = jnp.where(d_ok, one / jnp.where(d_ok, diag, one), one)
+    diag_fallback = jnp.einsum("ni,ij->nij", safe_diag, jnp.eye(2, dtype=dtype))
     return jnp.where(ok[:, None, None], inv, diag_fallback)
 
 
 def _invert_blocks_3x3(blocks: jax.Array) -> jax.Array:
-    """Closed-form batched analytical cofactor inverse for ``(V, 3, 3)`` blocks on GPU."""
-    a00, a01, a02 = blocks[:, 0, 0], blocks[:, 0, 1], blocks[:, 0, 2]
-    a10, a11, a12 = blocks[:, 1, 0], blocks[:, 1, 1], blocks[:, 1, 2]
-    a20, a21, a22 = blocks[:, 2, 0], blocks[:, 2, 1], blocks[:, 2, 2]
+    """Scale-invariant closed-form batched analytical cofactor inverse for ``(V, 3, 3)`` blocks."""
+    dtype = blocks.dtype
+    eps_s = jnp.asarray(1e-300 if dtype == jnp.float64 else 1e-35, dtype=dtype)
+    one = jnp.asarray(1.0, dtype=dtype)
+
+    s = jnp.max(jnp.abs(blocks), axis=(-2, -1))
+    has_scale = s > eps_s
+    safe_s = jnp.where(has_scale, s, one)
+    b = blocks / safe_s[:, None, None]
+
+    a00, a01, a02 = b[:, 0, 0], b[:, 0, 1], b[:, 0, 2]
+    a10, a11, a12 = b[:, 1, 0], b[:, 1, 1], b[:, 1, 2]
+    a20, a21, a22 = b[:, 2, 0], b[:, 2, 1], b[:, 2, 2]
 
     c00 = a11 * a22 - a12 * a21
     c01 = -(a10 * a22 - a12 * a20)
@@ -137,13 +152,13 @@ def _invert_blocks_3x3(blocks: jax.Array) -> jax.Array:
     c21 = -(a00 * a12 - a02 * a10)
     c22 = a00 * a11 - a01 * a10
 
-    det = a00 * c00 + a01 * c01 + a02 * c02
-    scale = jnp.maximum(jnp.max(jnp.abs(blocks), axis=(-2, -1)) ** 3, 1.0)
-    ok = jnp.abs(det) > 1e-30 * scale
-    safe_det = jnp.where(ok, det, 1.0)
-    inv_det = 1.0 / safe_det
+    det_s = a00 * c00 + a01 * c01 + a02 * c02
+    det_tol = jnp.asarray(1e-14 if dtype == jnp.float64 else 1e-6, dtype=dtype)
+    ok = has_scale & (jnp.abs(det_s) > det_tol)
+    safe_det = jnp.where(ok, det_s, one)
+    inv_det = one / safe_det
 
-    inv = jnp.stack(
+    inv_b = jnp.stack(
         [
             jnp.stack([c00 * inv_det, c10 * inv_det, c20 * inv_det], axis=-1),
             jnp.stack([c01 * inv_det, c11 * inv_det, c21 * inv_det], axis=-1),
@@ -151,13 +166,12 @@ def _invert_blocks_3x3(blocks: jax.Array) -> jax.Array:
         ],
         axis=-2,
     )
+    inv = inv_b / safe_s[:, None, None]
+
     diag = jnp.diagonal(blocks, axis1=-2, axis2=-1)
-    safe_diag = jnp.where(
-        jnp.abs(diag) > 1e-30,
-        1.0 / jnp.where(jnp.abs(diag) > 1e-30, diag, 1.0),
-        1.0,
-    )
-    diag_fallback = jnp.einsum("ni,ij->nij", safe_diag, jnp.eye(3, dtype=blocks.dtype))
+    d_ok = jnp.abs(diag) > eps_s
+    safe_diag = jnp.where(d_ok, one / jnp.where(d_ok, diag, one), one)
+    diag_fallback = jnp.einsum("ni,ij->nij", safe_diag, jnp.eye(3, dtype=dtype))
     return jnp.where(ok[:, None, None], inv, diag_fallback)
 
 
@@ -348,37 +362,54 @@ def _chebyshev_csr_setup_jit(
 ) -> tuple[CSRMatrix, jax.Array, jax.Array, jax.Array, jax.Array, jax.Array]:
     d64 = A.diagonal(diag_idx=diag_idx)
     one64 = jnp.asarray(1.0, dtype=d64.dtype)
+    eps64 = jnp.asarray(1e-300 if d64.dtype == jnp.float64 else 1e-30, dtype=d64.dtype)
     mask = None if constrained_mask is None else jnp.asarray(constrained_mask, dtype=jnp.bool_)
     if mask is not None:
         d_free = jnp.where(mask, jnp.asarray(0.0, dtype=d64.dtype), d64)
         d_eff = jnp.where(mask, one64, d64)
-        dir_inv_diag = jnp.where(
-            jnp.abs(d64) > 1e-30,
-            one64 / jnp.where(jnp.abs(d64) > 1e-30, d64, one64),
-            one64,
-        )
+        d_ok = jnp.abs(d64) > eps64
+        dir_inv_diag = jnp.where(d_ok, one64 / jnp.where(d_ok, d64, one64), one64)
     else:
         d_free = d64
         d_eff = d64
         dir_inv_diag = jnp.ones_like(d64)
 
     if use_fp32 and d64.dtype == jnp.float64:
-        # Scale-invariant normalization prevents FP32 overflow/underflow for any E in [1e-30, 1e30].
-        raw_scale = jnp.max(jnp.abs(d_free)) if d_free.shape[0] > 0 else one64
-        scale = jax.lax.stop_gradient(
-            jnp.where(raw_scale > 1e-30, raw_scale, one64)
-        )
+        # Scale-invariant normalization from free DOFs prevents FP32 overflow/underflow
+        # across arbitrary stiffness scales (e.g. E in [1e-100, 1e100]).
+        free_max = jnp.max(jnp.abs(d_free)) if d_free.shape[0] > 0 else one64
+        all_max = jnp.max(jnp.abs(d64)) if d64.shape[0] > 0 else one64
+        raw_scale = jnp.where(free_max > eps64, free_max, all_max)
+        scale = jax.lax.stop_gradient(jnp.where(raw_scale > eps64, raw_scale, one64))
         inv_scale = one64 / scale
-        A_work = A.scaled(inv_scale).astype(jnp.float32)
-        d_work = (d_eff * inv_scale).astype(jnp.float32)
+        A_scaled = A.scaled(inv_scale)
+        # Guard Dirichlet 1.0 * inv_scale against overflowing float32 when E < 1e-38.
+        data_safe = jnp.where(jnp.abs(A_scaled.data) > 1e35, 0.0, A_scaled.data).astype(jnp.float32)
+        ell_safe = (
+            None
+            if A_scaled.ell_data is None
+            else jnp.where(jnp.abs(A_scaled.ell_data) > 1e35, 0.0, A_scaled.ell_data).astype(
+                jnp.float32
+            )
+        )
+        A_work = CSRMatrix(
+            data=data_safe,
+            indices=A_scaled.indices,
+            indptr=A_scaled.indptr,
+            shape=A_scaled.shape,
+            ell_data=ell_safe,
+            ell_indices=A_scaled.ell_indices,
+        )
         one_w = jnp.asarray(1.0, dtype=jnp.float32)
+        d_free_w = (d_free * inv_scale).astype(jnp.float32)
+        d_work = d_free_w if mask is None else jnp.where(mask, one_w, d_free_w)
         eps_w = jnp.asarray(1e-20, dtype=jnp.float32)
     else:
         scale = one64
         A_work = A
         d_work = d_eff
         one_w = jnp.asarray(1.0, dtype=d_work.dtype)
-        eps_w = jnp.asarray(1e-30, dtype=d_work.dtype)
+        eps_w = jnp.asarray(1e-300 if d_work.dtype == jnp.float64 else 1e-20, dtype=d_work.dtype)
 
     inv_diag = jnp.where(
         jnp.abs(d_work) > eps_w,
@@ -1109,7 +1140,6 @@ class SmoothedAggregationAMG:
         A_sc.indices = np.array(A_sc.indices, dtype=np.int32, copy=True)
         A_sc.indptr = np.array(A_sc.indptr, dtype=np.int32, copy=True)
         A_sc.sum_duplicates()
-        _prune_small_csr(A_sc, 1e-13)
         A_sc.eliminate_zeros()
         n_dofs = A_sc.shape[0]
 
@@ -1123,7 +1153,7 @@ class SmoothedAggregationAMG:
         )
         gpu_dtype = jnp.float32 if use_fp32 else jnp.float64
 
-        # Detect Dirichlet DOFs from both explicit mask and structural isolation.
+        # Detect Dirichlet DOFs from both explicit mask and structural isolation BEFORE pruning.
         dir_mask = np.zeros(n_dofs, dtype=bool)
         if constrained_mask is not None:
             dir_mask |= np.asarray(constrained_mask, dtype=bool).ravel()
@@ -1138,18 +1168,21 @@ class SmoothedAggregationAMG:
         dir_mask |= isolated
 
         dir_inv_diag = np.where(
-            dir_mask & (np.abs(diag_0) > 1e-30),
-            1.0 / np.where(np.abs(diag_0) > 1e-30, diag_0, 1.0),
+            dir_mask & (np.abs(diag_0) > 1e-300),
+            1.0 / np.where(np.abs(diag_0) > 1e-300, diag_0, 1.0),
             1.0,
         )
 
-        # Scale-invariant normalization for FP32 GPU V-cycles (prevents overflow/underflow).
+        # Scale-invariant normalization from free DOFs (prevents both FP32 underflow/overflow
+        # and Dirichlet 1.0 entries masking tiny free stiffness scales such as E = 1e-20).
         free_diag = diag_0[~dir_mask]
-        raw_scale = float(np.max(np.abs(free_diag))) if free_diag.size > 0 else 1.0
-        op_scale = raw_scale if (use_fp32 and raw_scale > 1e-30) else 1.0
+        free_max = float(np.max(np.abs(free_diag))) if free_diag.size > 0 else 0.0
+        all_max = float(np.max(np.abs(diag_0))) if diag_0.size > 0 else 0.0
+        raw_scale = free_max if free_max > 1e-300 else all_max
+        op_scale = raw_scale if (raw_scale > 1e-300 and (use_fp32 or raw_scale < 1e-12 or raw_scale > 1e12)) else 1.0
         inv_op_scale = 1.0 / op_scale
 
-        # Zero out Dirichlet rows/cols in one vectorized pass (no sparse matmul overhead!).
+        # Zero out Dirichlet rows/cols in one vectorized pass, then prune 1-ULP noise on free DOFs.
         if np.any(dir_mask):
             rows_0 = np.repeat(np.arange(n_dofs, dtype=np.int32), row_nnz)
             keep_free = ~(dir_mask[rows_0] | dir_mask[A_sc.indices])
@@ -1160,6 +1193,7 @@ class SmoothedAggregationAMG:
             A_work = A_sc.copy()
             if inv_op_scale != 1.0:
                 A_work.data *= inv_op_scale
+        _prune_small_csr(A_work, 1e-13)
 
         # Initialize near-nullspace B (n_dofs, k).
         disjoint_constant = near_nullspace is None

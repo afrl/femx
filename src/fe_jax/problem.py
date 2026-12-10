@@ -436,20 +436,25 @@ class Problem:
             K_raw = assemble_tangent_csr(self.space, self.physics, None, p)
             K_bc = apply_dirichlet_csr(K_raw, pattern, mask)
             rhs_free = ext_load - K_raw.matvec(g_full) if has_nz_dir else ext_load
-            b_mod = jnp.where(mask, g_full, rhs_free)
+            # Exact Dirichlet lifting: solve K_bc @ du = b_lift with b_lift[mask] = 0
+            # so ||b_lift||_2 is strictly free-DOF scaled across all material scales E.
+            b_lift = jnp.where(mask, 0.0, rhs_free)
+            x0_lift = jnp.where(mask, 0.0, x0 - g_full) if has_x0 else None
             if method == "direct":
-                return solve_direct(K_bc, b_mod, symmetric=sym)
-            prec = build_preconditioner(
-                prec_name,
-                K_bc,
-                block_size=u_comp,
-                diag_idx=pattern.diag_idx,
-                rows=pattern.rows,
-                constrained_mask=mask,
-            )
-            return _solve_csr_with_prec(
-                K_bc, b_mod, prec, method, prec_name, lin_cfg, x0=x0 if has_x0 else None
-            )
+                du, info = solve_direct(K_bc, b_lift, symmetric=sym)
+            else:
+                prec = build_preconditioner(
+                    prec_name,
+                    K_bc,
+                    block_size=u_comp,
+                    diag_idx=pattern.diag_idx,
+                    rows=pattern.rows,
+                    constrained_mask=mask,
+                )
+                du, info = _solve_csr_with_prec(
+                    K_bc, b_lift, prec, method, prec_name, lin_cfg, x0=x0_lift
+                )
+            return jnp.where(mask, g_full, du), info
 
         self._jit_cache[key] = _fused
         return _fused
@@ -468,8 +473,8 @@ class Problem:
             K_raw = assemble_tangent_csr(self.space, self.physics, None, p)
             K_bc = apply_dirichlet_csr(K_raw, pattern, mask)
             rhs_free = ext_load - K_raw.matvec(g_full) if has_nz_dir else ext_load
-            b_mod = jnp.where(mask, g_full, rhs_free)
-            return K_raw, K_bc, b_mod
+            b_lift = jnp.where(mask, 0.0, rhs_free)
+            return K_raw, K_bc, b_lift
 
         self._jit_cache[key] = _assemble
         return _assemble
@@ -498,12 +503,15 @@ class Problem:
         sym = self.physics.is_symmetric
 
         @jax.jit
-        def _solve_only(K_bc, b_mod, prec, x0):
+        def _solve_only(K_bc, b_lift, prec, g_full, mask, x0):
+            x0_lift = jnp.where(mask, 0.0, x0 - g_full) if has_x0 else None
             if method == "direct":
-                return solve_direct(K_bc, b_mod, symmetric=sym)
-            return _solve_csr_with_prec(
-                K_bc, b_mod, prec, method, prec_name, lin_cfg, x0=x0 if has_x0 else None
-            )
+                du, info = solve_direct(K_bc, b_lift, symmetric=sym)
+            else:
+                du, info = _solve_csr_with_prec(
+                    K_bc, b_lift, prec, method, prec_name, lin_cfg, x0=x0_lift
+                )
+            return jnp.where(mask, g_full, du), info
 
         self._jit_cache[key] = _solve_only
         return _solve_only
@@ -532,12 +540,18 @@ class Problem:
         u_comp = self.space.n_components
         n_nodes = self.space.n_nodes
         cells = self.space.cells
+        has_nz_dir = self._has_nonzero_dirichlet
 
         @jax.jit
         def _fused_mf(p, ext_load, g_full, mask, x0):
             matvec = make_matrix_free_operator(self.space, self.physics, None, p, mask)
-            r_dir = assemble_internal_residual(self.space, self.physics, g_full, p)
-            b_mod = jnp.where(mask, g_full, ext_load - r_dir)
+            rhs_free = (
+                ext_load - assemble_internal_residual(self.space, self.physics, g_full, p)
+                if has_nz_dir
+                else ext_load
+            )
+            b_lift = jnp.where(mask, 0.0, rhs_free)
+            x0_lift = jnp.where(mask, 0.0, x0 - g_full) if has_x0 else None
 
             nodal_blocks = None
             diag = None
@@ -557,27 +571,29 @@ class Problem:
                 constrained_mask=mask,
             )
             if method == "cg":
-                return solve_cg(
+                du, info = solve_cg(
                     matvec,
-                    b_mod,
-                    x0=x0 if has_x0 else None,
+                    b_lift,
+                    x0=x0_lift,
                     M=prec,
                     rtol=lin_cfg.rtol,
                     atol=lin_cfg.atol,
                     max_iter=lin_cfg.max_iter,
                     preconditioner_name=prec_name,
                 )
-            return solve_gmres(
-                matvec,
-                b_mod,
-                x0=x0 if has_x0 else None,
-                M=prec,
-                rtol=lin_cfg.rtol,
-                atol=lin_cfg.atol,
-                restart=lin_cfg.gmres_restart,
-                max_iter=lin_cfg.max_iter,
-                preconditioner_name=prec_name,
-            )
+            else:
+                du, info = solve_gmres(
+                    matvec,
+                    b_lift,
+                    x0=x0_lift,
+                    M=prec,
+                    rtol=lin_cfg.rtol,
+                    atol=lin_cfg.atol,
+                    restart=lin_cfg.gmres_restart,
+                    max_iter=lin_cfg.max_iter,
+                    preconditioner_name=prec_name,
+                )
+            return jnp.where(mask, g_full, du), info
 
         self._jit_cache[key] = _fused_mf
         return _fused_mf
@@ -620,10 +636,10 @@ class Problem:
             op_key = (method, prec_name)
             cached = self._operator_cache.get(op_key) if (reuse_operator and use_default_params) else None
             if cached is not None:
-                K_raw, K_bc, b_mod, prec = cached
+                K_raw, K_bc, b_lift, prec = cached
             else:
                 assemble_fn = self._get_linear_csr_assemble_jit()
-                K_raw, K_bc, b_mod = assemble_fn(params, ext_load, g_full, mask)
+                K_raw, K_bc, b_lift = assemble_fn(params, ext_load, g_full, mask)
                 if method == "direct":
                     prec = None
                 elif prec_name == "amg":
@@ -643,10 +659,10 @@ class Problem:
                         constrained_mask=mask,
                     )
                 if reuse_operator and use_default_params:
-                    self._operator_cache[op_key] = (K_raw, K_bc, b_mod, prec)
+                    self._operator_cache[op_key] = (K_raw, K_bc, b_lift, prec)
 
             solve_only = self._get_csr_solve_only_jit(method, prec_name, lin_cfg, has_x0)
-            return solve_only(K_bc, b_mod, prec, x0_arr)
+            return solve_only(K_bc, b_lift, prec, g_full, mask, x0_arr)
 
         fused = self._get_linear_csr_fused_jit(method, prec_name, lin_cfg, has_x0)
         return fused(params, ext_load, g_full, mask, x0_arr)
@@ -833,6 +849,7 @@ class Problem:
         u0: jax.Array | None,
         *,
         ad_safe: bool = False,
+        T_dense: jax.Array | None = None,
     ) -> tuple[jax.Array, NonlinearSolveInfo]:
         assert self._constraint_system is not None
         cs = self._constraint_system
@@ -876,6 +893,16 @@ class Problem:
                     symmetric=self.physics.is_symmetric,
                     block_size=1,
                     transpose_matvec=K_red.rmatvec,
+                )
+
+            if ad_safe and lin_cfg.method == "direct" and lin_cfg.operator == "csr":
+                K_raw = assemble_tangent_csr(self.space, self.physics, u_full, p_in)
+                T_mat = cs.T.todense() if T_dense is None else T_dense
+                K_red_dense = T_mat.T @ (K_raw.todense() @ T_mat)
+                if transpose and not self.physics.is_symmetric:
+                    K_red_dense = K_red_dense.T
+                return solve_direct(
+                    K_red_dense, rhs, symmetric=self.physics.is_symmetric
                 )
 
             full_mv = make_matrix_free_operator(self.space, self.physics, u_full, p_in, None)
@@ -977,12 +1004,21 @@ class Problem:
             if cs is not None:
                 # Eagerly materialize lazy sparsity pattern outside @jax.jit to avoid tracer leaks.
                 _ = self.space.sparsity_pattern
+                use_direct_dense = lin_cfg.method == "direct" and lin_cfg.operator == "csr"
+                T_dense = cs.T.todense() if use_direct_dense else None
 
                 @jax.jit
                 def _solve_lin_constrained(params: Any) -> jax.Array:
                     K_raw = assemble_tangent_csr(self.space, self.physics, None, params)
-                    red_mv = cs.reduce_matvec(K_raw.matvec)
                     b_red = cs.restrict_residual(ext_load - K_raw.matvec(cs.g))
+                    if use_direct_dense:
+                        assert T_dense is not None
+                        K_red_dense = T_dense.T @ (K_raw.todense() @ T_dense)
+                        u_red, _ = solve_direct(
+                            K_red_dense, b_red, symmetric=self.physics.is_symmetric
+                        )
+                        return cs.prolongate(u_red)
+                    red_mv = cs.reduce_matvec(K_raw.matvec)
                     u_red, _ = solve_linear(
                         red_mv,
                         b_red,
@@ -995,6 +1031,7 @@ class Problem:
                 return _solve_lin_constrained
 
             pattern = self.space.sparsity_pattern if lin_cfg.operator == "csr" else None
+            has_nz_dir = self._has_nonzero_dirichlet
 
             @jax.jit
             def _solve_lin_standard(params: Any) -> jax.Array:
@@ -1002,10 +1039,11 @@ class Problem:
                     assert pattern is not None
                     K_raw = assemble_tangent_csr(self.space, self.physics, None, params)
                     K_bc = apply_dirichlet_csr(K_raw, pattern, mask)
-                    b_mod = jnp.where(mask, g_full, ext_load - K_raw.matvec(g_full))
-                    u_sol, _ = solve_linear(
+                    rhs_free = ext_load - K_raw.matvec(g_full) if has_nz_dir else ext_load
+                    b_lift = jnp.where(mask, 0.0, rhs_free)
+                    du, _ = solve_linear(
                         K_bc,
-                        b_mod,
+                        b_lift,
                         lin_cfg,
                         symmetric=self.physics.is_symmetric,
                         block_size=u_comp,
@@ -1014,19 +1052,23 @@ class Problem:
                         constrained_mask=mask,
                         transpose_matvec=K_bc.rmatvec,
                     )
-                    return u_sol
+                    return jnp.where(mask, g_full, du)
 
                 matvec = make_matrix_free_operator(self.space, self.physics, None, params, mask)
-                r_dir = assemble_internal_residual(self.space, self.physics, g_full, params)
-                b_mod = jnp.where(mask, g_full, ext_load - r_dir)
+                rhs_free = (
+                    ext_load - assemble_internal_residual(self.space, self.physics, g_full, params)
+                    if has_nz_dir
+                    else ext_load
+                )
+                b_lift = jnp.where(mask, 0.0, rhs_free)
                 K_e = assemble_element_stiffness(self.space, self.physics, None, params)
                 nodal_blocks = extract_nodal_diagonal_blocks(
                     K_e, self.space.cells, self.space.n_nodes, u_comp, constrained_mask=mask
                 )
                 diag = jnp.diagonal(nodal_blocks, axis1=1, axis2=2).ravel()
-                u_sol, _ = solve_linear(
+                du, _ = solve_linear(
                     matvec,
-                    b_mod,
+                    b_lift,
                     lin_cfg,
                     symmetric=self.physics.is_symmetric,
                     block_size=u_comp,
@@ -1034,18 +1076,25 @@ class Problem:
                     nodal_blocks=nodal_blocks,
                     constrained_mask=mask,
                 )
-                return u_sol
+                return jnp.where(mask, g_full, du)
 
             return _solve_lin_standard
 
         # Eagerly materialize lazy sparsity pattern outside @jax.jit to avoid tracer leaks.
-        if cs is None and lin_cfg.operator == "csr":
+        if lin_cfg.operator == "csr" and (cs is None or lin_cfg.method == "direct"):
             _ = self.space.sparsity_pattern
+        T_dense_nl = (
+            cs.T.todense()
+            if (cs is not None and lin_cfg.method == "direct" and lin_cfg.operator == "csr")
+            else None
+        )
 
         @jax.jit
         def _solve_nonlinear(params: Any) -> jax.Array:
             if cs is not None:
-                u_sol, _ = self._solve_nonlinear_constrained(cfg, params, None, ad_safe=True)
+                u_sol, _ = self._solve_nonlinear_constrained(
+                    cfg, params, None, ad_safe=True, T_dense=T_dense_nl
+                )
                 return u_sol
             u_sol, _ = self._solve_nonlinear_standard(cfg, params, None, ad_safe=True)
             return u_sol
