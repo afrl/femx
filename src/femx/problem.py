@@ -38,6 +38,7 @@ from .fem.assembly import (
     assemble_tangent_csr,
     extract_nodal_diagonal_blocks,
     make_matrix_free_operator,
+    update_quadrature_state,
 )
 from .fem.bcs import (
     CompiledDirichletBC,
@@ -106,6 +107,7 @@ class Solution:
     params: Any
     residual_norm: float
     solver_info: LinearSolveInfo | NonlinearSolveInfo
+    state: Any = None
 
     @property
     def u(self) -> jax.Array:
@@ -134,7 +136,7 @@ class Solution:
             )
         u_q, grad_u_q = self._quadrature_primary_fields()
         geom = self.space.geometry
-        vals = specs[name].evaluator(u_q, grad_u_q, geom.x_q, self.params)
+        vals = specs[name].evaluate(u_q, grad_u_q, geom.x_q, self.state, self.params)
         return FieldOutput(
             name=name,
             quadrature_values=vals,
@@ -151,7 +153,9 @@ class Solution:
         return {
             name: FieldOutput(
                 name=name,
-                quadrature_values=spec.evaluator(u_q, grad_u_q, geom.x_q, self.params),
+                quadrature_values=spec.evaluate(
+                    u_q, grad_u_q, geom.x_q, self.state, self.params
+                ),
                 quadrature_coords=geom.x_q,
                 JxW=geom.JxW,
                 space=self.space,
@@ -358,26 +362,57 @@ class Problem:
     def external_load(self) -> jax.Array:
         return self._external_load
 
+    def init_state(self) -> Any:
+        """Allocate initial quadrature-point internal state for stateful physics (or ``None``)."""
+        if not self.physics.is_stateful:
+            return None
+        return self.physics.init_state(
+            self.space.n_elements, self.space.geometry.x_q.shape[1]
+        )
+
+    def _get_state_update_jit(self) -> Callable[..., Any]:
+        key = ("state_update",)
+        fn = self._jit_cache.get(key)
+        if fn is not None:
+            return fn
+
+        @jax.jit
+        def _update(u_flat, state_old, p_in):
+            return update_quadrature_state(
+                self.space, self.physics, u_flat, state_old, p_in
+            )
+
+        self._jit_cache[key] = _update
+        return _update
+
     def assemble_system(
         self,
         params: Any = None,
         u: jax.Array | None = None,
+        *,
+        state: Any = None,
     ) -> tuple[CSRMatrix, jax.Array]:
         """Assemble constrained global linear system ``(K, rhs)`` on GPU."""
         p = self.physics.default_params() if params is None else params
+        st = self.init_state() if (self.physics.is_stateful and state is None) else state
         cs = self._constraint_system
 
         if cs is not None:
             if self.physics.is_linear:
-                K_raw = assemble_tangent_csr(self.space, self.physics, None, p)
+                K_raw = assemble_tangent_csr(self.space, self.physics, None, p, state=st)
                 K_red = cs.reduce_matrix_csr(K_raw)
                 b_red = cs.restrict_residual(self._external_load - K_raw.matvec(cs.g))
                 return K_red, b_red
             u_vec = cs.g if u is None else jnp.asarray(u, dtype=jnp.float64)
-            K_raw = assemble_tangent_csr(self.space, self.physics, u_vec, p)
+            K_raw = assemble_tangent_csr(self.space, self.physics, u_vec, p, state=st)
             K_red = cs.reduce_matrix_csr(K_raw)
             r_full = assemble_residual(
-                self.space, self.physics, u_vec, p, external_load=self._external_load
+                self.space,
+                self.physics,
+                u_vec,
+                p,
+                external_load=self._external_load,
+                state=st,
             )
             return K_red, -cs.restrict_residual(r_full)
 
@@ -386,7 +421,7 @@ class Problem:
         pattern = self.space.sparsity_pattern
 
         if self.physics.is_linear:
-            K_raw = assemble_tangent_csr(self.space, self.physics, None, p)
+            K_raw = assemble_tangent_csr(self.space, self.physics, None, p, state=st)
             K_bc = apply_dirichlet_csr(K_raw, pattern, mask)
             b_mod = jnp.where(
                 mask, g_full, self._external_load - K_raw.matvec(g_full)
@@ -398,10 +433,15 @@ class Problem:
             if u is None
             else jnp.where(mask, g_full, jnp.asarray(u, dtype=jnp.float64))
         )
-        K_raw = assemble_tangent_csr(self.space, self.physics, u_vec, p)
+        K_raw = assemble_tangent_csr(self.space, self.physics, u_vec, p, state=st)
         K_bc = apply_dirichlet_csr(K_raw, pattern, mask)
         r_raw = assemble_residual(
-            self.space, self.physics, u_vec, p, external_load=self._external_load
+            self.space,
+            self.physics,
+            u_vec,
+            p,
+            external_load=self._external_load,
+            state=st,
         )
         r_bc = jnp.where(mask, u_vec - g_full, r_raw)
         return K_bc, -r_bc
@@ -808,11 +848,17 @@ class Problem:
             ext_load_in: jax.Array,
             g_full: jax.Array,
             mask: jax.Array,
-        ) -> tuple[jax.Array, NonlinearSolveInfo]:
+            st_old: Any,
+        ) -> tuple[jax.Array, NonlinearSolveInfo, Any]:
             def residual_bc(u: jax.Array, p_arg: Any) -> jax.Array:
                 u_eff = jnp.where(mask, g_full, u)
                 r_raw = assemble_residual(
-                    self.space, self.physics, u_eff, p_arg, external_load=ext_load_in
+                    self.space,
+                    self.physics,
+                    u_eff,
+                    p_arg,
+                    external_load=ext_load_in,
+                    state=st_old,
                 )
                 return jnp.where(mask, u - g_full, r_raw)
 
@@ -822,7 +868,9 @@ class Problem:
                 u_eff = jnp.where(mask, g_full, u)
                 if resolved_lin_cfg.operator == "csr":
                     assert pattern is not None
-                    K_raw = assemble_tangent_csr(self.space, self.physics, u_eff, p_arg)
+                    K_raw = assemble_tangent_csr(
+                        self.space, self.physics, u_eff, p_arg, state=st_old
+                    )
                     K_bc = apply_dirichlet_csr(K_raw, pattern, mask)
                     if transpose and not sym:
                         if method == "direct":
@@ -849,8 +897,12 @@ class Problem:
                         transpose_matvec=K_bc.rmatvec,
                     )
 
-                matvec = make_matrix_free_operator(self.space, self.physics, u_eff, p_arg, mask)
-                K_e = assemble_element_stiffness(self.space, self.physics, u_eff, p_arg)
+                matvec = make_matrix_free_operator(
+                    self.space, self.physics, u_eff, p_arg, mask, state=st_old
+                )
+                K_e = assemble_element_stiffness(
+                    self.space, self.physics, u_eff, p_arg, state=st_old
+                )
                 nodal_blocks = extract_nodal_diagonal_blocks(
                     K_e, self.space.cells, self.space.n_nodes, u_comp, constrained_mask=mask
                 )
@@ -870,7 +922,7 @@ class Problem:
                     constrained_mask=mask,
                 )
 
-            return newton_solve(
+            u_sol, info = newton_solve(
                 residual_bc,
                 tangent_solve_fn,
                 u0_proj,
@@ -878,6 +930,10 @@ class Problem:
                 resolved_nl_cfg,
                 symmetric=sym,
             )
+            st_new = update_quadrature_state(
+                self.space, self.physics, u_sol, st_old, p_in
+            )
+            return u_sol, info, st_new
 
         self._jit_cache[key] = _fused_nl
         return _fused_nl
@@ -891,10 +947,15 @@ class Problem:
         res_fn = self._jit_cache.get(res_key)
         if res_fn is None:
             @jax.jit
-            def _res_jit(u, p_in, ext_load_in, g_full, mask):
+            def _res_jit(u, p_in, ext_load_in, g_full, mask, st_old):
                 u_eff = jnp.where(mask, g_full, u)
                 r_raw = assemble_residual(
-                    self.space, self.physics, u_eff, p_in, external_load=ext_load_in
+                    self.space,
+                    self.physics,
+                    u_eff,
+                    p_in,
+                    external_load=ext_load_in,
+                    state=st_old,
                 )
                 return jnp.where(mask, u - g_full, r_raw)
 
@@ -907,9 +968,11 @@ class Problem:
             pattern = self.space.sparsity_pattern
 
             @jax.jit
-            def _asm_jit(u, p_in, g_full, mask):
+            def _asm_jit(u, p_in, g_full, mask, st_old):
                 u_eff = jnp.where(mask, g_full, u)
-                K_raw = assemble_tangent_csr(self.space, self.physics, u_eff, p_in)
+                K_raw = assemble_tangent_csr(
+                    self.space, self.physics, u_eff, p_in, state=st_old
+                )
                 return apply_dirichlet_csr(K_raw, pattern, mask)
 
             self._jit_cache[asm_key] = _asm_jit
@@ -942,10 +1005,12 @@ class Problem:
         *,
         ad_safe: bool = False,
         ext_load: jax.Array | None = None,
-    ) -> tuple[jax.Array, NonlinearSolveInfo]:
+        state: Any = None,
+    ) -> tuple[jax.Array, NonlinearSolveInfo, Any]:
         mask = self._dirichlet.constrained_mask
         g_full = self._dirichlet.full_values
         ext_load_arr = self._external_load if ext_load is None else ext_load
+        st_old = self.init_state() if (self.physics.is_stateful and state is None) else state
         u_comp = self.space.n_components
         nl_cfg = cfg.to_nonlinear_config()
         lin_cfg = nl_cfg.linear
@@ -979,18 +1044,18 @@ class Problem:
             )
             if not (is_csr and method != "direct" and prec_name == "amg"):
                 fused_nl = self._get_nonlinear_std_fused_jit(nl_cfg, method, prec_name)
-                return fused_nl(params, u0_proj, ext_load_arr, g_full, mask)
+                return fused_nl(params, u0_proj, ext_load_arr, g_full, mask, st_old)
 
             # Host-setup AMG per Newton step, with JIT-compiled residual, assembly, and V-cycle solve.
             res_jit, asm_jit, slv_jit = self._get_nl_amg_step_jits(method, lin_cfg)
 
             def residual_bc_amg(u: jax.Array, p_in: Any) -> jax.Array:
-                return res_jit(u, p_in, ext_load_arr, g_full, mask)
+                return res_jit(u, p_in, ext_load_arr, g_full, mask, st_old)
 
             def tangent_solve_amg(
                 u: jax.Array, p_in: Any, rhs: jax.Array, *, transpose: bool = False
             ) -> tuple[jax.Array, LinearSolveInfo]:
-                K_bc = asm_jit(u, p_in, g_full, mask)
+                K_bc = asm_jit(u, p_in, g_full, mask, st_old)
                 if transpose and not self.physics.is_symmetric:
                     assert pattern is not None
                     return solve_linear(
@@ -1010,7 +1075,7 @@ class Problem:
                 )
                 return slv_jit(K_bc, rhs, prec)
 
-            return newton_solve(
+            u_sol, info = newton_solve(
                 residual_bc_amg,
                 tangent_solve_amg,
                 u0_proj,
@@ -1018,6 +1083,12 @@ class Problem:
                 nl_cfg,
                 symmetric=self.physics.is_symmetric,
             )
+            st_new = (
+                self._get_state_update_jit()(u_sol, st_old, params)
+                if self.physics.is_stateful
+                else None
+            )
+            return u_sol, info, st_new
 
         # Using u_eff = where(mask, g_full, u) ensures the exact Jacobian of residual_bc
         # is identically the symmetric K_bc = apply_dirichlet_csr(K, pattern, mask)
@@ -1025,7 +1096,12 @@ class Problem:
         def residual_bc(u: jax.Array, p_in: Any) -> jax.Array:
             u_eff = jnp.where(mask, g_full, u)
             r_raw = assemble_residual(
-                self.space, self.physics, u_eff, p_in, external_load=ext_load_arr
+                self.space,
+                self.physics,
+                u_eff,
+                p_in,
+                external_load=ext_load_arr,
+                state=st_old,
             )
             return jnp.where(mask, u - g_full, r_raw)
 
@@ -1035,7 +1111,9 @@ class Problem:
             u_eff = jnp.where(mask, g_full, u)
             if lin_cfg.operator == "csr":
                 assert pattern is not None
-                K_raw = assemble_tangent_csr(self.space, self.physics, u_eff, p_in)
+                K_raw = assemble_tangent_csr(
+                    self.space, self.physics, u_eff, p_in, state=st_old
+                )
                 K_bc = apply_dirichlet_csr(K_raw, pattern, mask)
                 if transpose and not self.physics.is_symmetric:
                     if lin_cfg.method == "direct":
@@ -1062,8 +1140,12 @@ class Problem:
                     transpose_matvec=K_bc.rmatvec,
                 )
 
-            matvec = make_matrix_free_operator(self.space, self.physics, u_eff, p_in, mask)
-            K_e = assemble_element_stiffness(self.space, self.physics, u_eff, p_in)
+            matvec = make_matrix_free_operator(
+                self.space, self.physics, u_eff, p_in, mask, state=st_old
+            )
+            K_e = assemble_element_stiffness(
+                self.space, self.physics, u_eff, p_in, state=st_old
+            )
             nodal_blocks = extract_nodal_diagonal_blocks(
                 K_e, self.space.cells, self.space.n_nodes, u_comp, constrained_mask=mask
             )
@@ -1083,7 +1165,7 @@ class Problem:
                 constrained_mask=mask,
             )
 
-        return newton_solve(
+        u_sol, info = newton_solve(
             residual_bc,
             tangent_solve_fn,
             u0_proj,
@@ -1091,6 +1173,8 @@ class Problem:
             nl_cfg,
             symmetric=self.physics.is_symmetric,
         )
+        st_new = update_quadrature_state(self.space, self.physics, u_sol, st_old, params)
+        return u_sol, info, st_new
 
     def _solve_nonlinear_constrained(
         self,
@@ -1101,12 +1185,14 @@ class Problem:
         ad_safe: bool = False,
         T_dense: jax.Array | None = None,
         ext_load: jax.Array | None = None,
-    ) -> tuple[jax.Array, NonlinearSolveInfo]:
+        state: Any = None,
+    ) -> tuple[jax.Array, NonlinearSolveInfo, Any]:
         assert self._constraint_system is not None
         cs = self._constraint_system
         nl_cfg = cfg.to_nonlinear_config()
         lin_cfg = nl_cfg.linear
         ext_load_arr = self._external_load if ext_load is None else ext_load
+        st_old = self.init_state() if (self.physics.is_stateful and state is None) else state
 
         u0_full = self.space.zeros() if u0 is None else jnp.asarray(u0, dtype=jnp.float64)
         u0_red = cs.reduce_initial_guess(u0_full)
@@ -1116,10 +1202,15 @@ class Problem:
             res_jit = self._jit_cache.get(res_key)
             if res_jit is None:
                 @jax.jit
-                def _res_c_jit(u_red_in, p_in, ext_in):
+                def _res_c_jit(u_red_in, p_in, ext_in, st_in):
                     u_full = cs.prolongate(u_red_in)
                     r_full = assemble_residual(
-                        self.space, self.physics, u_full, p_in, external_load=ext_in
+                        self.space,
+                        self.physics,
+                        u_full,
+                        p_in,
+                        external_load=ext_in,
+                        state=st_in,
                     )
                     return cs.restrict_residual(r_full)
 
@@ -1132,20 +1223,22 @@ class Problem:
                 _ = self.space.sparsity_pattern
 
                 @jax.jit
-                def _asm_c_jit(u_red_in, p_in):
+                def _asm_c_jit(u_red_in, p_in, st_in):
                     u_full = cs.prolongate(u_red_in)
-                    return assemble_tangent_csr(self.space, self.physics, u_full, p_in)
+                    return assemble_tangent_csr(
+                        self.space, self.physics, u_full, p_in, state=st_in
+                    )
 
                 self._jit_cache[asm_key] = _asm_c_jit
                 asm_jit = _asm_c_jit
 
             def residual_red(u_red: jax.Array, p_in: Any) -> jax.Array:
-                return res_jit(u_red, p_in, ext_load_arr)
+                return res_jit(u_red, p_in, ext_load_arr, st_old)
 
             def tangent_solve_red(
                 u_red: jax.Array, p_in: Any, rhs: jax.Array, *, transpose: bool = False
             ) -> tuple[jax.Array, LinearSolveInfo]:
-                K_raw = asm_jit(u_red, p_in)
+                K_raw = asm_jit(u_red, p_in, st_old)
                 K_red = cs.reduce_matrix_csr(K_raw)
                 if transpose and not self.physics.is_symmetric:
                     if lin_cfg.method == "direct":
@@ -1176,12 +1269,23 @@ class Problem:
                 nl_cfg,
                 symmetric=self.physics.is_symmetric,
             )
-            return cs.prolongate(u_red_star), info
+            u_full_star = cs.prolongate(u_red_star)
+            st_new = (
+                self._get_state_update_jit()(u_full_star, st_old, params)
+                if self.physics.is_stateful
+                else None
+            )
+            return u_full_star, info, st_new
 
         def residual_red(u_red: jax.Array, p_in: Any) -> jax.Array:
             u_full = cs.prolongate(u_red)
             r_full = assemble_residual(
-                self.space, self.physics, u_full, p_in, external_load=ext_load_arr
+                self.space,
+                self.physics,
+                u_full,
+                p_in,
+                external_load=ext_load_arr,
+                state=st_old,
             )
             return cs.restrict_residual(r_full)
 
@@ -1190,7 +1294,9 @@ class Problem:
         ) -> tuple[jax.Array, LinearSolveInfo]:
             u_full = cs.prolongate(u_red)
             if lin_cfg.operator == "csr" and not ad_safe:
-                K_raw = assemble_tangent_csr(self.space, self.physics, u_full, p_in)
+                K_raw = assemble_tangent_csr(
+                    self.space, self.physics, u_full, p_in, state=st_old
+                )
                 K_red = cs.reduce_matrix_csr(K_raw)
                 if transpose and not self.physics.is_symmetric:
                     if lin_cfg.method == "direct":
@@ -1214,7 +1320,9 @@ class Problem:
                 )
 
             if ad_safe and lin_cfg.method == "direct" and lin_cfg.operator == "csr":
-                K_raw = assemble_tangent_csr(self.space, self.physics, u_full, p_in)
+                K_raw = assemble_tangent_csr(
+                    self.space, self.physics, u_full, p_in, state=st_old
+                )
                 T_mat = cs.T.todense() if T_dense is None else T_dense
                 K_red_dense = T_mat.T @ (K_raw.todense() @ T_mat)
                 if transpose and not self.physics.is_symmetric:
@@ -1223,7 +1331,9 @@ class Problem:
                     K_red_dense, rhs, symmetric=self.physics.is_symmetric
                 )
 
-            full_mv = make_matrix_free_operator(self.space, self.physics, u_full, p_in, None)
+            full_mv = make_matrix_free_operator(
+                self.space, self.physics, u_full, p_in, None, state=st_old
+            )
             red_mv = cs.reduce_matvec(full_mv)
             op = red_mv
             if transpose and not self.physics.is_symmetric:
@@ -1245,7 +1355,11 @@ class Problem:
             nl_cfg,
             symmetric=self.physics.is_symmetric,
         )
-        return cs.prolongate(u_red_star), info
+        u_full_star = cs.prolongate(u_red_star)
+        st_new = update_quadrature_state(
+            self.space, self.physics, u_full_star, st_old, params
+        )
+        return u_full_star, info, st_new
 
     def solve(
         self,
@@ -1255,6 +1369,7 @@ class Problem:
         u0: jax.Array | None = None,
         reuse_operator: bool = False,
         load_scale: float = 1.0,
+        state: Any = None,
     ) -> Solution:
         """Solve the boundary value problem on GPU and return a :class:`Solution`.
 
@@ -1265,6 +1380,11 @@ class Problem:
             (Neumann tractions + body force). Useful for incremental load
             stepping / continuation in nonlinear problems while reusing the
             same compiled GPU Newton kernel without recompilation.
+        state : Any, optional
+            Previous converged quadrature-point internal state (e.g.
+            ``prev_sol.state`` for history-dependent elastoplasticity). When
+            ``None`` and ``self.physics.is_stateful`` is True, initializes zero
+            state automatically via :meth:`init_state`.
         """
         cfg = SolverConfig() if solver is None else solver
         use_default_params = params is None
@@ -1277,7 +1397,8 @@ class Problem:
             else self._external_load * jnp.asarray(scale_f, dtype=jnp.float64)
         )
 
-        if self.physics.is_linear:
+        st_new: Any = None
+        if self.physics.is_linear and not self.physics.is_stateful:
             if self._constraint_system is not None:
                 u_sol, info = self._solve_linear_constrained(
                     cfg, p, u0, reuse_operator, use_default_params, ext_load
@@ -1294,12 +1415,12 @@ class Problem:
                 )
         else:
             if self._constraint_system is not None:
-                u_sol, info = self._solve_nonlinear_constrained(
-                    cfg, p, u0, ad_safe=False, ext_load=ext_load
+                u_sol, info, st_new = self._solve_nonlinear_constrained(
+                    cfg, p, u0, ad_safe=False, ext_load=ext_load, state=state
                 )
             else:
-                u_sol, info = self._solve_nonlinear_standard(
-                    cfg, p, u0, ad_safe=False, ext_load=ext_load
+                u_sol, info, st_new = self._solve_nonlinear_standard(
+                    cfg, p, u0, ad_safe=False, ext_load=ext_load, state=state
                 )
 
         return Solution(
@@ -1309,16 +1430,22 @@ class Problem:
             params=p,
             residual_norm=float(info.residual_norm),
             solver_info=info,
+            state=st_new,
         )
 
     def differentiable_solve(
         self,
         solver: SolverConfig | None = None,
+        *,
+        state: Any = None,
+        load_scale: float = 1.0,
     ) -> Callable[[Any], jax.Array]:
         """Return a pure ``params -> u_flat`` callable compatible with ``jax.jit``, ``jax.grad``, and ``jax.jacfwd``.
 
         Automatically enforces 100% JAX-traceable on-device preconditioners so
         forward and reverse automatic differentiation never hit host transfers.
+        For stateful physics, ``state`` specifies the frozen previous-step
+        quadrature state (defaults to :meth:`init_state`).
         """
         cfg = SolverConfig() if solver is None else solver
         if cfg.preconditioner == "amg":
@@ -1341,13 +1468,17 @@ class Problem:
         lin_cfg = cfg.to_linear_config()
         mask = self._dirichlet.constrained_mask
         g_full = self._dirichlet.full_values
-        ext_load = self._external_load
+        scale_f = float(load_scale)
+        ext_load = (
+            self._external_load
+            if scale_f == 1.0
+            else self._external_load * jnp.asarray(scale_f, dtype=jnp.float64)
+        )
         u_comp = self.space.n_components
         cs = self._constraint_system
 
-        if self.physics.is_linear:
+        if self.physics.is_linear and not self.physics.is_stateful:
             if cs is not None:
-                # Eagerly materialize lazy sparsity pattern outside @jax.jit to avoid tracer leaks.
                 _ = self.space.sparsity_pattern
                 use_direct_dense = lin_cfg.method == "direct" and lin_cfg.operator == "csr"
                 T_dense = cs.T.todense() if use_direct_dense else None
@@ -1425,7 +1556,68 @@ class Problem:
 
             return _solve_lin_standard
 
-        # Eagerly materialize lazy sparsity pattern outside @jax.jit to avoid tracer leaks.
+        if lin_cfg.operator == "csr" and (cs is None or lin_cfg.method == "direct"):
+            _ = self.space.sparsity_pattern
+        T_dense_nl = (
+            cs.T.todense()
+            if (cs is not None and lin_cfg.method == "direct" and lin_cfg.operator == "csr")
+            else None
+        )
+        st_init = self.init_state() if (self.physics.is_stateful and state is None) else state
+
+        @jax.jit
+        def _solve_nonlinear(params: Any) -> jax.Array:
+            if cs is not None:
+                u_sol, _, _ = self._solve_nonlinear_constrained(
+                    cfg,
+                    params,
+                    None,
+                    ad_safe=True,
+                    T_dense=T_dense_nl,
+                    ext_load=ext_load,
+                    state=st_init,
+                )
+                return u_sol
+            u_sol, _, _ = self._solve_nonlinear_standard(
+                cfg,
+                params,
+                None,
+                ad_safe=True,
+                ext_load=ext_load,
+                state=st_init,
+            )
+            return u_sol
+
+        return _solve_nonlinear
+
+    def differentiable_step(
+        self,
+        solver: SolverConfig | None = None,
+    ) -> Callable[[Any, Any, jax.Array | float, jax.Array | None], tuple[jax.Array, Any]]:
+        """Return a pure ``(params, state_old, load_scale, u0) -> (u_flat, state_new)`` step callable.
+
+        Compatible with ``jax.jit``, ``jax.grad``, and ``jax.lax.scan`` for
+        multi-step differentiable elastoplastic load histories.
+        """
+        cfg = SolverConfig() if solver is None else solver
+        if cfg.preconditioner == "amg":
+            cfg = SolverConfig(
+                method=cfg.method,
+                preconditioner="auto",
+                operator=cfg.operator,
+                rtol=cfg.rtol,
+                atol=cfg.atol,
+                max_iter=cfg.max_iter,
+                gmres_restart=cfg.gmres_restart,
+                nonlinear_max_iter=cfg.nonlinear_max_iter,
+                nonlinear_rtol=cfg.nonlinear_rtol,
+                nonlinear_atol=cfg.nonlinear_atol,
+                line_search=cfg.line_search,
+                line_search_c=cfg.line_search_c,
+                line_search_max_steps=cfg.line_search_max_steps,
+            )
+        lin_cfg = cfg.to_linear_config()
+        cs = self._constraint_system
         if lin_cfg.operator == "csr" and (cs is None or lin_cfg.method == "direct"):
             _ = self.space.sparsity_pattern
         T_dense_nl = (
@@ -1435,13 +1627,32 @@ class Problem:
         )
 
         @jax.jit
-        def _solve_nonlinear(params: Any) -> jax.Array:
+        def _step(
+            params: Any,
+            state_old: Any,
+            load_scale: jax.Array | float = 1.0,
+            u0: jax.Array | None = None,
+        ) -> tuple[jax.Array, Any]:
+            ext_load = self._external_load * jnp.asarray(load_scale, dtype=jnp.float64)
             if cs is not None:
-                u_sol, _ = self._solve_nonlinear_constrained(
-                    cfg, params, None, ad_safe=True, T_dense=T_dense_nl
+                u_sol, _, st_new = self._solve_nonlinear_constrained(
+                    cfg,
+                    params,
+                    u0,
+                    ad_safe=True,
+                    T_dense=T_dense_nl,
+                    ext_load=ext_load,
+                    state=state_old,
                 )
-                return u_sol
-            u_sol, _ = self._solve_nonlinear_standard(cfg, params, None, ad_safe=True)
-            return u_sol
+                return u_sol, st_new
+            u_sol, _, st_new = self._solve_nonlinear_standard(
+                cfg,
+                params,
+                u0,
+                ad_safe=True,
+                ext_load=ext_load,
+                state=state_old,
+            )
+            return u_sol, st_new
 
-        return _solve_nonlinear
+        return _step

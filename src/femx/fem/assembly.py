@@ -10,6 +10,7 @@ import numpy as np
 from jetsci.jax_linear import CSRMatrix
 
 from ..physics.base import PhysicsModel
+from ..physics.regions import RegionPhysics
 from .bcs import NeumannBC, integrate_neumann_bc
 from .space import FunctionSpace
 from .sparse import assemble_csr_data
@@ -74,24 +75,72 @@ def assemble_external_load(
     return f_nodes.ravel()
 
 
+def _block_element_residual(
+    physics_b: PhysicsModel,
+    phi: jax.Array,
+    dphi_dx_b: jax.Array,
+    JxW_b: jax.Array,
+    x_q_b: jax.Array,
+    u_e_b: jax.Array,
+    params_b: Any,
+    state_b: Any = None,
+) -> jax.Array:
+    """Compute element residual ``(E_b, N, U)`` on a single homogeneous element block."""
+    u_q = jnp.einsum("qn,enu->equ", phi, u_e_b)
+    grad_u_q = jnp.einsum("eqnd,enu->equd", dphi_dx_b, u_e_b)
+
+    if physics_b.is_stateful:
+        st_in = (
+            physics_b.init_state(x_q_b.shape[0], x_q_b.shape[1])
+            if state_b is None
+            else state_b
+        )
+        value_flux, grad_flux, _ = physics_b.constitutive_update(
+            u_q, grad_u_q, x_q_b, st_in, params_b
+        )
+    else:
+        value_flux, grad_flux = physics_b.residual_integrand(u_q, grad_u_q, x_q_b, params_b)
+
+    r_e = jnp.einsum("eqnd,equd,eq->enu", dphi_dx_b, grad_flux, JxW_b)
+    if value_flux is not None:
+        r_e = r_e + jnp.einsum("qn,equ,eq->enu", phi, value_flux, JxW_b)
+    return r_e
+
+
 def assemble_internal_residual(
     space: FunctionSpace,
     physics: PhysicsModel,
     u_flat: jax.Array,
     params: Any,
+    *,
+    state: Any = None,
 ) -> jax.Array:
-    """Assemble internal weak-form residual vector ``R_int(u, params)`` of shape ``(n_dofs,)``."""
+    """Assemble internal weak-form residual vector ``R_int(u, params, state)`` of shape ``(n_dofs,)``."""
     geom = space.geometry
     u_nodes = u_flat.reshape(space.n_nodes, space.n_components)
     u_e = u_nodes[space.cells]  # (E, N, U)
 
-    u_q = jnp.einsum("qn,enu->equ", geom.phi, u_e)
-    grad_u_q = jnp.einsum("eqnd,enu->equd", geom.dphi_dx, u_e)
-
-    value_flux, grad_flux = physics.residual_integrand(u_q, grad_u_q, geom.x_q, params)
-    r_e = jnp.einsum("eqnd,equd,eq->enu", geom.dphi_dx, grad_flux, geom.JxW)
-    if value_flux is not None:
-        r_e = r_e + jnp.einsum("qn,equ,eq->enu", geom.phi, value_flux, geom.JxW)
+    if isinstance(physics, RegionPhysics):
+        p_map = physics._unpack_block_params(params)
+        s_map = physics._unpack_block_state(state, geom.x_q.shape[1]) if physics.is_stateful else None
+        r_e = jnp.zeros_like(u_e)
+        for b in physics.blocks:
+            idx = b.elem_idx_jax
+            r_eb = _block_element_residual(
+                b.physics,
+                geom.phi,
+                geom.dphi_dx[idx],
+                geom.JxW[idx],
+                geom.x_q[idx],
+                u_e[idx],
+                p_map[b.key],
+                state_b=None if s_map is None else s_map[b.key],
+            )
+            r_e = r_e.at[idx].set(r_eb)
+    else:
+        r_e = _block_element_residual(
+            physics, geom.phi, geom.dphi_dx, geom.JxW, geom.x_q, u_e, params, state_b=state
+        )
 
     return (
         jnp.zeros((space.n_nodes, space.n_components), dtype=jnp.float64)
@@ -99,6 +148,50 @@ def assemble_internal_residual(
         .add(r_e)
         .ravel()
     )
+
+
+def update_quadrature_state(
+    space: FunctionSpace,
+    physics: PhysicsModel,
+    u_flat: jax.Array,
+    state_old: Any,
+    params: Any,
+) -> Any:
+    """Advance quadrature-point internal state variables at converged displacement ``u_flat``."""
+    if not physics.is_stateful:
+        return None
+
+    geom = space.geometry
+    u_nodes = u_flat.reshape(space.n_nodes, space.n_components)
+    u_e = u_nodes[space.cells]  # (E, N, U)
+
+    if isinstance(physics, RegionPhysics):
+        p_map = physics._unpack_block_params(params)
+        s_map = physics._unpack_block_state(state_old, geom.x_q.shape[1])
+        new_state: dict[str | int, Any] = {}
+        for b in physics.blocks:
+            if not b.physics.is_stateful:
+                new_state[b.key] = None
+                continue
+            idx = b.elem_idx_jax
+            u_eb = u_e[idx]
+            u_qb = jnp.einsum("qn,enu->equ", geom.phi, u_eb)
+            grad_u_qb = jnp.einsum("eqnd,enu->equd", geom.dphi_dx[idx], u_eb)
+            _, _, st_b = b.physics.constitutive_update(
+                u_qb, grad_u_qb, geom.x_q[idx], s_map[b.key], p_map[b.key]
+            )
+            new_state[b.key] = st_b
+        return new_state
+
+    st_in = (
+        physics.init_state(space.n_elements, geom.x_q.shape[1])
+        if state_old is None
+        else state_old
+    )
+    u_q = jnp.einsum("qn,enu->equ", geom.phi, u_e)
+    grad_u_q = jnp.einsum("eqnd,enu->equd", geom.dphi_dx, u_e)
+    _, _, st_new = physics.constitutive_update(u_q, grad_u_q, geom.x_q, st_in, params)
+    return st_new
 
 
 def assemble_residual(
@@ -110,9 +203,10 @@ def assemble_residual(
     neumann_load: jax.Array | Sequence[NeumannBC] | None = None,
     *,
     external_load: jax.Array | None = None,
+    state: Any = None,
 ) -> jax.Array:
     """Assemble full weak-form residual ``R(u) = R_int(u) - f_ext`` of shape ``(n_dofs,)``."""
-    r = assemble_internal_residual(space, physics, u_flat, params)
+    r = assemble_internal_residual(space, physics, u_flat, params, state=state)
     if external_load is not None:
         return r - external_load
 
@@ -126,36 +220,33 @@ def assemble_residual(
     return r
 
 
-def assemble_element_stiffness(
-    space: FunctionSpace,
-    physics: PhysicsModel,
-    u_flat: jax.Array | None,
-    params: Any,
+def _assemble_block_stiffness(
+    physics_b: PhysicsModel,
+    phi: jax.Array,
+    dphi_dx_b: jax.Array,
+    JxW_b: jax.Array,
+    x_q_b: jax.Array,
+    u_e_b: jax.Array | None,
+    params_b: Any,
+    state_b: Any = None,
 ) -> jax.Array:
-    """Assemble batched element tangent stiffness matrices of shape ``(E, N * U, N * U)``.
-
-    Uses the fast analytical-tangent single-einsum path whenever
-    ``physics.material_tangent(x_q, params)`` is implemented, and automatically
-    falls back to batched ``vmap(jacfwd(...))`` on GPU for general nonlinear or
-    custom ``PhysicsModel`` subclasses.
-    """
-    geom = space.geometry
-    n_elem = space.n_elements
-    n_loc = space.element.n_nodes
-    u_comp = space.n_components
+    """Assemble element tangent stiffness ``(E_b, N*U, N*U)`` for a homogeneous block."""
+    n_elem_b = int(x_q_b.shape[0])
+    n_quad = int(x_q_b.shape[1])
+    n_loc = int(phi.shape[1])
+    u_comp = int(physics_b.n_components)
     n_edofs = n_loc * u_comp
 
-    C = physics.material_tangent(geom.x_q, params)
-    M = physics.reaction_tangent(geom.x_q, params)
+    C = None if physics_b.is_stateful else physics_b.material_tangent(x_q_b, params_b)
+    M = None if physics_b.is_stateful else physics_b.reaction_tangent(x_q_b, params_b)
 
     if C is not None:
         if C.ndim == 4:
-            # Factor out quadrature contraction before multiplying by uniform C (U, D, U, D).
-            G = jnp.einsum("eqaj,eqbl,eq->eajbl", geom.dphi_dx, geom.dphi_dx, geom.JxW)
+            G = jnp.einsum("eqaj,eqbl,eq->eajbl", dphi_dx_b, dphi_dx_b, JxW_b)
             K_5d = jnp.einsum("eajbl,ijkl->eaibk", G, C)
         elif C.ndim == 6:
-            w_dphi = geom.dphi_dx * geom.JxW[:, :, None, None]
-            C_dphi = jnp.einsum("eqijkl,eqbl->eqijbk", C, geom.dphi_dx)
+            w_dphi = dphi_dx_b * JxW_b[:, :, None, None]
+            C_dphi = jnp.einsum("eqijkl,eqbl->eqijbk", C, dphi_dx_b)
             K_5d = jnp.einsum("eqaj,eqijbk->eaibk", w_dphi, C_dphi)
         else:
             raise ValueError(
@@ -165,28 +256,72 @@ def assemble_element_stiffness(
 
         if M is not None:
             if M.ndim == 2:
-                M_geom = jnp.einsum("qa,qb,eq->eab", geom.phi, geom.phi, geom.JxW)
+                M_geom = jnp.einsum("qa,qb,eq->eab", phi, phi, JxW_b)
                 K_5d = K_5d + jnp.einsum("eab,ik->eaibk", M_geom, M)
             elif M.ndim == 4:
-                K_5d = K_5d + jnp.einsum(
-                    "qa,qb,eqik,eq->eaibk", geom.phi, geom.phi, M, geom.JxW
-                )
+                K_5d = K_5d + jnp.einsum("qa,qb,eqik,eq->eaibk", phi, phi, M, JxW_b)
             else:
                 raise ValueError(
                     f"reaction_tangent must have shape (U, U) or (E, Q, U, U), got {M.shape}."
                 )
 
-        return K_5d.reshape(n_elem, n_edofs, n_edofs)
+        return K_5d.reshape(n_elem_b, n_edofs, n_edofs)
 
     # General AD tangent path via vmap(jacfwd), slicing per-element parameter
-    # leaves along axis 0 while keeping uniform/scalar/tensor params broadcast.
-    u_vec = space.zeros() if u_flat is None else u_flat
-    u_e = u_vec.reshape(space.n_nodes, u_comp)[space.cells].reshape(n_elem, n_edofs)
-    phi = geom.phi
-    n_quad = geom.x_q.shape[1]
+    # leaves and (if stateful) frozen quadrature state leaves along axis 0.
+    u_eb_flat = (
+        jnp.zeros((n_elem_b, n_edofs), dtype=jnp.float64)
+        if u_e_b is None
+        else u_e_b.reshape(n_elem_b, n_edofs)
+    )
+    p_eff = physics_b.default_params() if params_b is None else params_b
+    param_axes = physics_b.param_element_axes(p_eff, n_elem_b, n_quad)
 
-    p_eff = physics.default_params() if params is None else params
-    param_axes = physics.param_element_axes(p_eff, n_elem, n_quad)
+    if physics_b.is_stateful:
+        st_eff = physics_b.init_state(n_elem_b, n_quad) if state_b is None else state_b
+        state_axes = jax.tree_util.tree_map(
+            lambda leaf: 0
+            if (leaf is not None and hasattr(leaf, "ndim") and leaf.ndim >= 1 and leaf.shape[0] == n_elem_b)
+            else None,
+            st_eff,
+            is_leaf=lambda x: x is None,
+        )
+
+        def _single_elem_residual_stateful(
+            u_el_flat: jax.Array,
+            dphi_el: jax.Array,
+            jxw_el: jax.Array,
+            xq_el: jax.Array,
+            p_el: Any,
+            st_el: Any,
+        ) -> jax.Array:
+            u_el = u_el_flat.reshape(n_loc, u_comp)
+            u_q = jnp.einsum("qn,nu->qu", phi, u_el)[None, ...]
+            grad_u_q = jnp.einsum("qnd,nu->qud", dphi_el, u_el)[None, ...]
+            p_batched = jax.tree_util.tree_map(
+                lambda leaf, ax: leaf[None, ...] if ax == 0 else leaf,
+                p_el,
+                param_axes,
+                is_leaf=lambda x: x is None,
+            )
+            st_batched = jax.tree_util.tree_map(
+                lambda leaf, ax: leaf[None, ...] if ax == 0 else leaf,
+                st_el,
+                state_axes,
+                is_leaf=lambda x: x is None,
+            )
+            val_f, grad_f, _ = physics_b.constitutive_update(
+                u_q, grad_u_q, xq_el[None, ...], st_batched, p_batched
+            )
+            r_el = jnp.einsum("qnd,qud,q->nu", dphi_el, grad_f[0], jxw_el)
+            if val_f is not None:
+                r_el = r_el + jnp.einsum("qn,qu,q->nu", phi, val_f[0], jxw_el)
+            return r_el.ravel()
+
+        return jax.vmap(
+            jax.jacfwd(_single_elem_residual_stateful, argnums=0),
+            in_axes=(0, 0, 0, 0, param_axes, state_axes),
+        )(u_eb_flat, dphi_dx_b, JxW_b, x_q_b, p_eff, st_eff)
 
     def _single_elem_residual(
         u_el_flat: jax.Array,
@@ -198,14 +333,13 @@ def assemble_element_stiffness(
         u_el = u_el_flat.reshape(n_loc, u_comp)
         u_q = jnp.einsum("qn,nu->qu", phi, u_el)[None, ...]
         grad_u_q = jnp.einsum("qnd,nu->qud", dphi_el, u_el)[None, ...]
-        # Restore leading element axis of size 1 for sliced per-element leaves.
         p_batched = jax.tree_util.tree_map(
             lambda leaf, ax: leaf[None, ...] if ax == 0 else leaf,
             p_el,
             param_axes,
             is_leaf=lambda x: x is None,
         )
-        val_f, grad_f = physics.residual_integrand(
+        val_f, grad_f = physics_b.residual_integrand(
             u_q, grad_u_q, xq_el[None, ...], p_batched
         )
         r_el = jnp.einsum("qnd,qud,q->nu", dphi_el, grad_f[0], jxw_el)
@@ -216,7 +350,59 @@ def assemble_element_stiffness(
     return jax.vmap(
         jax.jacfwd(_single_elem_residual, argnums=0),
         in_axes=(0, 0, 0, 0, param_axes),
-    )(u_e, geom.dphi_dx, geom.JxW, geom.x_q, p_eff)
+    )(u_eb_flat, dphi_dx_b, JxW_b, x_q_b, p_eff)
+
+
+def assemble_element_stiffness(
+    space: FunctionSpace,
+    physics: PhysicsModel,
+    u_flat: jax.Array | None,
+    params: Any,
+    *,
+    state: Any = None,
+) -> jax.Array:
+    """Assemble batched element tangent stiffness matrices of shape ``(E, N * U, N * U)``.
+
+    Uses the fast analytical-tangent single-einsum path whenever
+    ``physics.material_tangent(x_q, params)`` is implemented, and automatically
+    falls back to batched ``vmap(jacfwd(...))`` on GPU for general nonlinear,
+    stateful, or custom ``PhysicsModel`` subclasses.  For :class:`RegionPhysics`,
+    each subdomain block runs its own optimal path on only its ``E_r`` elements.
+    """
+    geom = space.geometry
+    n_elem = space.n_elements
+    n_loc = space.element.n_nodes
+    u_comp = space.n_components
+    n_edofs = n_loc * u_comp
+
+    u_e = (
+        None
+        if u_flat is None
+        else u_flat.reshape(space.n_nodes, u_comp)[space.cells]
+    )
+
+    if isinstance(physics, RegionPhysics):
+        p_map = physics._unpack_block_params(params)
+        s_map = physics._unpack_block_state(state, geom.x_q.shape[1]) if physics.is_stateful else None
+        K_e = jnp.zeros((n_elem, n_edofs, n_edofs), dtype=jnp.float64)
+        for b in physics.blocks:
+            idx = b.elem_idx_jax
+            K_eb = _assemble_block_stiffness(
+                b.physics,
+                geom.phi,
+                geom.dphi_dx[idx],
+                geom.JxW[idx],
+                geom.x_q[idx],
+                None if u_e is None else u_e[idx],
+                p_map[b.key],
+                state_b=None if s_map is None else s_map[b.key],
+            )
+            K_e = K_e.at[idx].set(K_eb)
+        return K_e
+
+    return _assemble_block_stiffness(
+        physics, geom.phi, geom.dphi_dx, geom.JxW, geom.x_q, u_e, params, state_b=state
+    )
 
 
 def assemble_tangent_csr(
@@ -224,9 +410,11 @@ def assemble_tangent_csr(
     physics: PhysicsModel,
     u_flat: jax.Array | None,
     params: Any,
+    *,
+    state: Any = None,
 ) -> CSRMatrix:
     """Assemble global tangent matrix into a GPU :class:`CSRMatrix`."""
-    K_e = assemble_element_stiffness(space, physics, u_flat, params)
+    K_e = assemble_element_stiffness(space, physics, u_flat, params, state=state)
     return assemble_csr_data(K_e, space.sparsity_pattern)
 
 
@@ -274,6 +462,8 @@ def make_matrix_free_operator(
     u_flat: jax.Array | None,
     params: Any,
     constrained_mask: jax.Array | None = None,
+    *,
+    state: Any = None,
 ) -> Callable[[jax.Array], jax.Array]:
     """Build a GPU matrix-free tangent operator ``v -> K_bc @ v`` reusing cached geometry."""
     geom = space.geometry
@@ -286,8 +476,13 @@ def make_matrix_free_operator(
         else jnp.asarray(constrained_mask, dtype=jnp.bool_)
     )
 
-    C = physics.material_tangent(geom.x_q, params) if physics.is_linear else None
-    M = physics.reaction_tangent(geom.x_q, params) if physics.is_linear else None
+    is_fast_linear = (
+        physics.is_linear
+        and not physics.is_stateful
+        and not isinstance(physics, RegionPhysics)
+    )
+    C = physics.material_tangent(geom.x_q, params) if is_fast_linear else None
+    M = physics.reaction_tangent(geom.x_q, params) if is_fast_linear else None
 
     if C is not None:
         w_dphi = geom.dphi_dx * geom.JxW[:, :, None, None]
@@ -328,7 +523,9 @@ def make_matrix_free_operator(
 
     def _jvp_apply(v_free: jax.Array) -> jax.Array:
         _, y = jax.jvp(
-            lambda u_: assemble_internal_residual(space, physics, u_, params),
+            lambda u_: assemble_internal_residual(
+                space, physics, u_, params, state=state
+            ),
             (u_base,),
             (v_free,),
         )
