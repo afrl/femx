@@ -8,6 +8,7 @@ from typing import Any, Callable, Literal
 
 import jax
 import jax.numpy as jnp
+import numpy as np
 from jetsci.jax_linear import JacobiPreconditioner, solve_cg
 
 from .space import FunctionSpace
@@ -73,6 +74,82 @@ def _get_consistent_project_jit(space: FunctionSpace) -> Callable[[jax.Array, ja
     return _project_consistent
 
 
+def _get_subset_project_jit(
+    space: FunctionSpace,
+    elem_idx_np: np.ndarray,
+    method: Literal["lumped_l2", "consistent_l2"],
+    cache_key: Any = None,
+) -> Callable[[jax.Array, jax.Array], jax.Array]:
+    """Build (and optionally cache) a JIT-compiled L2 projector restricted to ``elem_idx_np``."""
+    use_lumped = method == "lumped_l2" and space.has_positive_lumped_mass
+    eff_method = "lumped_l2" if use_lumped else "consistent_l2"
+    full_key = ("subset", eff_method, cache_key) if cache_key is not None else None
+    if full_key is not None and full_key in space._projection_cache:
+        return space._projection_cache[full_key]
+
+    cells_np = np.asarray(space.mesh.cells, dtype=np.int32)[elem_idx_np]  # (E_r, N)
+    uniq_nodes_np, inv = np.unique(cells_np.ravel(), return_inverse=True)
+    local_cells = jnp.asarray(inv.reshape(cells_np.shape), dtype=jnp.int32)
+    uniq_nodes = jnp.asarray(uniq_nodes_np, dtype=jnp.int32)
+    n_local = int(uniq_nodes_np.shape[0])
+    n_nodes = space.n_nodes
+
+    phi = space.geometry.phi
+    elem_idx_jax = jnp.asarray(elem_idx_np, dtype=jnp.int32)
+    space_JxW_r = space.geometry.JxW[elem_idx_jax]  # (E_r, Q)
+
+    if use_lumped:
+        w_n = jnp.sum(phi, axis=0)  # (N,) - wait: lumped mass is sum_q phi_qn * JxW_eq
+        m_e = jnp.einsum("qn,eq->en", phi, space_JxW_r)
+        m_lump_r = jnp.zeros((n_local,), dtype=jnp.float64).at[local_cells].add(m_e)
+        del w_n
+
+        @jax.jit
+        def _project_sub_lumped(q_flat_r: jax.Array, JxW_r: jax.Array) -> jax.Array:
+            rhs_e = jnp.einsum("qn,eqk,eq->enk", phi, q_flat_r, JxW_r)
+            rhs_r = jnp.zeros((n_local, q_flat_r.shape[2]), dtype=jnp.float64).at[local_cells].add(rhs_e)
+            vals_r = rhs_r / m_lump_r[:, None]
+            out = jnp.full((n_nodes, q_flat_r.shape[2]), jnp.nan, dtype=jnp.float64)
+            return out.at[uniq_nodes].set(vals_r)
+
+        if full_key is not None:
+            space._projection_cache[full_key] = _project_sub_lumped
+        return _project_sub_lumped
+
+    M_e_r = jnp.einsum("qn,qm,eq->enm", phi, phi, space_JxW_r)  # (E_r, N, N)
+    diag_e_r = jnp.diagonal(M_e_r, axis1=1, axis2=2)  # (E_r, N)
+    diag_r = jnp.zeros((n_local,), dtype=jnp.float64).at[local_cells].add(diag_e_r)
+    prec_r = JacobiPreconditioner.from_diagonal(diag_r)
+
+    def _mass_matvec_r(v: jax.Array) -> jax.Array:
+        y_e = jnp.einsum("enm,em->en", M_e_r, v[local_cells])
+        return jnp.zeros((n_local,), dtype=v.dtype).at[local_cells].add(y_e)
+
+    def _solve_one_comp_r(b_col: jax.Array) -> jax.Array:
+        x_col, _ = solve_cg(
+            _mass_matvec_r,
+            b_col,
+            M=prec_r,
+            rtol=1e-14,
+            atol=1e-16,
+            max_iter=500,
+            preconditioner_name="jacobi",
+        )
+        return x_col
+
+    @jax.jit
+    def _project_sub_consistent(q_flat_r: jax.Array, JxW_r: jax.Array) -> jax.Array:
+        rhs_e = jnp.einsum("qn,eqk,eq->enk", phi, q_flat_r, JxW_r)
+        rhs_r = jnp.zeros((n_local, q_flat_r.shape[2]), dtype=jnp.float64).at[local_cells].add(rhs_e)
+        vals_r = jax.vmap(_solve_one_comp_r, in_axes=1, out_axes=1)(rhs_r)
+        out = jnp.full((n_nodes, q_flat_r.shape[2]), jnp.nan, dtype=jnp.float64)
+        return out.at[uniq_nodes].set(vals_r)
+
+    if full_key is not None:
+        space._projection_cache[full_key] = _project_sub_consistent
+    return _project_sub_consistent
+
+
 @dataclass(frozen=True)
 class FieldOutput:
     """Quadrature-point derived field supporting cell averages, nodal projection, and L2 errors.
@@ -89,6 +166,10 @@ class FieldOutput:
         Quadrature integration weights.
     space : FunctionSpace
         Associated finite element function space.
+    element_indices : np.ndarray of shape ``(E_sub,)``, optional
+        When this field is restricted to a single mesh region (e.g. via
+        ``sol.compute_derived(name, region=...)``), holds the corresponding
+        global element indices.  ``None`` denotes all elements of ``space``.
     """
 
     name: str
@@ -96,6 +177,7 @@ class FieldOutput:
     quadrature_coords: jax.Array
     JxW: jax.Array
     space: FunctionSpace
+    element_indices: np.ndarray | None = None
 
     @property
     def val_shape(self) -> tuple[int, ...]:
@@ -108,13 +190,18 @@ class FieldOutput:
         extra = (1,) * len(self.val_shape)
         w = self.JxW.reshape((n_elem, n_quad) + extra)
         num = jnp.sum(self.quadrature_values * w, axis=1)
-        vol = self.space.geometry.element_volumes.reshape((n_elem,) + extra)
+        vols = self.space.geometry.element_volumes
+        if self.element_indices is not None:
+            vols = vols[jnp.asarray(self.element_indices, dtype=jnp.int32)]
+        vol = vols.reshape((n_elem,) + extra)
         return num / vol
 
     def nodal_values(
         self,
         method: Literal["lumped_l2", "consistent_l2"] = "lumped_l2",
-    ) -> jax.Array:
+        *,
+        by_region: bool = False,
+    ) -> jax.Array | dict[str | int, jax.Array]:
         """Project quadrature-point field to mesh nodes of shape ``(V, *val_shape)``.
 
         Parameters
@@ -127,6 +214,14 @@ class FieldOutput:
             - ``"consistent_l2"``: global consistent mass $L^2$ projection solved via
               matrix-free batched element mass matvec + consistent-mass-diagonal
               Jacobi-PCG on GPU.
+        by_region : bool, default False
+            When ``True``, performs independent subdomain $L^2$ projections on
+            each tagged material region in ``space.mesh.cell_tags``, avoiding
+            cross-interface smearing of discontinuous fields (such as tangential
+            stress or plastic strain).  Returns ``dict[str | int, jax.Array]``
+            keyed by region name (from ``mesh.region_names``) or integer tag,
+            where each array has shape ``(V, *val_shape)`` with ``NaN`` on
+            vertices outside that region.
         """
         if method not in ("lumped_l2", "consistent_l2"):
             raise ValueError(
@@ -137,8 +232,41 @@ class FieldOutput:
         n_nodes = self.space.n_nodes
         val_shape = self.val_shape
         k_comp = math.prod(val_shape) if val_shape else 1
-
         q_flat = self.quadrature_values.reshape(n_elem, n_quad, k_comp)
+
+        if self.element_indices is not None:
+            if by_region:
+                raise ValueError(
+                    "by_region=True cannot be used on a FieldOutput already restricted to a single region."
+                )
+            proj = _get_subset_project_jit(self.space, self.element_indices, method)
+            nodal = proj(q_flat, self.JxW)
+            return nodal.reshape((n_nodes,) + val_shape)
+
+        if by_region:
+            mesh = self.space.mesh
+            if mesh.cell_tags is None:
+                raise ValueError(
+                    "by_region=True requires mesh.cell_tags to be populated."
+                )
+            tags_arr = np.asarray(mesh.cell_tags, dtype=np.int32)
+            tag_to_name: dict[int, str] = {}
+            if mesh.region_names:
+                for rname, rtag in mesh.region_names.items():
+                    tag_to_name.setdefault(int(rtag), str(rname))
+
+            result: dict[str | int, jax.Array] = {}
+            for tag_val in np.unique(tags_arr):
+                t_int = int(tag_val)
+                label: str | int = tag_to_name.get(t_int, t_int)
+                idx_np = np.flatnonzero(tags_arr == t_int).astype(np.int32)
+                idx_jax = jnp.asarray(idx_np, dtype=jnp.int32)
+                proj = _get_subset_project_jit(
+                    self.space, idx_np, method, cache_key=("tag", t_int)
+                )
+                nodal_r = proj(q_flat[idx_jax], self.JxW[idx_jax])
+                result[label] = nodal_r.reshape((n_nodes,) + val_shape)
+            return result
 
         if method == "lumped_l2" and self.space.has_positive_lumped_mass:
             project_lumped = _get_lumped_project_jit(self.space)
@@ -148,6 +276,51 @@ class FieldOutput:
         project_consistent = _get_consistent_project_jit(self.space)
         nodal = project_consistent(q_flat, self.JxW)
         return nodal.reshape((n_nodes,) + val_shape)
+
+    def element_nodal_values(
+        self,
+        method: Literal["lumped_l2", "consistent_l2"] = "consistent_l2",
+    ) -> jax.Array:
+        """Return discontinuous element-nodal values of shape ``(E, N, *val_shape)``.
+
+        On multi-region meshes (with ``mesh.cell_tags``), projects each region
+        independently and gathers each element's local vertex values from its
+        own region, preserving exact jumps across material interfaces.
+        """
+        val_shape = self.val_shape
+        cells = self.space.cells
+
+        if self.element_indices is not None:
+            nodal = self.nodal_values(method=method, by_region=False)
+            assert isinstance(nodal, jax.Array)
+            idx_jax = jnp.asarray(self.element_indices, dtype=jnp.int32)
+            return nodal[cells[idx_jax]]
+
+        mesh = self.space.mesh
+        if mesh.cell_tags is None:
+            nodal = self.nodal_values(method=method, by_region=False)
+            assert isinstance(nodal, jax.Array)
+            return nodal[cells]
+
+        by_reg = self.nodal_values(method=method, by_region=True)
+        assert isinstance(by_reg, dict)
+        tags_arr = np.asarray(mesh.cell_tags, dtype=np.int32)
+        tag_to_name: dict[int, str] = {}
+        if mesh.region_names:
+            for rname, rtag in mesh.region_names.items():
+                tag_to_name.setdefault(int(rtag), str(rname))
+
+        n_elem = self.space.n_elements
+        n_loc = self.space.element.n_nodes
+        out = jnp.zeros((n_elem, n_loc) + val_shape, dtype=jnp.float64)
+        for tag_val in np.unique(tags_arr):
+            t_int = int(tag_val)
+            label: str | int = tag_to_name.get(t_int, t_int)
+            idx_np = np.flatnonzero(tags_arr == t_int).astype(np.int32)
+            idx_jax = jnp.asarray(idx_np, dtype=jnp.int32)
+            nodal_r = by_reg[label]
+            out = out.at[idx_jax].set(nodal_r[cells[idx_jax]])
+        return out
 
     def l2_error(self, exact_fn: Callable[[jax.Array], Any]) -> float:
         """Compute exact quadrature $L^2(\\Omega)$ error against ``exact_fn(x)`` (receiving ``(M, D)``)."""

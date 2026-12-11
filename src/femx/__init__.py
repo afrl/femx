@@ -41,7 +41,10 @@ from .physics import (
     HeatDiffusion,
     Hyperelasticity,
     LinearElasticity,
+    OrthotropicPlasticity,
     PhysicsModel,
+    RegionBlock,
+    RegionPhysics,
 )
 from .problem import Problem, Solution, SolverConfig
 from .reference import (
@@ -91,6 +94,9 @@ __all__ = [
     "LinearElasticity",
     "Hyperelasticity",
     "HeatDiffusion",
+    "OrthotropicPlasticity",
+    "RegionPhysics",
+    "RegionBlock",
     # Problem
     "SolverConfig",
     "Problem",

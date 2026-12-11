@@ -53,7 +53,9 @@ from .fem.fields import FieldOutput
 from .fem.space import FunctionSpace
 from .fem.sparse import apply_dirichlet_csr
 from .mesh.io import write_vtu
+from .mesh.mesh import Mesh
 from .physics.base import PhysicsModel
+from .physics.regions import RegionPhysics
 
 
 @dataclass(frozen=True)
@@ -126,17 +128,90 @@ class Solution:
         grad_u_q = jnp.einsum("eqnd,enu->equd", geom.dphi_dx, u_e)
         return u_q, grad_u_q
 
-    def compute_derived(self, name: str) -> FieldOutput:
-        """Evaluate derived quantity ``name`` at quadrature points and return a :class:`FieldOutput`."""
+    def compute_derived(
+        self,
+        name: str,
+        *,
+        region: str | int | None = None,
+        fill_value: float = 0.0,
+    ) -> FieldOutput:
+        """Evaluate derived quantity ``name`` at quadrature points and return a :class:`FieldOutput`.
+
+        Parameters
+        ----------
+        name : str
+            Registered derived quantity name (e.g. ``"stress"``, ``"von_mises"``,
+            ``"eq_plastic_strain"``).
+        region : str or int, optional
+            If provided, restricts evaluation to the specified mesh region (name
+            or integer tag) and returns a :class:`FieldOutput` over only that
+            region's elements.
+        fill_value : float, default 0.0
+            Value used on regions that do not define ``name`` when evaluating
+            globally (``region=None``) on a :class:`RegionPhysics` model.
+        """
+        u_q, grad_u_q = self._quadrature_primary_fields()
+        geom = self.space.geometry
+
+        if isinstance(self.physics, RegionPhysics):
+            if region is not None:
+                block = self.physics.resolve_block(region)
+                b_specs = block.physics.derived_quantities()
+                if name not in b_specs:
+                    raise KeyError(
+                        f"Unknown derived quantity {name!r} for region {region!r} "
+                        f"({type(block.physics).__name__}). Available: {tuple(b_specs.keys())}."
+                    )
+                p_map = self.physics._unpack_block_params(self.params)
+                s_map = self.physics._unpack_block_state(self.state, geom.x_q.shape[1])
+                idx = block.elem_idx_jax
+                vals_b = b_specs[name].evaluate(
+                    u_q[idx], grad_u_q[idx], geom.x_q[idx], s_map[block.key], p_map[block.key]
+                )
+                return FieldOutput(
+                    name=name,
+                    quadrature_values=vals_b,
+                    quadrature_coords=geom.x_q[idx],
+                    JxW=geom.JxW[idx],
+                    space=self.space,
+                    element_indices=block.elem_idx_np,
+                )
+
+            vals = self.physics.evaluate_derived_global(
+                name,
+                u_q,
+                grad_u_q,
+                geom.x_q,
+                self.state,
+                self.params,
+                fill_value=fill_value,
+            )
+            return FieldOutput(
+                name=name,
+                quadrature_values=vals,
+                quadrature_coords=geom.x_q,
+                JxW=geom.JxW,
+                space=self.space,
+            )
+
         specs = self.physics.derived_quantities()
         if name not in specs:
             raise KeyError(
                 f"Unknown derived quantity {name!r} for {type(self.physics).__name__}. "
                 f"Available: {tuple(specs.keys())}."
             )
-        u_q, grad_u_q = self._quadrature_primary_fields()
-        geom = self.space.geometry
         vals = specs[name].evaluate(u_q, grad_u_q, geom.x_q, self.state, self.params)
+        if region is not None:
+            idx_np = self.space.mesh.cells_in_region(region)
+            idx_jax = jnp.asarray(idx_np, dtype=jnp.int32)
+            return FieldOutput(
+                name=name,
+                quadrature_values=vals[idx_jax],
+                quadrature_coords=geom.x_q[idx_jax],
+                JxW=geom.JxW[idx_jax],
+                space=self.space,
+                element_indices=idx_np,
+            )
         return FieldOutput(
             name=name,
             quadrature_values=vals,
@@ -231,13 +306,93 @@ class Solution:
         path: str | Path,
         derived: Sequence[str] = (),
         nodal_projection: Literal["lumped_l2", "consistent_l2"] = "lumped_l2",
+        *,
+        split_interfaces: bool = False,
     ) -> None:
-        """Export primary field and selected derived quantities to a VTU file (optional ``meshio``)."""
+        """Export primary field and selected derived quantities to a VTU file (optional ``meshio``).
+
+        Parameters
+        ----------
+        split_interfaces : bool, default False
+            When ``True`` on a multi-region mesh (``mesh.cell_tags is not None``),
+            duplicates vertices along material interfaces once per adjacent region
+            and writes subdomain-projected nodal fields (``by_region=True``) so
+            ParaView renders exact discontinuities across material boundaries.
+        """
+        mesh = self.space.mesh
         u_np = np.asarray(self.u, dtype=np.float64)
-        point_data: dict[str, np.ndarray] = {
+
+        if split_interfaces and mesh.cell_tags is not None:
+            tags_arr = np.asarray(mesh.cell_tags, dtype=np.int32)
+            uniq_tags = [int(t) for t in np.unique(tags_arr)]
+            tag_to_name: dict[int, str] = {}
+            if mesh.region_names:
+                for rname, rtag in mesh.region_names.items():
+                    tag_to_name.setdefault(int(rtag), str(rname))
+
+            cells_orig = np.asarray(mesh.cells, dtype=np.int32)
+            verts_orig = np.asarray(mesh.vertices, dtype=np.float64)
+            cells_split = np.empty_like(cells_orig)
+
+            region_slices: list[tuple[str | int, np.ndarray, int, int]] = []
+            vert_blocks: list[np.ndarray] = []
+            u_blocks: list[np.ndarray] = []
+            offset = 0
+            for t_int in uniq_tags:
+                idx_np = np.flatnonzero(tags_arr == t_int).astype(np.int32)
+                uniq_v, inv = np.unique(cells_orig[idx_np].ravel(), return_inverse=True)
+                n_v = int(uniq_v.shape[0])
+                cells_split[idx_np] = inv.reshape(idx_np.shape[0], cells_orig.shape[1]) + offset
+                vert_blocks.append(verts_orig[uniq_v])
+                u_blocks.append(u_np[uniq_v])
+                label: str | int = tag_to_name.get(t_int, t_int)
+                region_slices.append((label, uniq_v, offset, offset + n_v))
+                offset += n_v
+
+            verts_split = np.concatenate(vert_blocks, axis=0)
+            u_split = np.concatenate(u_blocks, axis=0)
+            split_mesh = Mesh(
+                vertices=verts_split,
+                cells=cells_split,
+                cell_type=mesh.cell_type,
+                cell_tags=mesh.cell_tags,
+                region_names=mesh.region_names,
+            )
+
+            point_data: dict[str, np.ndarray] = {
+                "u": u_split[:, 0] if self.space.n_components == 1 else u_split
+            }
+            cell_data: dict[str, np.ndarray] = {}
+
+            for name in derived:
+                fo = self.compute_derived(name)
+                by_reg = fo.nodal_values(method=nodal_projection, by_region=True)
+                assert isinstance(by_reg, dict)
+                d_blocks = []
+                for label, uniq_v, _, _ in region_slices:
+                    arr_r = np.asarray(by_reg[label], dtype=np.float64)[uniq_v]
+                    if arr_r.ndim > 2:
+                        arr_r = arr_r.reshape(uniq_v.shape[0], -1)
+                    d_blocks.append(arr_r)
+                point_data[name] = np.concatenate(d_blocks, axis=0)
+
+                cell = np.asarray(fo.cell_values, dtype=np.float64)
+                if cell.ndim > 2:
+                    cell = cell.reshape(self.space.n_elements, -1)
+                cell_data[f"{name}_cell"] = cell
+
+            write_vtu(
+                path,
+                split_mesh,
+                point_data=point_data,
+                cell_data=cell_data or None,
+            )
+            return
+
+        point_data = {
             "u": u_np[:, 0] if self.space.n_components == 1 else u_np
         }
-        cell_data: dict[str, np.ndarray] = {}
+        cell_data = {}
 
         for name in derived:
             fo = self.compute_derived(name)
@@ -252,7 +407,7 @@ class Solution:
 
         write_vtu(
             path,
-            self.space.mesh,
+            mesh,
             point_data=point_data,
             cell_data=cell_data or None,
         )
