@@ -3,6 +3,7 @@
 from .base import DerivedQuantitySpec, PhysicsModel
 from .elasticity import Hyperelasticity, LinearElasticity
 from .heat import HeatDiffusion
+from .plasticity import OrthotropicPlasticity
 
 __all__ = [
     "DerivedQuantitySpec",
@@ -10,4 +11,5 @@ __all__ = [
     "LinearElasticity",
     "Hyperelasticity",
     "HeatDiffusion",
+    "OrthotropicPlasticity",
 ]

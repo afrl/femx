@@ -14,14 +14,27 @@ import numpy as np
 class DerivedQuantitySpec:
     """Metadata and quadrature-point evaluator for a physics derived quantity.
 
-    The ``evaluator`` callable maps ``(u_q, grad_u_q, x_q, params)`` with shapes
-    ``(E, Q, U)``, ``(E, Q, U, D)``, and ``(E, Q, D)`` to an array of shape
-    ``(E, Q, *val_shape)``.
+    - Stateless ``evaluator`` maps ``(u_q, grad_u_q, x_q, params)`` to ``(E, Q, *val_shape)``.
+    - Optional ``stateful_evaluator`` maps ``(u_q, grad_u_q, x_q, state, params)`` to
+      ``(E, Q, *val_shape)`` for history-dependent laws (e.g., plasticity).
     """
 
     name: str
     evaluator: Callable[[jax.Array, jax.Array, jax.Array, Any], jax.Array]
     description: str = ""
+    stateful_evaluator: Callable[[jax.Array, jax.Array, jax.Array, Any, Any], jax.Array] | None = None
+
+    def evaluate(
+        self,
+        u_q: jax.Array,
+        grad_u_q: jax.Array,
+        x_q: jax.Array,
+        params: Any,
+        state: Any = None,
+    ) -> jax.Array:
+        if self.stateful_evaluator is not None:
+            return self.stateful_evaluator(u_q, grad_u_q, x_q, state, params)
+        return self.evaluator(u_q, grad_u_q, x_q, params)
 
 
 class PhysicsModel(ABC):
@@ -43,6 +56,7 @@ class PhysicsModel(ABC):
     dim: int
     is_linear: bool = False
     is_symmetric: bool = True
+    is_stateful: bool = False
 
     @abstractmethod
     def residual_integrand(
@@ -53,6 +67,26 @@ class PhysicsModel(ABC):
         params: Any,
     ) -> tuple[jax.Array | None, jax.Array]:
         """Return weak-form ``(value_flux, grad_flux)`` at quadrature points."""
+
+    def init_state(self, n_elements: int, n_quad: int) -> Any:
+        """Initialize quadrature-point internal history state (``None`` for stateless models)."""
+        return None
+
+    def constitutive_update(
+        self,
+        u_q: jax.Array,
+        grad_u_q: jax.Array,
+        x_q: jax.Array,
+        state_old: Any,
+        params: Any,
+    ) -> tuple[jax.Array | None, jax.Array, Any]:
+        """Evaluate ``(value_flux, grad_flux, state_new)`` given previous quadrature state.
+
+        Stateless models inherit this default implementation calling
+        :meth:`residual_integrand` and returning ``state_old`` unchanged.
+        """
+        val_f, grad_f = self.residual_integrand(u_q, grad_u_q, x_q, params)
+        return val_f, grad_f, state_old
 
     def material_tangent(
         self,

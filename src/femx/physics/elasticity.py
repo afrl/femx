@@ -47,64 +47,130 @@ def _isotropic_tensor(
     )
 
 
-def _orthotropic_tensor_2d(params: dict[str, jax.Array]) -> jax.Array:
-    """Exact 2D plane-stress orthotropic 4th-order tensor C_{ijkl}."""
-    E_x = params["E_x"]
-    E_y = params["E_y"]
-    nu_xy = params["nu_xy"]
-    G_xy = params["G_xy"]
+def _rotate_tensor4_z(C: jax.Array, angle_deg: jax.Array, dim: int) -> jax.Array:
+    """Rotate 4th-order elasticity tensor ``C`` (shape ``(..., D, D, D, D)``) about z by ``angle_deg``."""
+    th = jnp.deg2rad(angle_deg)
+    c = jnp.cos(th)
+    s = jnp.sin(th)
+    if dim == 2:
+        R = jnp.stack([jnp.stack([c, -s], axis=-1), jnp.stack([s, c], axis=-1)], axis=-2)
+    else:
+        z = jnp.zeros_like(c)
+        o = jnp.ones_like(c)
+        R = jnp.stack(
+            [
+                jnp.stack([c, -s, z], axis=-1),
+                jnp.stack([s, c, z], axis=-1),
+                jnp.stack([z, z, o], axis=-1),
+            ],
+            axis=-2,
+        )
+    if C.ndim == 4 and R.ndim == 2:
+        return jnp.einsum("ia,jb,kc,ld,abcd->ijkl", R, R, R, R, C)
+    if C.ndim == 4:
+        return jnp.einsum("...ia,...jb,...kc,...ld,abcd->...ijkl", R, R, R, R, C)
+    if R.ndim == 2:
+        return jnp.einsum("ia,jb,kc,ld,...abcd->...ijkl", R, R, R, R, C)
+    return jnp.einsum("...ia,...jb,...kc,...ld,...abcd->...ijkl", R, R, R, R, C)
+
+
+def _orthotropic_tensor_2d(params: dict[str, jax.Array], n_quad: int | None = None) -> jax.Array:
+    """Exact 2D plane-stress orthotropic 4th-order tensor ``C_{ijkl}`` (uniform or per-cell)."""
+    E_x = jnp.asarray(params["E_x"], dtype=jnp.float64)
+    E_y = jnp.asarray(params["E_y"], dtype=jnp.float64)
+    nu_xy = jnp.asarray(params["nu_xy"], dtype=jnp.float64)
+    G_xy = jnp.asarray(params["G_xy"], dtype=jnp.float64)
+    angle = jnp.asarray(params.get("angle_deg", 0.0), dtype=jnp.float64)
+
+    has_spatial = any(a.ndim > 0 for a in (E_x, E_y, nu_xy, G_xy, angle))
+    if not has_spatial:
+        nu_yx = nu_xy * (E_y / E_x)
+        denom = 1.0 - nu_xy * nu_yx
+        d11 = E_x / denom
+        d22 = E_y / denom
+        d12 = nu_xy * E_y / denom
+
+        C = jnp.zeros((2, 2, 2, 2), dtype=jnp.float64)
+        C = C.at[0, 0, 0, 0].set(d11)
+        C = C.at[1, 1, 1, 1].set(d22)
+        C = C.at[0, 0, 1, 1].set(d12)
+        C = C.at[1, 1, 0, 0].set(d12)
+        C = C.at[0, 1, 0, 1].set(G_xy)
+        C = C.at[0, 1, 1, 0].set(G_xy)
+        C = C.at[1, 0, 0, 1].set(G_xy)
+        C = C.at[1, 0, 1, 0].set(G_xy)
+        if _is_concrete(angle) and float(angle) == 0.0:
+            return C
+        return _rotate_tensor4_z(C, angle, 2)
+
+    E_x, E_y, nu_xy, G_xy, angle = jnp.broadcast_arrays(E_x, E_y, nu_xy, G_xy, angle)
+    if E_x.ndim == 1 and n_quad is not None:
+        E_x = jnp.broadcast_to(E_x[:, None], (E_x.shape[0], n_quad))
+        E_y = jnp.broadcast_to(E_y[:, None], (E_y.shape[0], n_quad))
+        nu_xy = jnp.broadcast_to(nu_xy[:, None], (nu_xy.shape[0], n_quad))
+        G_xy = jnp.broadcast_to(G_xy[:, None], (G_xy.shape[0], n_quad))
+        angle = jnp.broadcast_to(angle[:, None], (angle.shape[0], n_quad))
 
     nu_yx = nu_xy * (E_y / E_x)
     denom = 1.0 - nu_xy * nu_yx
     d11 = E_x / denom
     d22 = E_y / denom
     d12 = nu_xy * E_y / denom
+    C = jnp.zeros(E_x.shape + (2, 2, 2, 2), dtype=jnp.float64)
+    C = C.at[..., 0, 0, 0, 0].set(d11)
+    C = C.at[..., 1, 1, 1, 1].set(d22)
+    C = C.at[..., 0, 0, 1, 1].set(d12)
+    C = C.at[..., 1, 1, 0, 0].set(d12)
+    C = C.at[..., 0, 1, 0, 1].set(G_xy)
+    C = C.at[..., 0, 1, 1, 0].set(G_xy)
+    C = C.at[..., 1, 0, 0, 1].set(G_xy)
+    C = C.at[..., 1, 0, 1, 0].set(G_xy)
+    return _rotate_tensor4_z(C, angle, 2)
 
-    C = jnp.zeros((2, 2, 2, 2), dtype=jnp.float64)
-    C = C.at[0, 0, 0, 0].set(d11)
-    C = C.at[1, 1, 1, 1].set(d22)
-    C = C.at[0, 0, 1, 1].set(d12)
-    C = C.at[1, 1, 0, 0].set(d12)
-    C = C.at[0, 1, 0, 1].set(G_xy)
-    C = C.at[0, 1, 1, 0].set(G_xy)
-    C = C.at[1, 0, 0, 1].set(G_xy)
-    C = C.at[1, 0, 1, 0].set(G_xy)
-    return C
 
+def _orthotropic_tensor_3d(params: dict[str, jax.Array], n_quad: int | None = None) -> jax.Array:
+    """Exact 3D orthotropic 4th-order tensor ``C_{ijkl}`` from 9 engineering constants."""
+    E_x = jnp.asarray(params["E_x"], dtype=jnp.float64)
+    E_y = jnp.asarray(params["E_y"], dtype=jnp.float64)
+    E_z = jnp.asarray(params["E_z"], dtype=jnp.float64)
+    nu_xy = jnp.asarray(params["nu_xy"], dtype=jnp.float64)
+    nu_yz = jnp.asarray(params["nu_yz"], dtype=jnp.float64)
+    nu_xz = jnp.asarray(params["nu_xz"], dtype=jnp.float64)
+    G_xy = jnp.asarray(params["G_xy"], dtype=jnp.float64)
+    G_yz = jnp.asarray(params["G_yz"], dtype=jnp.float64)
+    G_xz = jnp.asarray(params["G_xz"], dtype=jnp.float64)
+    angle = jnp.asarray(params.get("angle_deg", 0.0), dtype=jnp.float64)
 
-def _orthotropic_tensor_3d(params: dict[str, jax.Array]) -> jax.Array:
-    """Exact 3D orthotropic 4th-order tensor C_{ijkl} from 9 engineering constants."""
-    E_x = params["E_x"]
-    E_y = params["E_y"]
-    E_z = params["E_z"]
-    nu_xy = params["nu_xy"]
-    nu_yz = params["nu_yz"]
-    nu_xz = params["nu_xz"]
-    G_xy = params["G_xy"]
-    G_yz = params["G_yz"]
-    G_xz = params["G_xz"]
+    all_p = (E_x, E_y, E_z, nu_xy, nu_yz, nu_xz, G_xy, G_yz, G_xz, angle)
+    has_spatial = any(a.ndim > 0 for a in all_p)
+    if has_spatial:
+        all_p = jnp.broadcast_arrays(*all_p)
+        E_x, E_y, E_z, nu_xy, nu_yz, nu_xz, G_xy, G_yz, G_xz, angle = all_p
+        if E_x.ndim == 1 and n_quad is not None:
+            E_x, E_y, E_z, nu_xy, nu_yz, nu_xz, G_xy, G_yz, G_xz, angle = (
+                jnp.broadcast_to(a[:, None], (a.shape[0], n_quad))
+                for a in (E_x, E_y, E_z, nu_xy, nu_yz, nu_xz, G_xy, G_yz, G_xz, angle)
+            )
 
-    S_norm = jnp.array(
-        [
-            [1.0 / E_x, -nu_xy / E_x, -nu_xz / E_x],
-            [-nu_xy / E_x, 1.0 / E_y, -nu_yz / E_y],
-            [-nu_xz / E_x, -nu_yz / E_y, 1.0 / E_z],
-        ],
-        dtype=jnp.float64,
-    )
+    row0 = jnp.stack([1.0 / E_x, -nu_xy / E_x, -nu_xz / E_x], axis=-1)
+    row1 = jnp.stack([-nu_xy / E_x, 1.0 / E_y, -nu_yz / E_y], axis=-1)
+    row2 = jnp.stack([-nu_xz / E_x, -nu_yz / E_y, 1.0 / E_z], axis=-1)
+    S_norm = jnp.stack([row0, row1, row2], axis=-2)
     D_norm = jnp.linalg.inv(S_norm)
 
-    C = jnp.zeros((3, 3, 3, 3), dtype=jnp.float64)
+    C = jnp.zeros(E_x.shape + (3, 3, 3, 3), dtype=jnp.float64)
     for a in range(3):
         for b in range(3):
-            C = C.at[a, a, b, b].set(D_norm[a, b])
+            C = C.at[..., a, a, b, b].set(D_norm[..., a, b])
 
     for (i, j, G) in ((0, 1, G_xy), (1, 2, G_yz), (0, 2, G_xz)):
-        C = C.at[i, j, i, j].set(G)
-        C = C.at[i, j, j, i].set(G)
-        C = C.at[j, i, i, j].set(G)
-        C = C.at[j, i, j, i].set(G)
-    return C
+        C = C.at[..., i, j, i, j].set(G)
+        C = C.at[..., i, j, j, i].set(G)
+        C = C.at[..., j, i, i, j].set(G)
+        C = C.at[..., j, i, j, i].set(G)
+    if not has_spatial and _is_concrete(angle) and float(angle) == 0.0:
+        return C
+    return _rotate_tensor4_z(C, angle, 3)
 
 
 def _contract_C_eps(C: jax.Array, eps: jax.Array) -> jax.Array:
@@ -193,6 +259,7 @@ class LinearElasticity(PhysicsModel):
         nu_xz: float | jax.Array | None = None,
         G_yz: float | jax.Array | None = None,
         G_xz: float | jax.Array | None = None,
+        angle_deg: float | jax.Array = 0.0,
     ) -> LinearElasticity:
         """Construct an orthotropic linear elasticity model (2D plane stress or 3D).
 
@@ -201,6 +268,9 @@ class LinearElasticity(PhysicsModel):
         dim : int
             2 (strictly plane stress; requires ``E_x, E_y, nu_xy, G_xy``) or
             3 (requires all 9 engineering constants).
+        angle_deg : float or jax.Array, default 0.0
+            Optional in-plane ply/fiber rotation angle (degrees about z-axis);
+            may be scalar or per-cell ``(E,)``.
         """
         if dim == 2:
             params = {
@@ -208,8 +278,9 @@ class LinearElasticity(PhysicsModel):
                 "E_y": jnp.asarray(E_y, dtype=jnp.float64),
                 "nu_xy": jnp.asarray(nu_xy, dtype=jnp.float64),
                 "G_xy": jnp.asarray(G_xy, dtype=jnp.float64),
+                "angle_deg": jnp.asarray(angle_deg, dtype=jnp.float64),
             }
-            if all(_is_concrete(v) for v in params.values()):
+            if all(_is_concrete(v) and v.ndim == 0 for v in params.values()):
                 ex, ey, nxy, gxy = (
                     float(params["E_x"]),
                     float(params["E_y"]),
@@ -257,8 +328,9 @@ class LinearElasticity(PhysicsModel):
                 "G_xy": jnp.asarray(G_xy, dtype=jnp.float64),
                 "G_yz": jnp.asarray(G_yz, dtype=jnp.float64),
                 "G_xz": jnp.asarray(G_xz, dtype=jnp.float64),
+                "angle_deg": jnp.asarray(angle_deg, dtype=jnp.float64),
             }
-            if all(_is_concrete(v) for v in params.values()):
+            if all(_is_concrete(v) and v.ndim == 0 for v in params.values()):
                 for k in ("E_x", "E_y", "E_z", "G_xy", "G_yz", "G_xz"):
                     if float(params[k]) <= 0.0:
                         raise ValueError(f"Orthotropic modulus {k} must be positive.")
@@ -299,14 +371,14 @@ class LinearElasticity(PhysicsModel):
 
     def material_tangent(self, x_q: jax.Array, params: Any) -> jax.Array:
         p = self._resolve_params(params)
+        n_quad = x_q.shape[1]
         if self._is_orthotropic:
             if self.dim == 2:
-                return _orthotropic_tensor_2d(p)
-            return _orthotropic_tensor_3d(p)
+                return _orthotropic_tensor_2d(p, n_quad=n_quad)
+            return _orthotropic_tensor_3d(p, n_quad=n_quad)
 
         E_arr = jnp.asarray(p["E"], dtype=jnp.float64)
         nu_arr = jnp.asarray(p["nu"], dtype=jnp.float64)
-        n_quad = x_q.shape[1]
         E_b, nu_b = _expand_spatial_pair(E_arr, nu_arr, n_quad)
         return _isotropic_tensor(E_b, nu_b, self.dim, self.formulation)
 
