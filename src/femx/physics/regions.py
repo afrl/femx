@@ -281,7 +281,7 @@ class RegionPhysics(PhysicsModel):
                 continue
             idx = b.elem_idx_jax
             vals_b = specs[name].evaluate(
-                u_q[idx], grad_u_q[idx], x_q[idx], s_map[b.key], p_map[b.key]
+                u_q[idx], grad_u_q[idx], x_q[idx], p_map[b.key], s_map[b.key]
             )
             b_val_shape = tuple(int(s) for s in vals_b.shape[2:])
             if val_shape is None:
@@ -330,10 +330,8 @@ class RegionPhysics(PhysicsModel):
 
             specs_out[name] = DerivedQuantitySpec(
                 name=meta.name,
-                shape=meta.shape,
                 evaluator=_make_stateless(name),
                 description=meta.description,
-                units=meta.units,
                 stateful_evaluator=_make_stateful(name),
             )
         return specs_out

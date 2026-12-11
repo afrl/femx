@@ -166,7 +166,7 @@ class Solution:
                 s_map = self.physics._unpack_block_state(self.state, geom.x_q.shape[1])
                 idx = block.elem_idx_jax
                 vals_b = b_specs[name].evaluate(
-                    u_q[idx], grad_u_q[idx], geom.x_q[idx], s_map[block.key], p_map[block.key]
+                    u_q[idx], grad_u_q[idx], geom.x_q[idx], p_map[block.key], s_map[block.key]
                 )
                 return FieldOutput(
                     name=name,
@@ -200,7 +200,7 @@ class Solution:
                 f"Unknown derived quantity {name!r} for {type(self.physics).__name__}. "
                 f"Available: {tuple(specs.keys())}."
             )
-        vals = specs[name].evaluate(u_q, grad_u_q, geom.x_q, self.state, self.params)
+        vals = specs[name].evaluate(u_q, grad_u_q, geom.x_q, self.params, self.state)
         if region is not None:
             idx_np = self.space.mesh.cells_in_region(region)
             idx_jax = jnp.asarray(idx_np, dtype=jnp.int32)
@@ -229,7 +229,7 @@ class Solution:
             name: FieldOutput(
                 name=name,
                 quadrature_values=spec.evaluate(
-                    u_q, grad_u_q, geom.x_q, self.state, self.params
+                    u_q, grad_u_q, geom.x_q, self.params, self.state
                 ),
                 quadrature_coords=geom.x_q,
                 JxW=geom.JxW,
@@ -1248,26 +1248,31 @@ class Problem:
         # Using u_eff = where(mask, g_full, u) ensures the exact Jacobian of residual_bc
         # is identically the symmetric K_bc = apply_dirichlet_csr(K, pattern, mask)
         # even under non-homogeneous Dirichlet BCs (essential for symmetric IFT AD!).
-        def residual_bc(u: jax.Array, p_in: Any) -> jax.Array:
+        # Bundle (params, st_old, ext_load_arr) as the differentiable pytree passed
+        # into newton_solve so custom_vjp never closes over traced state/load arrays
+        # and computes exact multi-step adjoints through stateful plasticity!
+        def residual_bc(u: jax.Array, bundle: Any) -> jax.Array:
+            p_in, st_in, ext_in = bundle
             u_eff = jnp.where(mask, g_full, u)
             r_raw = assemble_residual(
                 self.space,
                 self.physics,
                 u_eff,
                 p_in,
-                external_load=ext_load_arr,
-                state=st_old,
+                external_load=ext_in,
+                state=st_in,
             )
             return jnp.where(mask, u - g_full, r_raw)
 
         def tangent_solve_fn(
-            u: jax.Array, p_in: Any, rhs: jax.Array, *, transpose: bool = False
+            u: jax.Array, bundle: Any, rhs: jax.Array, *, transpose: bool = False
         ) -> tuple[jax.Array, LinearSolveInfo]:
+            p_in, st_in, _ = bundle
             u_eff = jnp.where(mask, g_full, u)
             if lin_cfg.operator == "csr":
                 assert pattern is not None
                 K_raw = assemble_tangent_csr(
-                    self.space, self.physics, u_eff, p_in, state=st_old
+                    self.space, self.physics, u_eff, p_in, state=st_in
                 )
                 K_bc = apply_dirichlet_csr(K_raw, pattern, mask)
                 if transpose and not self.physics.is_symmetric:
@@ -1296,10 +1301,10 @@ class Problem:
                 )
 
             matvec = make_matrix_free_operator(
-                self.space, self.physics, u_eff, p_in, mask, state=st_old
+                self.space, self.physics, u_eff, p_in, mask, state=st_in
             )
             K_e = assemble_element_stiffness(
-                self.space, self.physics, u_eff, p_in, state=st_old
+                self.space, self.physics, u_eff, p_in, state=st_in
             )
             nodal_blocks = extract_nodal_diagonal_blocks(
                 K_e, self.space.cells, self.space.n_nodes, u_comp, constrained_mask=mask
@@ -1324,7 +1329,7 @@ class Problem:
             residual_bc,
             tangent_solve_fn,
             u0_proj,
-            params,
+            (params, st_old, ext_load_arr),
             nl_cfg,
             symmetric=self.physics.is_symmetric,
         )
@@ -1432,25 +1437,27 @@ class Problem:
             )
             return u_full_star, info, st_new
 
-        def residual_red(u_red: jax.Array, p_in: Any) -> jax.Array:
+        def residual_red(u_red: jax.Array, bundle: Any) -> jax.Array:
+            p_in, st_in, ext_in = bundle
             u_full = cs.prolongate(u_red)
             r_full = assemble_residual(
                 self.space,
                 self.physics,
                 u_full,
                 p_in,
-                external_load=ext_load_arr,
-                state=st_old,
+                external_load=ext_in,
+                state=st_in,
             )
             return cs.restrict_residual(r_full)
 
         def tangent_solve_red(
-            u_red: jax.Array, p_in: Any, rhs: jax.Array, *, transpose: bool = False
+            u_red: jax.Array, bundle: Any, rhs: jax.Array, *, transpose: bool = False
         ) -> tuple[jax.Array, LinearSolveInfo]:
+            p_in, st_in, _ = bundle
             u_full = cs.prolongate(u_red)
             if lin_cfg.operator == "csr" and not ad_safe:
                 K_raw = assemble_tangent_csr(
-                    self.space, self.physics, u_full, p_in, state=st_old
+                    self.space, self.physics, u_full, p_in, state=st_in
                 )
                 K_red = cs.reduce_matrix_csr(K_raw)
                 if transpose and not self.physics.is_symmetric:
@@ -1476,7 +1483,7 @@ class Problem:
 
             if ad_safe and lin_cfg.method == "direct" and lin_cfg.operator == "csr":
                 K_raw = assemble_tangent_csr(
-                    self.space, self.physics, u_full, p_in, state=st_old
+                    self.space, self.physics, u_full, p_in, state=st_in
                 )
                 T_mat = cs.T.todense() if T_dense is None else T_dense
                 K_red_dense = T_mat.T @ (K_raw.todense() @ T_mat)
@@ -1487,7 +1494,7 @@ class Problem:
                 )
 
             full_mv = make_matrix_free_operator(
-                self.space, self.physics, u_full, p_in, None, state=st_old
+                self.space, self.physics, u_full, p_in, None, state=st_in
             )
             red_mv = cs.reduce_matvec(full_mv)
             op = red_mv
@@ -1506,7 +1513,7 @@ class Problem:
             residual_red,
             tangent_solve_red,
             u0_red,
-            params,
+            (params, st_old, ext_load_arr),
             nl_cfg,
             symmetric=self.physics.is_symmetric,
         )

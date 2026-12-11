@@ -1,6 +1,6 @@
 # `femx` Examples Gallery
 
-A curated suite of six self-contained, quantitatively verified multi-physics finite element demonstrations powered by `femx` (`0.2.0`) and `jetsci` (`float64`, CPU and CUDA GPU). Every example includes a problem schematic, publication-quality solution and derived-field figures, analytical or finite-difference verification, and a reproducible single-file script.
+A curated suite of seven self-contained, quantitatively verified multi-physics finite element demonstrations powered by `femx` (`0.2.0`) and `jetsci` (`float64`, CPU and CUDA GPU). Every example includes a problem schematic, publication-quality solution and derived-field figures, analytical or finite-difference verification, and a reproducible single-file script.
 
 ---
 
@@ -14,6 +14,7 @@ A curated suite of six self-contained, quantitatively verified multi-physics fin
 | **04** | [Neo-Hookean Cook's Membrane](04_hyperelastic_cook/README.md) ([`run.py`](04_hyperelastic_cook/run.py)) | 2D Finite-Strain Compressible Neo-Hookean Hyperelasticity (Plane Strain) | Mapped $16 \times 16$ tapered `Q2` quads (256 cells, 2,178 DOFs) | Newton–Raphson + Armijo backtracking (CG + Chebyshev, 13 Newton iters) | `cauchy_stress` ($\boldsymbol{\sigma}, \sigma_{\mathrm{vM}}$), `green_lagrange_strain` ($\mathbf{E}$), `deformation_gradient` ($J = \det\mathbf{F}$) | Tip $u_y = +10.768\ \mathrm{mm}$ ($22.4\%$ span, $-25.74\%$ stiffening vs linear $+14.500\ \mathrm{mm}$); $J \in [0.8373, 1.0446] > 0$; reaction balance err $5.85\times 10^{-13}$ |
 | **05** | [Anisotropic & Nonlinear Heat Diffusion](05_heat_anisotropic/README.md) ([`run.py`](05_heat_anisotropic/run.py)) | 2D Rotated Orthotropic $\mathbf{K}(\theta)$ & Temperature-Dependent $k(T)$ Heat Conduction | $24 \times 24$ structured `Q2` quads (576 cells, 2,401 DOFs) | Linear CSR solve (Part A) & Newton–Raphson (Part B, 4 iters) | `temperature_gradient`, `heat_flux` ($\mathbf{q} = -\mathbf{K}\nabla T$), `heat_flux_magnitude`, misalignment $\angle(-\nabla T, \mathbf{q})$ | Anisotropic misalignment max $54.90^\circ$ (exact bound $54.903^\circ$) vs iso $4.39\times 10^{-15\,\circ}$; 1D Kirchhoff $L^2(T)$ err $5.74\times 10^{-4\,^\circ}\mathrm{C}$; weak energy err $2.39\times 10^{-15}$ |
 | **06** | [Custom `PhysicsModel` + End-to-End AD](06_custom_physics_ad/README.md) ([`run.py`](06_custom_physics_ad/run.py)) | Custom `ScreenedPoisson(PhysicsModel)` + Reverse-Mode AD Optimization | $28 \times 28$ `Q1` quads (784 cells, 841 DOFs) | CSR Jacobi-PCG via `Problem.differentiable_solve()` + `jax.grad` | Custom `diffusive_flux`, `reaction_rate`, `flux_magnitude`, exact $\partial J/\partial \kappa_e$ | Reverse-mode AD vs central FD (16 elems): max rel. err $1.385\times 10^{-8}$; 15-step PGD reduces tracking objective $J$ by **99.54%** ($219.5\times$, $\bar{u}_{\mathrm{obs}}: 0.273 \to 0.646$) |
+| **07** | [Composite Plate with Elastoplastic Inclusion](07_composite_elastoplastic_inclusion/README.md) ([`run.py`](07_composite_elastoplastic_inclusion/run.py)) | Multi-Region `RegionPhysics` (`LinearElasticity` matrix + Hill 1948 `OrthotropicPlasticity` inclusion, $\theta=30^\circ$) | Conforming 5-block O-grid `Q1` quarter-plate (352 cells, 774 DOFs) | Direct CSR Newton–Raphson (14 load/unload steps, $\le 5$ iters/step) + `differentiable_solve()` AD | Discontinuous `stress` (`by_region=True`, `element_nodal_values`), `von_mises`, `equivalent_plastic_strain`, residual stress | Continuous $\sigma_{xx}$ ($192.1$ vs $192.8\ \mathrm{MPa}$) & $4.1\times$ $\sigma_{yy}$ jump ($-25.1$ vs $-102.1\ \mathrm{MPa}$); residual $\sigma_{\mathrm{vM}}^{\mathrm{res}} = 118.6\ \mathrm{MPa}$; AD vs FD max rel. err $2.83\times 10^{-9}$ |
 
 ---
 
@@ -73,6 +74,15 @@ Subclasses `femx.PhysicsModel` to define a spatially heterogeneous reaction-diff
 
 ---
 
+### 07 — Heterogeneous Composite Plate with an Elastoplastic Orthotropic Inclusion
+Composes isotropic `LinearElasticity` (matrix) and rotated Hill 1948 `OrthotropicPlasticity` ($\theta=30^\circ$, inclusion) via `fx.RegionPhysics` on a conforming O-grid mesh with named boundary tags, contrasting global smeared stress against exact discontinuous subdomain projections ($4.1\times$ $\sigma_{yy}$ interface jump), capturing locked-in residual stresses after unloading ($\sigma_{\mathrm{vM}}^{\mathrm{res}} = 118.6\ \mathrm{MPa}$), and verifying cross-region reverse-mode AD sensitivities to $2.83\times 10^{-9}$. See [07_composite_elastoplastic_inclusion/README.md](07_composite_elastoplastic_inclusion/README.md) and [`run.py`](07_composite_elastoplastic_inclusion/run.py).
+
+| Problem Schematic & Tagged O-Grid Mesh | Global Smeared vs Exact Discontinuous Interface Stress |
+| :---: | :---: |
+| ![07 Schematic](07_composite_elastoplastic_inclusion/figures/problem_schematic.png) | ![07 Discontinuous Stress](07_composite_elastoplastic_inclusion/figures/discontinuous_stress_comparison.png) |
+
+---
+
 ## 3. Running the Examples (CPU & CUDA GPU)
 
 All commands below are run from the repository root using the project virtual environment (`.venv/bin/python`) with headless Matplotlib (`MPLBACKEND=Agg`).
@@ -85,6 +95,7 @@ JAX_PLATFORMS=cpu MPLBACKEND=Agg .venv/bin/python examples/03_cantilever_3d/run.
 JAX_PLATFORMS=cpu MPLBACKEND=Agg .venv/bin/python examples/04_hyperelastic_cook/run.py
 JAX_PLATFORMS=cpu MPLBACKEND=Agg .venv/bin/python examples/05_heat_anisotropic/run.py
 JAX_PLATFORMS=cpu MPLBACKEND=Agg .venv/bin/python examples/06_custom_physics_ad/run.py
+JAX_PLATFORMS=cpu MPLBACKEND=Agg .venv/bin/python examples/07_composite_elastoplastic_inclusion/run.py
 ```
 
 ### CUDA GPU Execution (Shared-GPU VRAM Hygiene)
@@ -106,3 +117,4 @@ All six scripts execute cleanly end-to-end (solve + verification + all 4 figures
 | `04_hyperelastic_cook` | 23.3 s | 9.5 s | 2,327 MiB |
 | `05_heat_anisotropic` | 16.4 s | 21.4 s | 2,272 MiB |
 | `06_custom_physics_ad` | 7.7 s | 25.0 s | 2,308 MiB |
+| `07_composite_elastoplastic_inclusion` | 17.1 s | 31.5 s | < 2,400 MiB |
