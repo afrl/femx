@@ -118,6 +118,19 @@ class DirichletBC:
         """Create a Dirichlet BC on all exterior boundary nodes of ``mesh``."""
         return cls(nodes=mesh.boundary_vertices(), value=value, component=component)
 
+    @classmethod
+    def from_tag(
+        cls,
+        mesh: Mesh,
+        tag: str | int,
+        value: SpatialValue,
+        component: int | None = None,
+    ) -> DirichletBC:
+        """Create a Dirichlet BC on all nodes belonging to tagged boundary ``tag``."""
+        facets = mesh.facets_with_tag(tag)
+        nodes = np.unique(facets.ravel()).astype(np.int32) if facets.size > 0 else np.empty((0,), dtype=np.int32)
+        return cls(nodes=nodes, value=value, component=component)
+
 
 @dataclass(frozen=True)
 class CompiledDirichletBC:
@@ -202,6 +215,17 @@ class NeumannBC:
             component=component,
             facets=np.asarray(facets, dtype=np.int32),
         )
+
+    @classmethod
+    def from_tag(
+        cls,
+        mesh: Mesh,
+        tag: str | int,
+        value: SpatialValue,
+        component: int | None = None,
+    ) -> NeumannBC:
+        """Create a distributed boundary traction/flux BC on tagged boundary ``tag``."""
+        return cls.on_facets(mesh.facets_with_tag(tag), value=value, component=component)
 
     @classmethod
     def nodal(

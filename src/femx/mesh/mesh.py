@@ -2,8 +2,8 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
-from typing import Callable, Sequence
+from dataclasses import dataclass, field
+from typing import Any, Callable, Mapping, Sequence
 
 import numpy as np
 
@@ -90,6 +90,9 @@ class Mesh:
     cell_type: CellType
     degree: int = 1
     cell_tags: np.ndarray | None = None
+    region_names: Mapping[str, int] | None = None
+    facet_tags: tuple[np.ndarray, np.ndarray] | None = None
+    boundary_names: Mapping[str, int] | None = None
 
     def __post_init__(self) -> None:
         verts = np.asarray(self.vertices, dtype=np.float64)
@@ -124,9 +127,37 @@ class Mesh:
                     f"cell_tags must have shape ({cells.shape[0]},), got {tags.shape}."
                 )
 
+        reg_names: dict[str, int] = {}
+        if self.region_names is not None:
+            reg_names = {str(k): int(v) for k, v in self.region_names.items()}
+
+        ftags: tuple[np.ndarray, np.ndarray] | None = None
+        if self.facet_tags is not None:
+            f_conn, f_ids = self.facet_tags
+            f_conn_arr = np.asarray(f_conn, dtype=np.int32)
+            f_ids_arr = np.asarray(f_ids, dtype=np.int32)
+            if f_conn_arr.ndim == 1:
+                f_conn_arr = f_conn_arr[:, None]
+            if f_conn_arr.ndim != 2:
+                raise ValueError(
+                    f"facet_tags facets must be 2D (F, N_f), got shape {f_conn_arr.shape}."
+                )
+            if f_ids_arr.shape != (f_conn_arr.shape[0],):
+                raise ValueError(
+                    f"facet_tags ids must have shape ({f_conn_arr.shape[0]},), got {f_ids_arr.shape}."
+                )
+            ftags = (f_conn_arr, f_ids_arr)
+
+        bnd_names: dict[str, int] = {}
+        if self.boundary_names is not None:
+            bnd_names = {str(k): int(v) for k, v in self.boundary_names.items()}
+
         object.__setattr__(self, "vertices", verts)
         object.__setattr__(self, "cells", cells)
         object.__setattr__(self, "cell_tags", tags)
+        object.__setattr__(self, "region_names", reg_names)
+        object.__setattr__(self, "facet_tags", ftags)
+        object.__setattr__(self, "boundary_names", bnd_names)
 
     @property
     def n_vertices(self) -> int:
@@ -143,6 +174,130 @@ class Mesh:
     @property
     def n_nodes_per_cell(self) -> int:
         return int(self.cells.shape[1])
+
+    def cell_centroids(self) -> np.ndarray:
+        """Return corner-vertex centroids of all cells, shape ``(E, D)``, ``float64``."""
+        n_corners = self.cell_type.n_vertices
+        return self.vertices[self.cells[:, :n_corners]].mean(axis=1)
+
+    def with_regions(
+        self,
+        regions: Mapping[str | int, Callable[[np.ndarray], Any] | Sequence[int] | np.ndarray],
+        *,
+        default_tag: int | None = None,
+        allow_override: bool = False,
+    ) -> Mesh:
+        """Return a new :class:`Mesh` with ``cell_tags`` and ``region_names`` populated.
+
+        Each value in ``regions`` may be:
+        - a callable ``predicate(cell_centroids) -> bool[E]``
+        - a boolean mask of shape ``(E,)``
+        - an integer sequence/array of cell indices
+        """
+        n_cells = self.n_cells
+        tags = np.full((n_cells,), -1 if default_tag is None else int(default_tag), dtype=np.int32)
+        assigned = np.zeros((n_cells,), dtype=bool)
+        reg_names: dict[str, int] = {}
+        centroids = self.cell_centroids()
+
+        used_ids: set[int] = {int(k) for k in regions if isinstance(k, (int, np.integer))}
+        if default_tag is not None:
+            used_ids.add(int(default_tag))
+        next_id = 1
+
+        for key, selector in regions.items():
+            if isinstance(key, (int, np.integer)):
+                tag_id = int(key)
+            else:
+                while next_id in used_ids:
+                    next_id += 1
+                tag_id = next_id
+                used_ids.add(tag_id)
+                reg_names[str(key)] = tag_id
+
+            if callable(selector):
+                mask = np.asarray(selector(centroids), dtype=bool)
+                if mask.ndim == 2 and mask.shape[1] == 1:
+                    mask = mask[:, 0]
+                if mask.shape != (n_cells,):
+                    raise ValueError(
+                        f"Region {key!r} predicate must return shape ({n_cells},), got {mask.shape}."
+                    )
+            else:
+                arr = np.asarray(selector)
+                if arr.dtype == bool:
+                    if arr.shape != (n_cells,):
+                        raise ValueError(
+                            f"Region {key!r} boolean mask must have shape ({n_cells},), got {arr.shape}."
+                        )
+                    mask = arr
+                else:
+                    idx = np.asarray(arr, dtype=np.int64).ravel()
+                    if idx.size > 0 and (idx.min() < 0 or idx.max() >= n_cells):
+                        raise ValueError(f"Region {key!r} cell indices out of range [0, {n_cells}).")
+                    mask = np.zeros((n_cells,), dtype=bool)
+                    mask[idx] = True
+
+            if not allow_override and np.any(assigned & mask):
+                raise ValueError(
+                    f"Region {key!r} overlaps with a previously assigned region "
+                    f"(pass allow_override=True to permit last-wins override)."
+                )
+            tags[mask] = tag_id
+            assigned |= mask
+
+        if default_tag is None and not np.all(assigned):
+            n_missing = int(np.sum(~assigned))
+            raise ValueError(
+                f"{n_missing} of {n_cells} cells were not assigned to any region "
+                f"(cover all cells or pass default_tag)."
+            )
+
+        return Mesh(
+            vertices=self.vertices.copy(),
+            cells=self.cells.copy(),
+            cell_type=self.cell_type,
+            degree=self.degree,
+            cell_tags=tags,
+            region_names=reg_names,
+            facet_tags=self.facet_tags,
+            boundary_names=dict(self.boundary_names),
+        )
+
+    def resolve_region_tag(self, region: str | int) -> int:
+        """Resolve a region name or integer tag ID to its integer ``cell_tags`` value."""
+        if isinstance(region, (int, np.integer)):
+            return int(region)
+        if region in self.region_names:
+            return int(self.region_names[region])
+        raise KeyError(
+            f"Unknown region {region!r}; available named regions: {tuple(self.region_names.keys())}."
+        )
+
+    def cells_in_region(self, region: str | int) -> np.ndarray:
+        """Return sorted ``int32`` cell indices belonging to ``region``."""
+        if self.cell_tags is None:
+            raise ValueError("Mesh has no cell_tags; call mesh.with_regions(...) or read a tagged mesh.")
+        tag_id = self.resolve_region_tag(region)
+        return np.flatnonzero(self.cell_tags == tag_id).astype(np.int32)
+
+    def resolve_boundary_tag(self, boundary: str | int) -> int:
+        """Resolve a boundary name or integer tag ID to its integer ``facet_tags`` value."""
+        if isinstance(boundary, (int, np.integer)):
+            return int(boundary)
+        if boundary in self.boundary_names:
+            return int(self.boundary_names[boundary])
+        raise KeyError(
+            f"Unknown boundary {boundary!r}; available named boundaries: {tuple(self.boundary_names.keys())}."
+        )
+
+    def facets_with_tag(self, boundary: str | int) -> np.ndarray:
+        """Return tagged facet connectivity ``(F_b, N_f)`` matching ``boundary``."""
+        if self.facet_tags is None:
+            raise ValueError("Mesh has no facet_tags.")
+        tag_id = self.resolve_boundary_tag(boundary)
+        f_conn, f_ids = self.facet_tags
+        return f_conn[f_ids == tag_id].astype(np.int32)
 
     def boundary_facets(self) -> np.ndarray:
         """Return unique outward-oriented exterior boundary facets of shape ``(F_b, N_facet)``."""
@@ -298,12 +453,46 @@ class Mesh:
         else:
             raise ValueError(f"Unsupported cell type: {self.cell_type}.")
 
+        new_cells_i32 = new_cells.astype(np.int32)
+        new_ftags: tuple[np.ndarray, np.ndarray] | None = None
+        if self.facet_tags is not None:
+            old_f, old_fids = self.facet_tags
+            ref2 = get_reference_element(self.cell_type, 2)
+            floc2 = np.asarray(ref2.facet_local_nodes, dtype=np.intp)
+            fct = self.cell_type.facet_cell_type
+            n_fcorners = 1 if fct is None else fct.n_vertices
+            all_f2 = new_cells_i32[:, floc2].reshape(-1, floc2.shape[1])
+            lookup: dict[tuple[int, ...], np.ndarray] = {}
+            for row in all_f2:
+                key = tuple(sorted(int(v) for v in row[:n_fcorners]))
+                lookup[key] = row
+            elev_rows = []
+            elev_ids = []
+            for row, tid in zip(old_f, old_fids):
+                key = tuple(sorted(int(v) for v in row[:n_fcorners]))
+                if key in lookup:
+                    elev_rows.append(lookup[key])
+                    elev_ids.append(int(tid))
+            if elev_rows:
+                new_ftags = (
+                    np.asarray(elev_rows, dtype=np.int32),
+                    np.asarray(elev_ids, dtype=np.int32),
+                )
+            else:
+                new_ftags = (
+                    np.empty((0, floc2.shape[1]), dtype=np.int32),
+                    np.empty((0,), dtype=np.int32),
+                )
+
         return Mesh(
             vertices=np.vstack(vert_blocks),
-            cells=new_cells.astype(np.int32),
+            cells=new_cells_i32,
             cell_type=self.cell_type,
             degree=2,
             cell_tags=None if self.cell_tags is None else self.cell_tags.copy(),
+            region_names=dict(self.region_names),
+            facet_tags=new_ftags,
+            boundary_names=dict(self.boundary_names),
         )
 
     def refine(self, times: int = 1) -> Mesh:
@@ -321,17 +510,29 @@ class Mesh:
             # Extract compact linear corner sub-mesh, refine, and re-elevate.
             corner_cells = self.cells[:, : self.cell_type.n_vertices]
             used, inverse = np.unique(corner_cells, return_inverse=True)
+            lin_ftags: tuple[np.ndarray, np.ndarray] | None = None
+            if self.facet_tags is not None:
+                f_conn, f_ids = self.facet_tags
+                fct = self.cell_type.facet_cell_type
+                n_fc = 1 if fct is None else fct.n_vertices
+                f_corners = f_conn[:, :n_fc]
+                remapped = np.searchsorted(used, f_corners).astype(np.int32)
+                lin_ftags = (remapped, f_ids.copy())
             linear_mesh = Mesh(
                 vertices=self.vertices[used],
                 cells=inverse.reshape(corner_cells.shape).astype(np.int32),
                 cell_type=self.cell_type,
                 degree=1,
                 cell_tags=self.cell_tags,
+                region_names=dict(self.region_names),
+                facet_tags=lin_ftags,
+                boundary_names=dict(self.boundary_names),
             )
             return linear_mesh.refine(times).to_quadratic()
 
         subcell_table = _REFINE_SUBCELLS[self.cell_type]
         n_sub = subcell_table.shape[0]
+        fct = self.cell_type.facet_cell_type
         mesh = self
         for _ in range(times):
             q2 = mesh.to_quadratic()
@@ -339,12 +540,25 @@ class Mesh:
             new_tags = (
                 None if mesh.cell_tags is None else np.repeat(mesh.cell_tags, n_sub)
             )
+            new_ftags: tuple[np.ndarray, np.ndarray] | None = None
+            if q2.facet_tags is not None:
+                qf_conn, qf_ids = q2.facet_tags
+                if fct is None:
+                    new_ftags = (qf_conn.copy(), qf_ids.copy())
+                else:
+                    fsub = _REFINE_SUBCELLS[fct]
+                    new_fconn = qf_conn[:, fsub].reshape(-1, fct.n_vertices).astype(np.int32)
+                    new_fids = np.repeat(qf_ids, fsub.shape[0]).astype(np.int32)
+                    new_ftags = (new_fconn, new_fids)
             mesh = Mesh(
                 vertices=q2.vertices,
                 cells=new_cells.astype(np.int32),
                 cell_type=self.cell_type,
                 degree=1,
                 cell_tags=new_tags,
+                region_names=dict(mesh.region_names),
+                facet_tags=new_ftags,
+                boundary_names=dict(mesh.boundary_names),
             )
         return mesh
 
