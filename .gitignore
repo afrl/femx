@@ -38,6 +38,7 @@ jvp_emoryOutput
 memoryOutput
 testoutput
 manuscript
-plot_speed_debug.py
-# publication figures: code and outputs kept out of git (user, 2026-12-09)
+# publication figure scripts and their outputs
 paper_figures/
+# outputs of the study scripts
+studies/*/output/
