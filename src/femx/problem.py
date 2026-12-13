@@ -67,6 +67,8 @@ from .physics.regions import RegionPhysics
 from .reference.basis import validate_learned_basis
 from .reference.learned_quadrature import validate_learned_quadrature
 
+_UNSET = object()
+
 
 @dataclass(frozen=True)
 class SolverConfig:
@@ -736,6 +738,80 @@ class Problem:
         self._operator_cache.clear()
         self._contrib_cache_tokens = self._current_contrib_cache_tokens()
         return self._sparsity_pattern
+
+    def update_bcs(
+        self,
+        dirichlet_bcs: Sequence[DirichletBC] | None = None,
+        neumann_bcs: Sequence[NeumannBC] | None = None,
+        *,
+        body_force: Any = _UNSET,
+        constraints: Sequence[MultiPointConstraint | PeriodicBC] | None = None,
+    ) -> None:
+        """Update boundary conditions, body force, and optional constraints in-place.
+
+        Preserves compiled nonlinear JIT kernels (e.g., ``nl_std_fused``) across
+        pure Dirichlet/Neumann/body-force updates ($O(1)$ XLA compilation across
+        multi-step BC schedules), clearing ``_operator_cache``, evicting ``"lin_*"``
+        cached linear kernels only if ``_has_nonzero_dirichlet`` flips, and
+        rebuilding ``_constraint_system`` / clearing ``_jit_cache`` only when
+        linear ``constraints`` are active or changed.
+        """
+        dirichlet_updated = dirichlet_bcs is not None
+        if dirichlet_updated:
+            self.dirichlet_bcs = tuple(dirichlet_bcs)
+            self._dirichlet = compile_dirichlet_bcs(self.space, self.dirichlet_bcs)
+
+        neumann_updated = neumann_bcs is not None
+        if neumann_updated:
+            self.neumann_bcs = tuple(neumann_bcs)
+            self._neumann_load = assemble_external_load(
+                self.space, neumann_bcs=self.neumann_bcs
+            )
+
+        body_updated = body_force is not _UNSET
+        if body_updated:
+            self.body_force = body_force
+            self._interior_body_load = assemble_interior_body_load(
+                self.space, body_force=self.body_force
+            )
+
+        if neumann_updated or body_updated:
+            self._external_load = assemble_external_load(
+                self.space, body_force=self.body_force, neumann_bcs=self.neumann_bcs
+            )
+
+        self._operator_cache.clear()
+
+        prev_nz_dir = self._has_nonzero_dirichlet
+        if dirichlet_updated:
+            self._has_nonzero_dirichlet = (
+                self._dirichlet.n_constrained > 0
+                and bool(jnp.any(self._dirichlet.values != 0.0))
+            )
+
+        constraints_changed = False
+        if constraints is not None:
+            new_constraints = tuple(constraints)
+            if new_constraints != self.constraints:
+                self.constraints = new_constraints
+                constraints_changed = True
+
+        if constraints_changed or (self.constraints and dirichlet_updated):
+            self._constraint_system = (
+                ConstraintSystem.from_bcs(
+                    self.space, self.dirichlet_bcs, self.constraints
+                )
+                if self.constraints
+                else None
+            )
+            self._jit_cache.clear()
+        elif self._has_nonzero_dirichlet != prev_nz_dir:
+            for k in [
+                key
+                for key in self._jit_cache
+                if isinstance(key, tuple) and len(key) > 0 and str(key[0]).startswith("lin_")
+            ]:
+                del self._jit_cache[k]
 
     def init_state(self) -> Any:
         """Allocate initial quadrature-point internal state for stateful physics (or ``None``)."""

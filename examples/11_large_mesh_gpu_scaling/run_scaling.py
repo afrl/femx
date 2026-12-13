@@ -1,12 +1,11 @@
 """Isolated-Process Large-Mesh GPU Scaling Orchestrator (Example 11).
 
 Spawns each scaling benchmark and mesh resolution in a fresh, strictly sequential
-isolated Python subprocess with ``XLA_PYTHON_CLIENT_PREALLOCATE=false`` and
-``XLA_PYTHON_CLIENT_MEM_FRACTION=0.92`` (explicitly overriding any inherited 45%
-cap so each isolated child process can utilize full GPU VRAM on the 6,144 MiB
-RTX A3000 and releases 100% of device memory upon process exit).
+isolated Python subprocess with ``XLA_PYTHON_CLIENT_PREALLOCATE=false``, honoring
+``XLA_PYTHON_CLIENT_MEM_FRACTION`` from the environment when set (or ``--mem-fraction``,
+defaulting to ``0.45`` under ``--quick`` and ``0.92`` for standalone full-scale runs).
 
-Outputs:
+Outputs (full mode or when ``--json-out`` / ``--fig-out`` are explicitly specified):
   - ``examples/11_large_mesh_gpu_scaling/scaling_results.json``
   - ``examples/11_large_mesh_gpu_scaling/figures/scaling_summary.png``
 """
@@ -35,12 +34,17 @@ def run_isolated_case(
     script_name: str,
     cli_args: list[str],
     *,
-    mem_fraction: str = "0.92",
+    mem_fraction: str | None = None,
 ) -> dict[str, object]:
     script_path = HERE / script_name
     env = os.environ.copy()
     env["XLA_PYTHON_CLIENT_PREALLOCATE"] = "false"
-    env["XLA_PYTHON_CLIENT_MEM_FRACTION"] = mem_fraction
+    resolved_mem = (
+        mem_fraction
+        if mem_fraction is not None
+        else (os.environ.get("XLA_PYTHON_CLIENT_MEM_FRACTION") or "0.92")
+    )
+    env["XLA_PYTHON_CLIENT_MEM_FRACTION"] = str(resolved_mem)
     env["MPLBACKEND"] = "Agg"
 
     with tempfile.NamedTemporaryFile(
@@ -127,7 +131,7 @@ def plot_scaling_summary(results: dict[str, list[dict[str, object]]], out_path: 
     ax.grid(True, which="both", alpha=0.3)
     ax.legend(fontsize=9)
 
-    # Panel (c): 3D Nonlinear ML Hyperelastic Newton Iterations & Solve Time
+    # Panel (c): 3D Nonlinear ML Hyperelastic Newton Iterations
     nl_rows = results["nonlinear_ml_hyperelastic"]
     ax = axes[1, 0]
     x_pos = np.arange(len(nl_rows))
@@ -148,7 +152,7 @@ def plot_scaling_summary(results: dict[str, list[dict[str, object]]], out_path: 
     )
     ax.set_xticks(x_pos)
     ax.set_xticklabels(
-        [f"{r['mesh_shape']}\n({int(r['n_dofs'])//1000}k DOFs)" for r in nl_rows],
+        [f"{r['mesh_shape']}\n({max(1, int(r['n_dofs'])//1000)}k DOFs)" for r in nl_rows],
         fontsize=8.5,
     )
     ax.set_ylabel("Newton-Raphson Iterations")
@@ -156,34 +160,32 @@ def plot_scaling_summary(results: dict[str, list[dict[str, object]]], out_path: 
     ax.grid(True, axis="y", alpha=0.3)
     ax.legend(fontsize=9)
 
-    # Panel (d): 3D Multi-Tow Fiber Network + JaxHash Contact Scaling
-    fib_rows = results["fiber_network_contact"]
+    # Panel (d): 3D Nonlinear ML Hyperelastic Solve Wall Time (Zero Init vs ML Init)
     ax = axes[1, 1]
-    dofs_f = [int(r["n_dofs"]) * 1e-3 for r in fib_rows]
+    dofs_nl = [int(r["n_dofs"]) * 1e-3 for r in nl_rows]
     ax.plot(
-        dofs_f,
-        [float(r["solve_time_s"]) for r in fib_rows],
-        "o-",
+        dofs_nl,
+        [float(r["solve_time_zero_init_s"]) for r in nl_rows],
+        "o--",
+        lw=2.2,
+        ms=6,
+        color="#7f7f7f",
+        label="Zero-Init Newton-PCG [s]",
+    )
+    ax.plot(
+        dofs_nl,
+        [float(r["solve_time_s"]) for r in nl_rows],
+        "s-",
         lw=2.3,
         ms=6,
-        color="#9467bd",
-        label="Nonlinear Beam+Contact Solve [s]",
+        color="#2ca02c",
+        label="ML-Surrogate-Init Total [s]",
     )
-    ax_r = ax.twinx()
-    ax_r.plot(
-        dofs_f,
-        [1e3 * float(r["hash_search_time_s"]) for r in fib_rows],
-        "^--",
-        lw=2.0,
-        ms=6,
-        color="#ff7f0e",
-        label="JaxHash Broad+Narrow Search [ms]",
-    )
-    ax.set_title("(d) 3D Hex-Packed Fiber Tow Contact Scaling")
+    ax.set_title("(d) 3D Finite-Strain ML Hyperelastic: End-to-End Solve Time")
     ax.set_xlabel("Degrees of Freedom [$\\times 10^3$]")
-    ax.set_ylabel("Nonlinear Newton-PCG Solve Time [s]", color="#9467bd")
-    ax_r.set_ylabel("JaxHash Contact Search Time [ms]", color="#ff7f0e")
+    ax.set_ylabel("Wall-Clock Solve Time [s]")
     ax.grid(True, alpha=0.3)
+    ax.legend(fontsize=9)
 
     fig.savefig(out_path, dpi=200)
     plt.close(fig)
@@ -221,49 +223,60 @@ def print_markdown_tables(results: dict[str, list[dict[str, object]]]) -> None:
             f"{float(r['jax_peak_vram_mib']):14.2f}"
         )
 
-    print("\n" + "=" * 88)
-    print("SUMMARY TABLE 3: 3D Hex-Packed Fiber Network + JaxHash Contact")
-    print("=" * 88)
-    print(
-        f"{'Tow Size':18s} | {'DOFs':>9s} | {'Hash [ms]':>9s} | {'Active Pairs':>12s} | "
-        f"{'Iters':>5s} | {'Solve [s]':>9s} | {'JAX VRAM [MiB]':>14s}"
-    )
-    print("-" * 88)
-    for r in results["fiber_network_contact"]:
-        print(
-            f"{str(r['mesh_shape']):18s} | {int(r['n_dofs']):9,d} | "
-            f"{1e3*float(r['hash_search_time_s']):9.2f} | {int(r['active_contacts']):12,d} | "
-            f"{int(r['iterations']):5d} | {float(r['solve_time_s']):9.4f} | "
-            f"{float(r['jax_peak_vram_mib']):14.2f}"
-        )
-
 
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
         "--quick",
         action="store_true",
-        help="Run compact smoke-check mesh levels for fast CI verification.",
+        help="Run compact smoke-check mesh levels without overwriting tracked full-scale artifacts.",
+    )
+    parser.add_argument(
+        "--mem-fraction",
+        type=str,
+        default=None,
+        help="Explicit XLA_PYTHON_CLIENT_MEM_FRACTION for child processes (honors env var if unset; defaults to 0.45 in --quick, else 0.92).",
+    )
+    parser.add_argument(
+        "--json-out",
+        type=Path,
+        default=None,
+        help="Optional output path for JSON scaling metrics.",
+    )
+    parser.add_argument(
+        "--fig-out",
+        type=Path,
+        default=None,
+        help="Optional output path for PNG scaling summary figure.",
     )
     args = parser.parse_args()
+
+    if args.mem_fraction is not None:
+        mem_fraction = str(args.mem_fraction)
+    elif os.environ.get("XLA_PYTHON_CLIENT_MEM_FRACTION"):
+        mem_fraction = os.environ["XLA_PYTHON_CLIENT_MEM_FRACTION"]
+    elif args.quick:
+        mem_fraction = "0.45"
+    else:
+        mem_fraction = "0.92"
 
     if args.quick:
         comp_csr_sizes = (8, 12)
         comp_mf_sizes = (8, 14)
         nl_sizes = (6, 10)
-        fiber_levels = ((1, 16), (2, 24))
     else:
         comp_csr_sizes = (16, 28, 40)
         comp_mf_sizes = (20, 36, 52, 64)
         nl_sizes = (12, 20, 28, 36)
-        fiber_levels = ((3, 28), (6, 32), (10, 36), (14, 40))
 
     t0 = time.perf_counter()
     print("=" * 88)
     print(
         f"Example 11: Isolated-Process Large-Mesh GPU Scaling Suite (mode={'quick' if args.quick else 'full'})"
     )
-    print("Each case executes sequentially in a fresh subprocess (XLA_PYTHON_CLIENT_MEM_FRACTION=0.92)")
+    print(
+        f"Each case executes sequentially in a fresh subprocess (XLA_PYTHON_CLIENT_MEM_FRACTION={mem_fraction})"
+    )
     print("=" * 88, flush=True)
 
     comp_results: list[dict[str, object]] = []
@@ -272,6 +285,7 @@ def main() -> None:
             run_isolated_case(
                 "scale_3d_heterogeneous_composite.py",
                 ["--n", str(n), "--operator", "csr"],
+                mem_fraction=mem_fraction,
             )
         )
     for n in comp_mf_sizes:
@@ -279,6 +293,7 @@ def main() -> None:
             run_isolated_case(
                 "scale_3d_heterogeneous_composite.py",
                 ["--n", str(n), "--operator", "matrix_free"],
+                mem_fraction=mem_fraction,
             )
         )
 
@@ -288,15 +303,7 @@ def main() -> None:
             run_isolated_case(
                 "scale_nonlinear_ml_initialized_hyperelastic.py",
                 ["--n", str(n)],
-            )
-        )
-
-    fiber_results: list[dict[str, object]] = []
-    for rings, elems in fiber_levels:
-        fiber_results.append(
-            run_isolated_case(
-                "scale_fiber_network_contact.py",
-                ["--hex-rings", str(rings), "--elems-per-fiber", str(elems)],
+                mem_fraction=mem_fraction,
             )
         )
 
@@ -307,32 +314,53 @@ def main() -> None:
         "total_wall_time_s": round(elapsed, 3),
         "isolated_subprocess_env": {
             "XLA_PYTHON_CLIENT_PREALLOCATE": "false",
-            "XLA_PYTHON_CLIENT_MEM_FRACTION": "0.92",
+            "XLA_PYTHON_CLIENT_MEM_FRACTION": mem_fraction,
         },
         "composite_3d": comp_results,
         "nonlinear_ml_hyperelastic": nl_results,
-        "fiber_network_contact": fiber_results,
     }
 
-    RESULTS_PATH.write_text(json.dumps(payload, indent=2), encoding="utf-8")
-    fig_path = FIG_DIR / "scaling_summary.png"
-    plot_scaling_summary(
-        {
-            "composite_3d": comp_results,
-            "nonlinear_ml_hyperelastic": nl_results,
-            "fiber_network_contact": fiber_results,
-        },
-        fig_path,
-    )
-    print_markdown_tables(
-        {
-            "composite_3d": comp_results,
-            "nonlinear_ml_hyperelastic": nl_results,
-            "fiber_network_contact": fiber_results,
-        }
-    )
-    print(f"\nSaved JSON metrics to {RESULTS_PATH}")
-    print(f"Saved scaling summary figure to {fig_path}")
+    summary_map = {
+        "composite_3d": comp_results,
+        "nonlinear_ml_hyperelastic": nl_results,
+    }
+    print_markdown_tables(summary_map)
+
+    if args.quick and args.json_out is None and args.fig_out is None:
+        with tempfile.TemporaryDirectory(prefix="femx_scaling_quick_") as tmp_dir:
+            tmp_json = Path(tmp_dir) / "scaling_results_quick.json"
+            tmp_fig = Path(tmp_dir) / "scaling_summary_quick.png"
+            tmp_json.write_text(json.dumps(payload, indent=2), encoding="utf-8")
+            plot_scaling_summary(summary_map, tmp_fig)
+        print(
+            "\nQuick mode verified JSON + PNG generation in ephemeral temp directory "
+            "(tracked scaling_results.json and figures/scaling_summary.png left untouched)."
+        )
+    else:
+        json_out = (
+            args.json_out
+            if args.json_out is not None
+            else (
+                Path(tempfile.gettempdir()) / "femx_scaling_quick_results.json"
+                if args.quick
+                else RESULTS_PATH
+            )
+        )
+        fig_out = (
+            args.fig_out
+            if args.fig_out is not None
+            else (
+                Path(tempfile.gettempdir()) / "femx_scaling_quick_summary.png"
+                if args.quick
+                else FIG_DIR / "scaling_summary.png"
+            )
+        )
+        json_out.parent.mkdir(parents=True, exist_ok=True)
+        json_out.write_text(json.dumps(payload, indent=2), encoding="utf-8")
+        plot_scaling_summary(summary_map, fig_out)
+        print(f"\nSaved JSON metrics to {json_out}")
+        print(f"Saved scaling summary figure to {fig_out}")
+
     print(f"Total suite wall time: {elapsed:.2f} s")
 
 

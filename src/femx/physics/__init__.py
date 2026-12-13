@@ -1,6 +1,14 @@
 """Multi-physics constitutive models and derived-quantity protocol."""
 
 from .base import DerivedQuantitySpec, PhysicsModel
+from .beam import (
+    Beam3DPhysics,
+    BeamDof,
+    BeamFormulation,
+    BeamSection,
+    beam_local_stiffness,
+    compute_frozen_frame_triad,
+)
 from .composite_plasticity import SunChenCompositePlasticity, TsaiWuPlasticity
 from .damage import (
     ChennieMatrixDamage,
@@ -17,6 +25,7 @@ from .heterogeneous import (
 )
 from .plasticity import OrthotropicPlasticity
 from .regions import RegionBlock, RegionPhysics
+from .truss import TrussPhysics, TrussStrainMeasure
 
 __all__ = [
     "DerivedQuantitySpec",
@@ -36,4 +45,12 @@ __all__ = [
     "ChennieMatrixDamage",
     "CompositeContinuumDamage",
     "IsotropicContinuumDamage",
+    "TrussPhysics",
+    "TrussStrainMeasure",
+    "Beam3DPhysics",
+    "BeamDof",
+    "BeamFormulation",
+    "BeamSection",
+    "beam_local_stiffness",
+    "compute_frozen_frame_triad",
 ]

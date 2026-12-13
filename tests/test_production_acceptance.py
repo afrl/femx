@@ -19,10 +19,9 @@ Verifies all production acceptance criteria from ``ORIGINAL_REQUEST.md`` and ``S
    ``MockMLTractionSeparationLaw`` (``insert_cohesive_interface`` + ``CohesiveInterface``
    loading, fracture energy, softening, irreversible secant unloading, compression penalty,
    and AD sensitivities).
-6. Fiber mechanics end-to-end (``Beam3DPhysics`` Euler-Bernoulli, Timoshenko, Bhamidipati,
-   and finite-rotation corotational elastica; ``TrussPhysics`` across strain measures and
-   pre-strain; ``jax_hash_contact_batch`` vs exact brute-force pairs + ``ContactCapacityError``
-   + ``solve_fiber_contact_bvp`` beam & truss contact).
+6. 1D structural mechanics end-to-end (``Beam3DPhysics`` Euler-Bernoulli, Timoshenko,
+   Bhamidipati, and finite-rotation corotational elastica; ``TrussPhysics`` across strain
+   measures, pre-strain, and analytical vs finite-difference tangents).
 """
 
 from __future__ import annotations
@@ -51,25 +50,17 @@ from femx.cohesive import (
     insert_cohesive_interface,
 )
 from femx.fem.assembly import assemble_element_stiffness, assemble_internal_residual
-from femx.fiber import (
-    Beam3DPhysics,
-    BeamDof,
-    BeamSection,
-    ContactCapacityError,
-    TrussPhysics,
-    create_crossed_fibers,
-    create_fiber_bundle,
-    create_straight_fiber,
-    hex_pack,
-    jax_hash_contact_batch,
-    raise_if_jax_hash_contact_capacity_exhausted,
-    solve_fiber_contact_bvp,
-)
 from femx.ml import (
     MLConstitutiveModel,
     MLSolverInitializer,
     MockMLConstitutiveModel,
     MockMLSolverInitializer,
+)
+from femx.physics import (
+    Beam3DPhysics,
+    BeamDof,
+    BeamSection,
+    TrussPhysics,
 )
 from femx.physics.composite_plasticity import SunChenCompositePlasticity, TsaiWuPlasticity
 from femx.physics.damage import (
@@ -185,12 +176,13 @@ def test_jetsci_solver_boundary_and_subpackages_importable() -> None:
         "femx.mesh",
         "femx.fem",
         "femx.physics",
+        "femx.physics.truss",
+        "femx.physics.beam",
         "femx.physics.heterogeneous",
         "femx.physics.composite_plasticity",
         "femx.physics.damage",
         "femx.ml",
         "femx.cohesive",
-        "femx.fiber",
         "femx.problem",
     )
     for mod_name in subpackages:
@@ -236,19 +228,13 @@ def test_jetsci_solver_boundary_and_subpackages_importable() -> None:
         "CohesiveInterface",
         "insert_cohesive_interface",
         "TrussPhysics",
+        "TrussStrainMeasure",
         "BeamDof",
+        "BeamFormulation",
         "BeamSection",
         "Beam3DPhysics",
-        "ContactCapacityError",
-        "jax_hash_contact_batch",
-        "jax_hash_search",
-        "JaxHashContactContribution",
-        "solve_fiber_contact_bvp",
-        "FiberBundleMesh",
-        "create_straight_fiber",
-        "create_fiber_bundle",
-        "create_crossed_fibers",
-        "hex_pack",
+        "beam_local_stiffness",
+        "compute_frozen_frame_triad",
     )
     for sym in required_top_level:
         assert sym in fx.__all__, f"Required symbol {sym!r} missing from femx.__all__"
@@ -1229,8 +1215,22 @@ def test_cohesive_interface_patch_delamination_unloading_compression_and_ad() ->
 
 
 # ===========================================================================
-# 5. Fiber Mechanics End-to-End (Beams, Trusses, & Jaxhash Contact)
+# 5. 1D Structural Mechanics End-to-End (3D Beams & Nonlinear Trusses)
 # ===========================================================================
+
+
+def _straight_line_mesh(
+    n_elements: int,
+    x0: list[float],
+    x1: list[float],
+) -> fx.Mesh:
+    p0 = np.asarray(x0, dtype=np.float64)
+    p1 = np.asarray(x1, dtype=np.float64)
+    s = np.linspace(0.0, 1.0, n_elements + 1, dtype=np.float64)[:, None]
+    vertices = (1.0 - s) * p0[None, :] + s * p1[None, :]
+    idx = np.arange(n_elements, dtype=np.int32)
+    cells = np.column_stack([idx, idx + 1])
+    return fx.Mesh(vertices=vertices, cells=cells, cell_type=fx.CellType.INTERVAL, degree=1)
 
 
 def test_beam3d_euler_bernoulli_timoshenko_and_corotational_elastica() -> None:
@@ -1241,8 +1241,7 @@ def test_beam3d_euler_bernoulli_timoshenko_and_corotational_elastica() -> None:
     G_b = E_b / (2.0 * (1.0 + nu_b))
     P_tip = 5.0
 
-    fib = create_straight_fiber(8, [0.0, 0.0, 0.0], [L, 0.0, 0.0], diameter=0.10)
-    mesh = fib.mesh
+    mesh = _straight_line_mesh(8, [0.0, 0.0, 0.0], [L, 0.0, 0.0])
     sp_beam = fx.FunctionSpace(mesh, n_components=6)
     clamp = [fx.DirichletBC.from_predicate(mesh, lambda x: x[:, 0] <= 1e-12, value=0.0)]
     tip_node = mesh.locate_vertices(lambda x: x[:, 0] >= L - 1e-12)
@@ -1296,19 +1295,19 @@ def test_beam3d_euler_bernoulli_timoshenko_and_corotational_elastica() -> None:
     # 4) Large-rotation 3D corotational cantilever elastica under end moment M = (2*pi/3) * E*I / L (120 deg roll-up)
     L_el = 10.0
     sec_el = BeamSection.circular(0.20)
-    fib_el = create_straight_fiber(12, [0.0, 0.0, 0.0], [L_el, 0.0, 0.0], diameter=0.20)
-    sp_el = fx.FunctionSpace(fib_el.mesh, n_components=6)
+    mesh_el = _straight_line_mesh(12, [0.0, 0.0, 0.0], [L_el, 0.0, 0.0])
+    sp_el = fx.FunctionSpace(mesh_el, n_components=6)
     corot_phys = Beam3DPhysics(
         E=1.0e5, nu=0.30, section=sec_el, formulation="corotational"
     )
     phi_target = (2.0 * math.pi) / 3.0  # 120 degrees (> 90 deg!)
     M_end = phi_target * 1.0e5 * sec_el.Iz / L_el
-    tip_el = fib_el.mesh.locate_vertices(lambda x: x[:, 0] >= L_el - 1e-12)
+    tip_el = mesh_el.locate_vertices(lambda x: x[:, 0] >= L_el - 1e-12)
     sols_el = fx.Problem(
         sp_el,
         corot_phys,
         dirichlet_bcs=[
-            fx.DirichletBC.from_predicate(fib_el.mesh, lambda x: x[:, 0] <= 1e-12, value=0.0)
+            fx.DirichletBC.from_predicate(mesh_el, lambda x: x[:, 0] <= 1e-12, value=0.0)
         ],
         neumann_bcs=[fx.NeumannBC.nodal(nodes=tip_el, value=M_end, component=int(BeamDof.THETA_Z))],
     ).solve_load_steps(
@@ -1330,9 +1329,9 @@ def test_beam3d_euler_bernoulli_timoshenko_and_corotational_elastica() -> None:
     assert abs(u_el_tip[BeamDof.THETA_Z] - phi_target) / phi_target < 1e-3
 
 
-def test_truss_linear_nonlinear_strains_and_jaxhash_contact_beam_and_truss() -> None:
-    """Verify TrussPhysics across strain measures, jax_hash_contact_batch vs exact pairs, and solve_fiber_contact_bvp for beams & trusses."""
-    # 1) 3D two-bar symmetric truss across all 4 strain measures + pre-strain + tangent FD check
+def test_truss_linear_and_nonlinear_strain_measures_and_tangents() -> None:
+    """Verify TrussPhysics across all 4 strain measures, pre-strain, and analytical vs FD tangents."""
+    # 1) 3D two-bar symmetric truss across linear and Green-Lagrange measures + pre-strain
     verts_tr = np.array(
         [[-1.0, 0.0, 0.0], [0.0, 0.0, 0.5], [1.0, 0.0, 0.0]], dtype=np.float64
     )
@@ -1365,130 +1364,10 @@ def test_truss_linear_nonlinear_strains_and_jaxhash_contact_beam_and_truss() -> 
         np.testing.assert_allclose(K_m, K_m.T, atol=1e-12)
 
     # Single-element 3D truss analytical stiffness vs central FD
-    m_bar = create_straight_fiber(1, [0.0, 0.0, 0.0], [1.2, 0.4, -0.3]).mesh
+    m_bar = _straight_line_mesh(1, [0.0, 0.0, 0.0], [1.2, 0.4, -0.3])
     sp_bar = fx.FunctionSpace(m_bar, n_components=3)
     tp_gl = TrussPhysics(E=5.0e3, A=0.08, dim=3, pre_strain=0.005, strain_measure="green_lagrange")
     u_bar = jnp.array([0.0, 0.0, 0.0, 0.08, -0.05, 0.06], dtype=jnp.float64)
     K_ad_bar = np.asarray(assemble_element_stiffness(sp_bar, tp_gl, u_bar, tp_gl.default_params()))[0]
     K_fd_bar = _fd_element_stiffness(sp_bar, tp_gl, u_bar, tp_gl.default_params())
     assert _rel_err(K_ad_bar, K_fd_bar) < 1e-7
-
-    # 2) jax_hash_contact_batch exact pair-set match against brute-force search + ContactCapacityError
-    centers_2d = hex_pack(radius_or_layers=0.14, pitch=0.125)
-    assert centers_2d.shape[0] == 7
-    x0s = np.column_stack([np.zeros(len(centers_2d)), centers_2d])
-    x1s = np.column_stack([np.ones(len(centers_2d)), centers_2d])
-    bundle = create_fiber_bundle(12, x0s, x1s, diameters=0.10)
-    rng = np.random.default_rng(42)
-    pts = bundle.mesh.vertices + rng.normal(scale=0.012, size=bundle.mesh.vertices.shape)
-    fids = bundle.fiber_ids
-    diams = bundle.diameters
-    search_ratio = 1.45
-    adj_blk = 2
-
-    c_cells, c_active, c_count, c_exhausted = jax_hash_contact_batch(
-        points=pts,
-        point_fiber_ids=fids,
-        adjacency_block=adj_blk,
-        point_diameters=diams,
-        search2radius_ratio=search_ratio,
-    )
-    assert not bool(c_exhausted)
-    hash_pairs = {
-        (int(row[0]), int(row[1]))
-        for row in np.asarray(c_cells, dtype=np.int32)[np.asarray(c_active, dtype=bool)]
-    }
-    assert len(hash_pairs) == int(c_count) and len(hash_pairs) > 20
-
-    # Exact brute-force pair set
-    n_pts = pts.shape[0]
-    radii = 0.5 * diams
-    brute_pairs: set[tuple[int, int]] = set()
-    for i in range(n_pts):
-        for j in range(i + 1, n_pts):
-            if fids[i] == fids[j] and abs(j - i) <= adj_blk:
-                continue
-            dist = float(np.linalg.norm(pts[i] - pts[j]))
-            if dist <= search_ratio * (radii[i] + radii[j]):
-                brute_pairs.add((i, j))
-    assert hash_pairs == brute_pairs
-
-    # Verify ContactCapacityError when rigid_contact_max is intentionally tiny
-    _, _, cnt_small, exh_small = jax_hash_contact_batch(
-        points=pts,
-        point_fiber_ids=fids,
-        adjacency_block=adj_blk,
-        point_diameters=diams,
-        search2radius_ratio=search_ratio,
-        rigid_contact_max=2,
-    )
-    with pytest.raises(ContactCapacityError):
-        raise_if_jax_hash_contact_capacity_exhausted(2, cnt_small, exh_small)
-
-    # 3) End-to-end solve_fiber_contact_bvp: 3D crossed beams AND 3D pre-tensioned crossed trusses
-    crossed = create_crossed_fibers(
-        n_elements_per_fiber=8, length=1.6, diameter=0.12, gap=0.01, angle_deg=90.0
-    )
-    cmesh = crossed.mesh
-    bot_mask = crossed.bundle_ids == 0
-    top_mask = crossed.bundle_ids == 1
-    bot_ends = np.flatnonzero(bot_mask & (np.abs(cmesh.vertices[:, 0]) >= 0.8 - 1e-12))
-    top_ends = np.flatnonzero(top_mask & (np.abs(cmesh.vertices[:, 1]) >= 0.8 - 1e-12))
-
-    # 3a) Crossed 3D beams: top beam ends driven downward by -0.18 (> initial center-to-center 0.13)
-    beam_bcs = [
-        fx.DirichletBC(nodes=bot_ends, value=0.0),
-        fx.DirichletBC(nodes=top_ends, value=0.0, component=0),
-        fx.DirichletBC(nodes=top_ends, value=0.0, component=1),
-        fx.DirichletBC(nodes=top_ends, value=-0.18, component=2),
-        fx.DirichletBC(nodes=top_ends, value=0.0, component=3),
-        fx.DirichletBC(nodes=top_ends, value=0.0, component=4),
-        fx.DirichletBC(nodes=top_ends, value=0.0, component=5),
-    ]
-    beam_contact_phys = Beam3DPhysics(
-        E=2.0e4, nu=0.30, section=BeamSection.circular(0.12), formulation="corotational"
-    )
-    cfg_cnt = fx.SolverConfig(method="direct", nonlinear_max_iter=35, nonlinear_rtol=1e-8, nonlinear_atol=1e-9)
-    sols_bc, diag_bc = solve_fiber_contact_bvp(
-        cmesh,
-        beam_contact_phys,
-        point_diameters=crossed.diameters,
-        point_fiber_ids=crossed.fiber_ids,
-        dirichlet_bcs=beam_bcs,
-        load_scales=(0.5, 1.0),
-        contact_stiffness=2.5e3,
-        rigid_contact_max=24,
-        solver=cfg_cnt,
-    )
-    assert diag_bc["active_count"] >= 1
-    assert diag_bc["max_contact_force"] > 0.0
-    # Without contact min_gap would be ~ -0.17; contact keeps clearance bounded and deflects bottom beam downward
-    assert diag_bc["min_gap"] > -0.025
-    bot_mid_uz = float(np.min(np.asarray(sols_bc[-1].u)[bot_mask, 2]))
-    assert bot_mid_uz < -0.02
-
-    # 3b) Crossed 3D pre-tensioned trusses under transverse contact
-    truss_bcs = [
-        fx.DirichletBC(nodes=bot_ends, value=0.0),
-        fx.DirichletBC(nodes=top_ends, value=0.0, component=0),
-        fx.DirichletBC(nodes=top_ends, value=0.0, component=1),
-        fx.DirichletBC(nodes=top_ends, value=-0.18, component=2),
-    ]
-    truss_contact_phys = TrussPhysics(
-        E=2.0e4, A=math.pi * (0.06**2), dim=3, pre_strain=0.015, strain_measure="green_lagrange"
-    )
-    sols_tc, diag_tc = solve_fiber_contact_bvp(
-        cmesh,
-        truss_contact_phys,
-        point_diameters=crossed.diameters,
-        point_fiber_ids=crossed.fiber_ids,
-        dirichlet_bcs=truss_bcs,
-        load_scales=(0.5, 1.0),
-        contact_stiffness=1.5e3,
-        rigid_contact_max=24,
-        solver=cfg_cnt,
-    )
-    assert diag_tc["active_count"] >= 1
-    assert diag_tc["max_contact_force"] > 0.0
-    assert diag_tc["min_gap"] > -0.03
-    assert float(np.min(np.asarray(sols_tc[-1].u)[bot_mask, 2])) < -0.01

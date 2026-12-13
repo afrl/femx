@@ -1,39 +1,99 @@
-"""Comprehensive unit, analytical benchmark, AD, and contact tests for femx.fiber (M5)."""
+"""Comprehensive unit, analytical benchmark, AD, and Problem.update_bcs tests for 1D structural physics."""
 
 from __future__ import annotations
 
+import ast
+import importlib
 import math
+from pathlib import Path
+from typing import Sequence
 
 import jax
 import jax.numpy as jnp
 import numpy as np
 import pytest
-from scipy.spatial import cKDTree
 
 import femx as fx
 import femx.fem as fx_fem
-from femx.fiber import (
+from femx.physics import (
     Beam3DPhysics,
     BeamDof,
+    BeamFormulation,
     BeamSection,
-    ContactCapacityError,
-    FiberBundleMesh,
-    JaxHashContactContribution,
     TrussPhysics,
+    TrussStrainMeasure,
     beam_local_stiffness,
-    compute_dynamic_batch_params,
     compute_frozen_frame_triad,
-    create_crossed_fibers,
-    create_fiber_bundle,
-    create_straight_fiber,
-    evaluate_contact_law,
-    hex_pack,
-    jax_hash_contact_batch,
-    jax_hash_search,
-    pad_hash_cells,
-    raise_if_jax_hash_contact_capacity_exhausted,
-    solve_fiber_contact_bvp,
 )
+
+
+def _line_mesh(
+    n_elements: int,
+    x0: Sequence[float] | np.ndarray,
+    x1: Sequence[float] | np.ndarray,
+) -> fx.Mesh:
+    """Construct a straight 1D/2D/3D interval Mesh from x0 to x1 with n_elements cells."""
+    p0 = np.asarray(x0, dtype=np.float64)
+    p1 = np.asarray(x1, dtype=np.float64)
+    s = np.linspace(0.0, 1.0, int(n_elements) + 1, dtype=np.float64)[:, None]
+    vertices = (1.0 - s) * p0[None, :] + s * p1[None, :]
+    idx = np.arange(int(n_elements), dtype=np.int32)
+    cells = np.column_stack([idx, idx + 1])
+    return fx.Mesh(vertices=vertices, cells=cells, cell_type=fx.CellType.INTERVAL, degree=1)
+
+
+# ---------------------------------------------------------------------------
+# 0. Breakout Boundary & Core FEA Physics-Neutrality Invariants
+# ---------------------------------------------------------------------------
+
+
+def test_structural_physics_exports_and_fiber_subpackage_removed() -> None:
+    """Verify removed fiber subpackage is absent and general 1D structural symbols live in femx.physics & femx."""
+    with pytest.raises(ModuleNotFoundError):
+        importlib.import_module(".".join(("femx", "fiber")))
+
+    for sym in (
+        "TrussPhysics",
+        "TrussStrainMeasure",
+        "Beam3DPhysics",
+        "BeamDof",
+        "BeamFormulation",
+        "BeamSection",
+        "beam_local_stiffness",
+        "compute_frozen_frame_triad",
+    ):
+        assert sym in fx.__all__
+        assert hasattr(fx.physics, sym)
+        assert getattr(fx, sym) is getattr(fx.physics, sym)
+
+    # Confirm beam_local_stiffness is directly callable on scalar and batched inputs
+    K_s = beam_local_stiffness(200e3, 80e3, 0.1, 1e-3, 1e-3, 2e-3, 1.5)
+    assert K_s.shape == (12, 12)
+    assert TrussStrainMeasure is not None and BeamFormulation is not None
+
+    # Verify core FEA (src/femx/fem/*.py and src/femx/problem.py) has zero truss/beam references
+    pkg_root = Path(fx.__file__).resolve().parent
+    core_files = sorted((pkg_root / "fem").glob("*.py")) + [pkg_root / "problem.py"]
+    forbidden = {"truss", "beam", "TrussPhysics", "Beam3DPhysics", "BeamSection", "BeamDof"}
+    violations: list[str] = []
+    for path in core_files:
+        tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Import):
+                for alias in node.names:
+                    if any(part in forbidden for part in alias.name.split(".")):
+                        violations.append(f"{path.name}:{node.lineno} import {alias.name}")
+            elif isinstance(node, ast.ImportFrom):
+                if any(part in forbidden for part in (node.module or "").split(".")):
+                    violations.append(f"{path.name}:{node.lineno} from {node.module}")
+                for alias in node.names:
+                    if alias.name in forbidden:
+                        violations.append(f"{path.name}:{node.lineno} import {alias.name}")
+            elif isinstance(node, ast.Name) and node.id in forbidden:
+                violations.append(f"{path.name}:{node.lineno} Name {node.id}")
+            elif isinstance(node, ast.Attribute) and node.attr in forbidden:
+                violations.append(f"{path.name}:{node.lineno} Attribute .{node.attr}")
+    assert not violations, "Core FEA references truss/beam:\n" + "\n".join(violations)
 
 
 # ---------------------------------------------------------------------------
@@ -52,8 +112,7 @@ def test_truss_1d_2d_3d_axial_bar_all_strain_measures(
     L_tot = float(np.linalg.norm(x1 - x0))
     e_axis = (x1 - x0) / L_tot
 
-    fb = create_straight_fiber(n_el, x0, x1, diameter=0.2)
-    mesh = fb.mesh
+    mesh = _line_mesh(n_el, x0, x1)
     space = fx.FunctionSpace(mesh, n_components=dim)
     E_mod = 210.0e3
     A_sec = 0.05
@@ -147,8 +206,8 @@ def test_truss_two_bar_von_mises_snap_through_and_pre_strain() -> None:
         assert math.isclose(P_num, P_exact, rel_tol=1e-11, abs_tol=1e-11)
 
     # Verify nonzero pre_strain free contraction & heterogeneous per-element E.
-    fb_pre = create_straight_fiber(2, [0.0, 0.0, 0.0], [2.0, 0.0, 0.0])
-    sp_pre = fx.FunctionSpace(fb_pre.mesh, n_components=3)
+    m_pre = _line_mesh(2, [0.0, 0.0, 0.0], [2.0, 0.0, 0.0])
+    sp_pre = fx.FunctionSpace(m_pre, n_components=3)
     eps_pre = 0.015
     phys_pre = TrussPhysics(
         E=np.array([100.0e3, 200.0e3]),
@@ -168,7 +227,7 @@ def test_truss_two_bar_von_mises_snap_through_and_pre_strain() -> None:
     assert bool(sol_pre.solver_info.converged)
     # Zero axial force equilibrium requires eps + pre_strain == 0 -> u_x(x) = -eps_pre * x.
     np.testing.assert_allclose(
-        np.asarray(sol_pre.u[:, 0]), -eps_pre * fb_pre.mesh.vertices[:, 0], rtol=1e-10, atol=1e-12
+        np.asarray(sol_pre.u[:, 0]), -eps_pre * m_pre.vertices[:, 0], rtol=1e-10, atol=1e-12
     )
 
 
@@ -267,8 +326,7 @@ def test_beam_bhamidipati_small_load_and_quadrature_stiffness_cross_check() -> N
     sec = BeamSection.circular(d)
 
     n_el = 20
-    fb = create_straight_fiber(n_el, [0.0, 0.0, 0.0], [L, 0.0, 0.0], diameter=d)
-    mesh = fb.mesh
+    mesh = _line_mesh(n_el, [0.0, 0.0, 0.0], [L, 0.0, 0.0])
     space = fx.FunctionSpace(mesh, n_components=6)
 
     bcs_dir = [fx.DirichletBC.on_nodes([0], np.zeros(6))]
@@ -344,9 +402,7 @@ def test_beam_timoshenko_shear_deflection_exact() -> None:
     kappa = 5.0 / 6.0
     P_load = 120.0
 
-    # Test on an inclined 3D axis to exercise full 3D triad rotation as well.
-    fb = create_straight_fiber(8, [0.0, 0.0, 0.0], [L, 0.0, 0.0], diameter=0.5)
-    mesh = fb.mesh
+    mesh = _line_mesh(8, [0.0, 0.0, 0.0], [L, 0.0, 0.0])
     space = fx.FunctionSpace(mesh, n_components=6)
     phys_timo = Beam3DPhysics(
         E=E, G=G, section=sec, kappa_shear=kappa, formulation="linear"
@@ -419,12 +475,10 @@ def test_beam_corotational_symmetry_fd_and_large_rotation_elastica_rollup() -> N
     L = 10.0
     n_el = 20
     theta_target = 0.75 * math.pi  # 135 degrees (> 90 deg!)
-    # Positive moment about -y (i.e. M_y = -E * Iy * theta / L) curls the cantilever upward (+z)
-    # with tip slope theta_y = -theta_target: x_tip = (L/theta)*sin(theta), z_tip = (L/theta)*(1 - cos(theta)).
     M_tip = -E * sec.Iy * theta_target / L
 
-    fb = create_straight_fiber(n_el, [0.0, 0.0, 0.0], [L, 0.0, 0.0], diameter=0.2)
-    space = fx.FunctionSpace(fb.mesh, n_components=6)
+    mesh = _line_mesh(n_el, [0.0, 0.0, 0.0], [L, 0.0, 0.0])
+    space = fx.FunctionSpace(mesh, n_components=6)
     prob = fx.Problem(
         space,
         phys,
@@ -470,412 +524,14 @@ def test_beam_corotational_symmetry_fd_and_large_rotation_elastica_rollup() -> N
     assert abs(z_tip_def - z_exact) / z_exact < 1e-2
 
 
-# ---------------------------------------------------------------------------
-# 3. Spatial-Hash Contact, Generators, Crossed Truss/Beam BVPs, & Contribution AD
-# ---------------------------------------------------------------------------
-
-
-def test_generators_and_hex_pack() -> None:
-    """Verify hex_pack lattice geometry and multi-fiber bundle / crossed-fiber generators."""
-    pitch = 0.25
-    pts_7 = hex_pack(pitch, pitch)
-    pts_19 = hex_pack(2.0 * pitch, pitch)
-    pts_layers = hex_pack([2, 3, 2], pitch, center=(1.0, -2.0), rotation=0.3)
-
-    assert pts_7.shape == (7, 2)
-    assert pts_19.shape == (19, 2)
-    assert pts_layers.shape == (7, 2)
-
-    # Nearest-neighbor distance in hex_pack equals pitch to machine precision.
-    tree = cKDTree(pts_19)
-    dists, _ = tree.query(pts_19, k=2)
-    np.testing.assert_allclose(dists[:, 1], pitch, rtol=1e-12, atol=1e-12)
-
-    crossed = create_crossed_fibers(n_elements_per_fiber=8, length=2.0, diameter=0.1, gap=0.03)
-    assert isinstance(crossed, FiberBundleMesh)
-    assert crossed.n_fibers == 2
-    assert crossed.n_bundles == 2
-    assert crossed.mesh.n_cells == 16
-    assert crossed.mesh.n_vertices == 18
-
-
-def test_jax_hash_contact_batch_matches_kdtree_and_enforces_capacity() -> None:
-    """Verify 100% pair-set agreement against scipy.spatial.cKDTree, adjacency_block, & capacity errors."""
-    rng = np.random.default_rng(2026)
-    n_fibers = 12
-    nodes_per_fiber = 35
-    N = n_fibers * nodes_per_fiber
-
-    points = rng.uniform(-1.5, 1.5, size=(N, 3))
-    fiber_ids = np.repeat(np.arange(n_fibers, dtype=np.int32), nodes_per_fiber)
-    diameters = rng.uniform(0.15, 0.35, size=(N,))
-    radii = 0.5 * diameters
-    search_ratio = 1.35
-    adj_block = 3
-
-    # Exact reference pair set via scipy.spatial.cKDTree + exact pairwise radius & adjacency filter.
-    max_r_query = search_ratio * 2.0 * float(np.max(radii))
-    tree = cKDTree(points)
-    cand_pairs = tree.query_pairs(max_r_query, output_type="ndarray")
-    ref_pairs: set[tuple[int, int]] = set()
-    for i_raw, j_raw in cand_pairs:
-        i, j = (int(i_raw), int(j_raw)) if i_raw < j_raw else (int(j_raw), int(i_raw))
-        if fiber_ids[i] == fiber_ids[j] and abs(j - i) <= adj_block:
-            continue
-        d2 = float(np.sum((points[i] - points[j]) ** 2))
-        thresh = search_ratio * (radii[i] + radii[j])
-        if d2 <= thresh * thresh:
-            ref_pairs.add((i, j))
-    assert len(ref_pairs) > 50
-
-    # 1. Default auto-capacity + dynamic batching (also testing alias jax_hash_search).
-    cells_auto, active_auto, count_auto, exhausted_auto = jax_hash_search(
-        points=points,
-        point_fiber_ids=fiber_ids,
-        adjacency_block=adj_block,
-        point_diameters=diameters,
-        search2radius_ratio=search_ratio,
-    )
-    assert not bool(exhausted_auto)
-    assert int(count_auto) == len(ref_pairs)
-    hash_pairs_auto = {tuple(map(int, row)) for row in np.asarray(cells_auto[active_auto])}
-    assert hash_pairs_auto == ref_pairs
-
-    # 2. Forced small multi-batch scan (n_batch=64 -> 7 batches) must match 100%.
-    cells_bat, active_bat, count_bat, exhausted_bat = jax_hash_contact_batch(
-        points=points,
-        point_fiber_ids=fiber_ids,
-        adjacency_block=adj_block,
-        point_diameters=diameters,
-        search2radius_ratio=search_ratio,
-        n_batch=64,
-    )
-    assert not bool(exhausted_bat)
-    assert int(count_bat) == len(ref_pairs)
-    hash_pairs_bat = {tuple(map(int, row)) for row in np.asarray(cells_bat[active_bat])}
-    assert hash_pairs_bat == ref_pairs
-
-    # Verify no self-fiber excluded neighbor slipped through.
-    for i, j in hash_pairs_bat:
-        assert not (fiber_ids[i] == fiber_ids[j] and abs(j - i) <= adj_block)
-
-    # 3. Verify ContactCapacityError when rigid_contact_max is too small.
-    _, _, count_small, exhausted_small = jax_hash_contact_batch(
-        points=points,
-        point_fiber_ids=fiber_ids,
-        adjacency_block=adj_block,
-        point_diameters=diameters,
-        search2radius_ratio=search_ratio,
-        rigid_contact_max=5,
-    )
-    assert bool(exhausted_small)
-    with pytest.raises(ContactCapacityError, match="rigid_contact_max=5"):
-        raise_if_jax_hash_contact_capacity_exhausted(5, count_small, exhausted_small)
-
-    # 4. Verify dynamic batch sizing scales cleanly on 6 GiB GPUs.
-    n_b, num_b, hw = compute_dynamic_batch_params(100_000, 32, safe_vram_fraction=0.6)
-    assert n_b > 0 and num_b >= 1 and n_b * num_b >= 100_000
-    assert hw["hardware_concurrency"] > 0
-
-    dom_min, Nx, Ny, Nz, tot_c, c_max = pad_hash_cells(points, max_r_query)
-    assert tot_c == Nx * Ny * Nz and c_max >= 8 and dom_min.shape == (3,)
-
-
-@pytest.mark.parametrize(
-    "law", ["linear", "piecewise_quadratic", "exponential", "smooth_penalty"]
-)
-def test_contact_laws_smoothness_and_monotone_repulsion(law: str) -> None:
-    """Verify all 4 gap-parameterized contact laws vanish outside halo and have exact AD tangents."""
-    d_contact = 0.1
-    k0 = 2500.0
-    halo_ratio = 0.05
-    g_h = halo_ratio * d_contact
-
-    gaps_far = np.array([g_h + 1e-5, 0.05, 0.2])
-    e_far, f_far, k_far = evaluate_contact_law(
-        gaps_far, d_contact, k0, law=law, halo_ratio=halo_ratio  # type: ignore[arg-type]
-    )
-    np.testing.assert_allclose(np.asarray(e_far), 0.0, atol=1e-15)
-    np.testing.assert_allclose(np.asarray(f_far), 0.0, atol=1e-15)
-    np.testing.assert_allclose(np.asarray(k_far), 0.0, atol=1e-15)
-
-    gaps_pen = np.array([0.5 * g_h, 0.0, -0.01, -0.02])
-    e_pen, f_pen, k_pen = evaluate_contact_law(
-        gaps_pen, d_contact, k0, law=law, halo_ratio=halo_ratio  # type: ignore[arg-type]
-    )
-    assert np.all(np.asarray(e_pen) > 0.0)
-    assert np.all(np.diff(np.asarray(f_pen)) > 0.0)  # strictly increasing repulsion with penetration
-    assert np.all(np.asarray(k_pen) > 0.0)
-
-
-def test_crossed_3d_trusses_contact_prevents_interpenetration() -> None:
-    """End-to-end solve_fiber_contact_bvp on crossed 3D pre-tensioned trusses."""
-    n_el = 8
-    diam = 0.12
-    init_gap = 0.01
-    crossed = create_crossed_fibers(
-        n_elements_per_fiber=n_el, length=1.6, diameter=diam, gap=init_gap
-    )
-    mesh = crossed.mesh
-
-    # Pre-tensioned 3D trusses possess positive geometric transverse stiffness;
-    # push top fiber ends downward by delta_z = -0.18 (> diameter + gap = 0.13) to drive contact!
-    phys = TrussPhysics(E=5.0e4, A=0.02, dim=3, pre_strain=0.015, strain_measure="engineering")
-
-    bot_ends = [0, n_el]
-    top_ends = [n_el + 1, 2 * n_el + 1]
-    push_z = -0.18
-
-    bcs = [
-        fx.DirichletBC.on_nodes(bot_ends, [0.0, 0.0, 0.0]),
-        fx.DirichletBC.on_nodes(top_ends, [0.0, 0.0, push_z]),
-    ]
-
-    # Without contact: top fiber passes straight through bottom fiber (bottom stays at z = -0.065,
-    # top moves to -0.065 + 0.13 - 0.18 = -0.115 -> center-to-center swap / severe interpenetration!).
-    sp_nc = fx.FunctionSpace(mesh, n_components=3)
-    sol_nc = fx.Problem(sp_nc, phys, dirichlet_bcs=bcs).solve()
-    bot_mid_nc = float(sol_nc.u[n_el // 2, 2])
-    assert abs(bot_mid_nc) < 1e-12  # zero interaction without contact
-
-    # With JaxHash contact: top fiber pushes bottom fiber downward and resists interpenetration.
-    sols, diag = solve_fiber_contact_bvp(
-        mesh,
-        phys,
-        point_diameters=crossed.diameters,
-        point_fiber_ids=crossed.fiber_ids,
-        dirichlet_bcs=bcs,
-        load_scales=(1.0,),
-        contact_stiffness=8.0e3,
-        search_ratio=2.0,
-        contact_law="smooth_penalty",
-    )
-    sol_c = sols[-1]
-    assert bool(sol_c.solver_info.converged)
-    assert diag["active_count"] >= 1
-    assert diag["max_contact_force"] > 0.0
-
-    bot_mid_z_disp = float(sol_c.u[n_el // 2, 2])
-    assert bot_mid_z_disp < -0.02  # bottom fiber deflected downward by contact force
-    assert diag["min_gap"] > -0.25 * diam  # interpenetration strongly resisted
-
-
-def test_crossed_3d_beams_contact_bvp_and_differentiable_solve_contributions() -> None:
-    """End-to-end 3D corotational beam contact BVP + IFT AD wrt contact_stiffness."""
-    n_el = 4
-    diam = 0.12
-    init_gap = 0.015
-    crossed = create_crossed_fibers(
-        n_elements_per_fiber=n_el, length=1.6, diameter=diam, gap=init_gap
-    )
-    mesh = crossed.mesh
-    sec = BeamSection.circular(diam)
-    phys = Beam3DPhysics(E=2.0e5, nu=0.3, section=sec, formulation="corotational")
-
-    bot_ends = [0, n_el]
-    top_ends = [n_el + 1, 2 * n_el + 1]
-    top_mid = (n_el + 1) + (n_el // 2)
-
-    # Clamp ends of both beams and apply downward point load at top beam midpoint across 2 steps.
-    bcs_dir = [fx.DirichletBC.on_nodes(bot_ends + top_ends, np.zeros(6))]
-    bcs_neu = [fx.NeumannBC.nodal(nodes=[top_mid], value=-35.0, component=int(BeamDof.U_Z))]
-
-    # Uncoupled reference solve (no contact): bottom beam stays completely undeformed.
-    sp = fx.FunctionSpace(mesh, n_components=6)
-    sol_no_contact = fx.Problem(sp, phys, dirichlet_bcs=bcs_dir, neumann_bcs=bcs_neu).solve()
-    assert abs(float(sol_no_contact.u[n_el // 2, BeamDof.U_Z])) < 1e-13
-    gap_no_contact = (
-        (float(mesh.vertices[top_mid, 2]) + float(sol_no_contact.u[top_mid, BeamDof.U_Z]))
-        - float(mesh.vertices[n_el // 2, 2])
-        - diam
-    )
-    assert gap_no_contact < -0.05  # penetrates deeply without contact
-
-    # Coupled multi-step solve with candidate refresh & rebuild_sparsity().
-    sols, diag = solve_fiber_contact_bvp(
-        mesh,
-        phys,
-        point_diameters=crossed.diameters,
-        point_fiber_ids=crossed.fiber_ids,
-        dirichlet_bcs=bcs_dir,
-        neumann_bcs=bcs_neu,
-        load_scales=(0.5, 1.0),
-        contact_stiffness=2.0e4,
-        search_ratio=2.0,
-        contact_law="piecewise_quadratic",
-    )
-    sol_c = sols[-1]
-    assert bool(sol_c.solver_info.converged)
-    assert diag["active_count"] >= 1
-    assert diag["max_contact_force"] > 1.0
-    assert float(sol_c.u[n_el // 2, BeamDof.U_Z]) < -0.01  # load transferred to bottom beam
-    assert diag["min_gap"] > gap_no_contact + 0.04  # interpenetration prevented
-
-    # Verify Problem.differentiable_solve(wrt="contributions") IFT sensitivity vs central FD!
-    prob: fx.Problem = diag["problem"]
-    diff_solve = prob.differentiable_solve(
-        fx.SolverConfig(
-            method="direct",
-            nonlinear_max_iter=35,
-            nonlinear_rtol=1e-11,
-            nonlinear_atol=1e-11,
-        ),
-        wrt="contributions",
-    )
-
-    def _loss(k_val: jax.Array) -> jax.Array:
-        u_star = diff_solve(({"contact_stiffness": k_val},))
-        u_nodes = u_star.reshape(mesh.n_vertices, 6)
-        # Measure gap-closing displacement difference at crossing midpoints.
-        return u_nodes[top_mid, 2] - u_nodes[n_el // 2, 2]
-
-    k_base = jnp.asarray(2.0e4, dtype=jnp.float64)
-    grad_ad = float(jax.grad(_loss)(k_base))
-    dk = 20.0
-    grad_fd = float(_loss(k_base + dk) - _loss(k_base - dk)) / (2.0 * dk)
-    assert grad_ad > 0.0  # stiffer contact increases separation z_top - z_bot!
-    assert abs(grad_ad - grad_fd) / max(abs(grad_fd), 1e-12) < 1e-4
-
-
-# ---------------------------------------------------------------------------
-# 4. Stage 3 Regression Tests: dummy_pair Cache Invalidation & Arbitrary n_quad
-# ---------------------------------------------------------------------------
-
-
-def _make_dummy_pair_transition_mesh() -> tuple[fx.Mesh, np.ndarray, np.ndarray]:
-    """Build a 2-fiber 3D mesh where vertices 0 and 1 are the crossing midpoints (dummy_pair=[0, 1])."""
-    # Vertex 0 is midpoint of Fiber 0 (along X at z=0); Vertex 1 is midpoint of Fiber 1 (along Y at z=0.24).
-    verts = np.array(
-        [
-            [0.0, 0.0, 0.0],     # node 0: Fiber 0 midpoint
-            [0.0, 0.0, 0.24],    # node 1: Fiber 1 midpoint (dummy_pair = [0, 1])
-            [-0.8, 0.0, 0.0],    # node 2: Fiber 0 left end
-            [0.8, 0.0, 0.0],     # node 3: Fiber 0 right end
-            [0.0, -0.8, 0.24],   # node 4: Fiber 1 front end
-            [0.0, 0.8, 0.24],    # node 5: Fiber 1 back end
-        ],
-        dtype=np.float64,
-    )
-    cells = np.array([[2, 0], [0, 3], [4, 1], [1, 5]], dtype=np.int32)
-    fiber_ids = np.array([0, 1, 0, 0, 1, 1], dtype=np.int32)
-    diameters = np.full(6, 0.12, dtype=np.float64)
-    mesh = fx.Mesh(vertices=verts, cells=cells, cell_type=fx.CellType.INTERVAL)
-    return mesh, fiber_ids, diameters
-
-
-def test_contact_dummy_pair_inactive_to_active_transition_equilibrium() -> None:
-    """Regression test: dummy_pair=[0, 1] starting inactive at step 0 and activating at step 1."""
-    mesh, fiber_ids, diameters = _make_dummy_pair_transition_mesh()
-    phys = TrussPhysics(E=2.0e4, A=0.02, dim=3, pre_strain=0.02, strain_measure="engineering")
-
-    bcs_dir = [fx.DirichletBC.on_nodes([2, 3, 4, 5], [0.0, 0.0, 0.0])]
-    bcs_neu = [fx.NeumannBC.nodal(nodes=[1], value=-8.0, component=2)]
-
-    # search_ratio=1.5 -> search radius = 0.18 < 0.24 initial distance, so step 0 has 0 candidates
-    # and all 16 padded rows equal dummy_pair=[0, 1] with active_mask=False.
-    # Step 0 deflects node 1 into the search halo; step 1 flips slot 0 active_mask False -> True
-    # while _elem_dofs_np remains identical!
-    sols, diag = solve_fiber_contact_bvp(
-        mesh,
-        phys,
-        point_diameters=diameters,
-        point_fiber_ids=fiber_ids,
-        dirichlet_bcs=bcs_dir,
-        neumann_bcs=bcs_neu,
-        load_scales=(0.35, 1.0),
-        contact_stiffness=1.0e4,
-        search_ratio=1.5,
-        contact_law="smooth_penalty",
-        solver=fx.SolverConfig(nonlinear_max_iter=35, nonlinear_rtol=1e-10, nonlinear_atol=1e-10),
-    )
-    assert diag["step_active_counts"][0] == 0
-    assert diag["step_active_counts"][1] == 1
-    assert diag["max_contact_force"] > 1.0
-
-    sol_final = sols[-1]
-    assert bool(sol_final.solver_info.converged)
-    # Bottom fiber midpoint (node 0) MUST deflect downward under contact load transfer.
-    assert float(sol_final.u[0, 2]) < -0.01
-
-    prob: fx.Problem = diag["problem"]
-    contact: JaxHashContactContribution = diag["contact"]
-    r_full = fx_fem.assemble_residual(
-        prob.space,
-        phys,
-        sol_final.u_flat,
-        sol_final.params,
-        external_load=prob.external_load,
-        contributions=[contact],
-        contrib_params=sol_final.contrib_params,
-    )
-    r_free = jnp.where(prob.compiled_dirichlet.constrained_mask, 0.0, r_full)
-    assert float(jnp.linalg.norm(r_free)) < 1e-8
-
-
-@pytest.mark.parametrize("operator", ["csr", "matrix_free"])
-def test_contact_one_arg_refresh_candidates_invalidates_problem_caches(operator: str) -> None:
-    """Regression test: 1-arg contact.refresh_candidates(u_flat) invalidates Problem JIT caches."""
-    mesh, fiber_ids, diameters = _make_dummy_pair_transition_mesh()
-    phys = TrussPhysics(E=2.0e4, A=0.02, dim=3, pre_strain=0.02, strain_measure="engineering")
-    space = fx.FunctionSpace(mesh, n_components=3)
-
-    contact = JaxHashContactContribution(
-        vertices=mesh.vertices,
-        n_components=3,
-        point_diameters=diameters,
-        point_fiber_ids=fiber_ids,
-        contact_stiffness=1.0e4,
-        search_ratio=1.5,
-        contact_law="smooth_penalty",
-    )
-    assert contact.candidate_count == 0
-    tok_init = contact.cache_token
-
-    bcs_dir = [fx.DirichletBC.on_nodes([2, 3, 4, 5], [0.0, 0.0, 0.0])]
-    bcs_neu = [fx.NeumannBC.nodal(nodes=[1], value=-8.0, component=2)]
-    prob = fx.Problem(
-        space, phys, dirichlet_bcs=bcs_dir, neumann_bcs=bcs_neu, contributions=[contact]
-    )
-    cfg = fx.SolverConfig(
-        operator=operator,  # type: ignore[arg-type]
-        nonlinear_max_iter=35,
-        nonlinear_rtol=1e-10,
-        nonlinear_atol=1e-10,
-    )
-
-    sol0 = prob.solve(cfg, load_scale=0.35)
-    assert bool(sol0.solver_info.converged)
-
-    # 1-argument refresh_candidates WITHOUT passing problem=prob!
-    contact.refresh_candidates(sol0.u_flat)
-    assert contact.cache_token == tok_init + 1
-    assert contact.candidate_count == 1
-
-    sol1 = prob.solve(cfg, u0=sol0.u_flat, load_scale=1.0)
-    assert bool(sol1.solver_info.converged)
-    assert float(sol1.u[0, 2]) < -0.01
-
-    r_full = fx_fem.assemble_residual(
-        space,
-        phys,
-        sol1.u_flat,
-        sol1.params,
-        external_load=prob.external_load,
-        contributions=[contact],
-        contrib_params=sol1.contrib_params,
-    )
-    r_free = jnp.where(prob.compiled_dirichlet.constrained_mask, 0.0, r_full)
-    assert float(jnp.linalg.norm(r_free)) < 1e-8
-
-
 @pytest.mark.parametrize("quad_deg,expected_q", [(1, 1), (4, 3)])
 def test_truss_and_beam_compute_derived_arbitrary_quadrature_degrees(
     quad_deg: int, expected_q: int
 ) -> None:
     """Regression test: Solution.compute_derived works for Q=1 (deg 1) and Q=3 (deg 4)."""
     # 1. TrussPhysics with non-default quadrature_degree
-    fb_t = create_straight_fiber(4, [0.0, 0.0], [2.0, 0.0], diameter=0.1)
-    sp_t = fx.FunctionSpace(fb_t.mesh, n_components=2, quadrature_degree=quad_deg)
+    m_t = _line_mesh(4, [0.0, 0.0], [2.0, 0.0])
+    sp_t = fx.FunctionSpace(m_t, n_components=2, quadrature_degree=quad_deg)
     assert sp_t.geometry.x_q.shape == (4, expected_q, 2)
 
     phys_t = TrussPhysics(E=1.0e5, A=0.05, dim=2, strain_measure="linear")
@@ -898,8 +554,8 @@ def test_truss_and_beam_compute_derived_arbitrary_quadrature_degrees(
     L = 4.0
     P_y = 10.0
     sec = BeamSection.circular(0.2)
-    fb_b = create_straight_fiber(4, [0.0, 0.0, 0.0], [L, 0.0, 0.0], diameter=0.2)
-    sp_b = fx.FunctionSpace(fb_b.mesh, n_components=6, quadrature_degree=quad_deg)
+    m_b = _line_mesh(4, [0.0, 0.0, 0.0], [L, 0.0, 0.0])
+    sp_b = fx.FunctionSpace(m_b, n_components=6, quadrature_degree=quad_deg)
     assert sp_b.geometry.x_q.shape == (4, expected_q, 3)
 
     phys_b = Beam3DPhysics(E=2.0e5, nu=0.3, section=sec, formulation="linear")
@@ -919,9 +575,122 @@ def test_truss_and_beam_compute_derived_arbitrary_quadrature_degrees(
         assert fo.nodal_values("lumped_l2").shape == (5,)
         assert fo.nodal_values("consistent_l2").shape == (5,)
 
-    # Exact linear bending moment M_z(x) = -P_y * (L - x) (or |M_z| = P_y * (L - x)): check cell midpoints!
-    x_mids = 0.5 * (fb_b.mesh.vertices[:-1, 0] + fb_b.mesh.vertices[1:, 0])
+    x_mids = 0.5 * (m_b.vertices[:-1, 0] + m_b.vertices[1:, 0])
     mz_cells = np.abs(np.asarray(derived_b["bending_moment_z"].cell_values))
     np.testing.assert_allclose(mz_cells, P_y * (L - x_mids), rtol=1e-10, atol=1e-10)
     np.testing.assert_allclose(np.asarray(derived_b["torsion_moment"].cell_values), 3.0, rtol=1e-10)
 
+
+# ---------------------------------------------------------------------------
+# 3. Problem.update_bcs: Nonlinear JIT Cache Reuse, Linear Eviction, & Constraints
+# ---------------------------------------------------------------------------
+
+
+def test_problem_update_bcs_nonlinear_retains_fused_jit_and_matches_fresh_problem() -> None:
+    """Verify Problem.update_bcs matches fresh Problem solves across nonlinear BC schedules with O(1) XLA compilation."""
+    L = 5.0
+    n_el = 8
+    mesh = _line_mesh(n_el, [0.0, 0.0, 0.0], [L, 0.0, 0.0])
+    space = fx.FunctionSpace(mesh, n_components=6)
+    sec = BeamSection.circular(0.2)
+    phys = Beam3DPhysics(E=1.5e5, nu=0.3, section=sec, formulation="corotational")
+    cfg = fx.SolverConfig(
+        method="direct",
+        nonlinear_max_iter=30,
+        nonlinear_rtol=1e-12,
+        nonlinear_atol=1e-13,
+    )
+
+    # Step 0: homogeneous clamp at node 0 + tip shear load
+    dir_0 = [fx.DirichletBC.on_nodes([0], np.zeros(6))]
+    neu_0 = [fx.NeumannBC.nodal(nodes=[n_el], value=12.0, component=int(BeamDof.U_Y))]
+    prob = fx.Problem(space, phys, dirichlet_bcs=dir_0, neumann_bcs=neu_0)
+    sol_0 = prob.solve(cfg)
+
+    nl_keys = [k for k in prob._jit_cache if isinstance(k, tuple) and k and k[0] == "nl_std_fused"]
+    assert len(nl_keys) == 1
+    fused_fn_0 = prob._jit_cache[nl_keys[0]]
+
+    # Step 1: inhomogeneous Dirichlet rotation + updated Neumann load + explicit empty constraints=()
+    dir_1 = [
+        fx.DirichletBC.on_nodes([0], np.zeros(6)),
+        fx.DirichletBC.on_nodes([n_el], 0.35, component=int(BeamDof.THETA_Z)),
+    ]
+    neu_1 = [fx.NeumannBC.nodal(nodes=[n_el], value=24.0, component=int(BeamDof.U_Y))]
+    prob.update_bcs(dirichlet_bcs=dir_1, neumann_bcs=neu_1, constraints=())
+    assert prob._jit_cache[nl_keys[0]] is fused_fn_0  # _fused_nl preserved without recompilation!
+
+    sol_1 = prob.solve(cfg, u0=sol_0.u_flat)
+    sol_1_ref = fx.Problem(space, phys, dirichlet_bcs=dir_1, neumann_bcs=neu_1).solve(
+        cfg, u0=sol_0.u_flat
+    )
+    np.testing.assert_allclose(np.asarray(sol_1.u_flat), np.asarray(sol_1_ref.u_flat), rtol=1e-11, atol=1e-12)
+
+    # Step 2: RELAX-style step removing Neumann loads (neumann_bcs=()) and adding body_force
+    dir_2 = [
+        fx.DirichletBC.on_nodes([0], np.zeros(6)),
+        fx.DirichletBC.on_nodes([n_el], [0.0, 0.25, -0.10, 0.0, 0.0, 0.20]),
+    ]
+    bf_2 = np.array([0.0, -0.5, 0.2, 0.0, 0.0, 0.0], dtype=np.float64)
+    prob.update_bcs(dirichlet_bcs=dir_2, neumann_bcs=(), body_force=bf_2)
+    assert prob._jit_cache[nl_keys[0]] is fused_fn_0
+
+    sol_2 = prob.solve(cfg, u0=sol_1.u_flat)
+    sol_2_ref = fx.Problem(space, phys, dirichlet_bcs=dir_2, neumann_bcs=(), body_force=bf_2).solve(
+        cfg, u0=sol_1.u_flat
+    )
+    np.testing.assert_allclose(np.asarray(sol_2.u_flat), np.asarray(sol_2_ref.u_flat), rtol=1e-11, atol=1e-12)
+
+
+def test_problem_update_bcs_linear_operator_cache_learned_quad_and_constraints() -> None:
+    """Verify Problem.update_bcs handles linear zero<->nonzero Dirichlet flips, learned quadrature, and constraints."""
+    mesh = fx.unit_square_quad(3, 3)
+    lq = fx.MockLearnedQuadrature(cell_type=fx.CellType.QUAD, degree=2)
+    space = fx.FunctionSpace(mesh, n_components=1, quadrature=lq)
+    phys = fx.HeatDiffusion(conductivity=2.0, dim=2)
+    cfg = fx.SolverConfig(method="cg", preconditioner="jacobi", rtol=1e-12, atol=1e-14)
+
+    # 1. Start with purely homogeneous Dirichlet BCs (_has_nonzero_dirichlet == False) + reuse_operator=True
+    bcs_hom = [fx.DirichletBC.from_predicate(mesh, lambda x: x[:, 0] <= 1e-12, value=0.0)]
+    nbc_a = [fx.NeumannBC.on_boundary(mesh, lambda x: x[:, 0] >= 1.0 - 1e-12, value=5.0)]
+    prob = fx.Problem(space, phys, dirichlet_bcs=bcs_hom, neumann_bcs=nbc_a, body_force=1.5)
+    assert prob._has_nonzero_dirichlet is False
+
+    sol_a = prob.solve(cfg, reuse_operator=True)
+    assert len(prob._operator_cache) == 1
+
+    # 2. Flip to inhomogeneous Dirichlet BCs (_has_nonzero_dirichlet False -> True) and update Neumann/body_force
+    bcs_inhom = [
+        fx.DirichletBC.from_predicate(mesh, lambda x: x[:, 0] <= 1e-12, value=3.0),
+        fx.DirichletBC.from_predicate(mesh, lambda x: x[:, 0] >= 1.0 - 1e-12, value=11.0),
+    ]
+    nbc_b = [fx.NeumannBC.on_boundary(mesh, lambda x: x[:, 1] >= 1.0 - 1e-12, value=2.5)]
+    prob.update_bcs(dirichlet_bcs=bcs_inhom, neumann_bcs=nbc_b, body_force=4.0)
+    assert prob._has_nonzero_dirichlet is True
+    assert len(prob._operator_cache) == 0
+    assert not any(isinstance(k, tuple) and k and str(k[0]).startswith("lin_") for k in prob._jit_cache)
+
+    qp = lq.default_params()
+    sol_b = prob.solve(cfg, reuse_operator=True, quad_params=qp)
+    sol_b_ref = fx.Problem(
+        space, phys, dirichlet_bcs=bcs_inhom, neumann_bcs=nbc_b, body_force=4.0
+    ).solve(cfg, quad_params=qp)
+    np.testing.assert_allclose(np.asarray(sol_b.u_flat), np.asarray(sol_b_ref.u_flat), rtol=1e-11, atol=1e-12)
+
+    # 3. Activate PeriodicBC via constraints=[pbc], then clear constraints=()
+    pbc = fx.PeriodicBC.from_matching_boundaries(
+        mesh,
+        master_predicate=lambda x: x[:, 1] <= 1e-12,
+        slave_predicate=lambda x: x[:, 1] >= 1.0 - 1e-12,
+        shift=[0.0, 1.0],
+        offset=0.0,
+    )
+    prob.update_bcs(neumann_bcs=(), body_force=None, constraints=[pbc])
+    assert prob.constraint_system is not None
+    sol_pbc = prob.solve(fx.SolverConfig(method="direct"))
+    assert sol_pbc.l2_error(lambda x: 3.0 + 8.0 * x[:, 0]) < 1e-11
+
+    prob.update_bcs(constraints=())
+    assert prob.constraint_system is None
+    sol_unconstrained = prob.solve(fx.SolverConfig(method="direct"))
+    assert sol_unconstrained.l2_error(lambda x: 3.0 + 8.0 * x[:, 0]) < 1e-11

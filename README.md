@@ -15,23 +15,22 @@
   - Differentiable spatial fields (`evaluate_spatial_field`), SIMP topology density (`simp_penalized_modulus`), Halpin–Tsai steered-fiber micromechanics (`halpin_tsai_orthotropic`), and compositional `HeterogeneousPhysics` + multi-subdomain `RegionPhysics`.
   - Pure-JAX neural & analytical learned trial bases (`BubbleMLPBasis`, `PartitionOfUnityMLPBasis`, `CustomTrialBasis`, `MockLearnedBasis`) with Petrov–Galerkin test spaces (`HierarchicalTestBasis`), batched Schur static condensation, and $C^2$ Hessian validation (`validate_learned_basis`).
   - Machine-learned constitutive models (`MLConstitutiveModel`, `init_strain_energy_mlp`, `MockMLConstitutiveModel`) and physics-informed / surrogate solver initializers (`MLSolverInitializer`, `MockMLSolverInitializer`).
-- **Composite Plasticity, Continuum Damage, Cohesive Zones, & Fiber Mechanics**:
+- **Composite Plasticity, Continuum Damage, Cohesive Zones, & 1D Structural Mechanics**:
   - Unidirectional PMC plasticity (`SunChenCompositePlasticity`), tension–compression asymmetric `TsaiWuPlasticity`, Hill 1948 `OrthotropicPlasticity`, Chennie's event-resolved epoxy continuum damage (`ChennieMatrixDamage`), intralaminar Hashin/MLT ply damage (`CompositeContinuumDamage`), and Simo–Ju `IsotropicContinuumDamage`.
   - 2D/3D zero-thickness cohesive zone interface elements (`CohesiveInterface`, `insert_cohesive_interface`) with `BilinearCohesiveLaw` (Benzeggagh–Kenane mixed-mode), `ExponentialCohesiveLaw`, `TrapezoidalCohesiveLaw`, and `MLTractionSeparationLaw` / `MockMLTractionSeparationLaw`.
-  - Embedded 1D/2D/3D nonlinear trusses (`TrussPhysics`), 3D linear/Bhamidipati/variational-corotational beams (`Beam3DPhysics`, `BeamSection`, `BeamDof`), tow/hex-packing generators, and pure-JAX GPU/CPU spatial-hash contact (`jax_hash_contact_batch`, `JaxHashContactContribution`, `solve_fiber_contact_bvp`).
+  - Embedded 1D/2D/3D nonlinear structural trusses (`TrussPhysics`, `TrussStrainMeasure`) and 3D linear, Bhamidipati frozen-frame, and variational geodesic corotational structural beams (`Beam3DPhysics`, `BeamSection`, `BeamDof`, `BeamFormulation`) in `femx.physics` (with textile/tow mechanics and filament contact layered in the companion `texmechx` package).
 
 ## Package Structure
 
 ```text
 src/femx/
-├── reference/   # CellType, ReferenceElement (deg 1 & 2), QuadratureRule, TrialBasis & Learned Bases
+├── reference/   # CellType, ReferenceElement (deg 1 & 2), QuadratureRule, LearnedQuadrature, TrialBasis & Learned Bases
 ├── mesh/        # Mesh, region/boundary tags, refinement, degree elevation, generators, Gmsh/Exodus/VTU I/O
 ├── fem/         # Manifold ElementGeometry, FunctionSpace, ElementContribution, BCs/Constraints, Assembly, FieldOutput
-├── physics/     # PhysicsModel, Elasticity, Heat, HeterogeneousPhysics, Composite Plasticity, Continuum Damage
+├── physics/     # PhysicsModel, Elasticity, Heat, TrussPhysics, Beam3DPhysics, Heterogeneous, Plasticity, & Damage
 ├── ml/          # MLConstitutiveModel, MockMLConstitutiveModel, MLSolverInitializer, MockMLSolverInitializer
 ├── cohesive/    # CohesiveInterface, insert_cohesive_interface, Standard & ML TractionSeparationLaws
-├── fiber/       # TrussPhysics, Beam3DPhysics, jax_hash_contact_batch, JaxHashContactContribution, Tow Generators
-├── problem.py   # SolverConfig, Problem, Solution (solve, solve_load_steps, differentiable_solve/step via jetsci)
+├── problem.py   # SolverConfig, Problem, Solution (solve, update_bcs, rebuild_sparsity, solve_load_steps, AD via jetsci)
 └── __init__.py  # Authoritative top-level public API
 ```
 
@@ -152,7 +151,7 @@ grad_params = jax.grad(lambda p: jnp.sum(solve_u(p) ** 2))(physics.default_param
 
 ## Examples Gallery & Large-Mesh GPU Scaling
 
-See [examples/README.md](examples/README.md) for a visual gallery of eleven verified, self-contained multi-physics demonstrations and isolated-process GPU scaling benchmarks:
+See [examples/README.md](examples/README.md) for a visual gallery of twelve verified, self-contained multi-physics demonstrations and isolated-process GPU scaling benchmarks:
 
 - [`01_cantilever_2d`](examples/01_cantilever_2d/README.md) — 2D Timoshenko cantilever beam (plane-stress Q2 quads, $O(h^3)$/$O(h^2)$ convergence)
 - [`02_plate_hole_orthotropic`](examples/02_plate_hole_orthotropic/README.md) — Plate with circular hole: isotropic Kirsch vs orthotropic composite Lekhnitskii stress concentration
@@ -163,8 +162,9 @@ See [examples/README.md](examples/README.md) for a visual gallery of eleven veri
 - [`07_composite_elastoplastic_inclusion`](examples/07_composite_elastoplastic_inclusion/README.md) — Multi-region composite plate (`RegionPhysics`, Hill 1948 `OrthotropicPlasticity`, discontinuous stress projection, & cross-region AD)
 - [`08_heterogeneous_ml_mechanics`](examples/08_heterogeneous_ml_mechanics/README.md) — Halpin–Tsai steered-fiber composite plate, `MLConstitutiveModel`, `MLSolverInitializer`, & Petrov–Galerkin `MockLearnedBasis` / `BubbleMLPBasis`
 - [`09_composite_damage_cohesive`](examples/09_composite_damage_cohesive/README.md) — `ChennieMatrixDamage` event-resolved AD, `SunChenCompositePlasticity`, `CompositeContinuumDamage`, & cohesive zone delamination (`Bilinear`, `Exponential`, `Trapezoidal`, `MockML`)
-- [`10_fiber_beam_contact`](examples/10_fiber_beam_contact/README.md) — 3D corotational beam $240^\circ$ elastica roll-up, nonlinear pre-tensioned truss net, & crossed-tow `jax_hash_contact_batch` compaction
-- [`11_large_mesh_gpu_scaling`](examples/11_large_mesh_gpu_scaling/README.md) — Isolated-process single-GPU scaling up to $64^3$ `Hex8` (`823,875` `float64` DOFs), 3D ML-initialized hyperelasticity (`151,959` DOFs), and `177,366`-DOF 3D multi-tow fiber contact
+- [`10_structural_beams_and_trusses`](examples/10_structural_beams_and_trusses/README.md) — 3D variational corotational beam $150^\circ$ elastica roll-up, nonlinear pre-tensioned `TrussPhysics` cable net, & 3D arch snap-through via `Problem.update_bcs`
+- [`11_large_mesh_gpu_scaling`](examples/11_large_mesh_gpu_scaling/README.md) — Isolated-process single-GPU scaling up to $64^3$ `Hex8` (`823,875` `float64` DOFs) and 3D ML-initialized hyperelasticity (`151,959` DOFs)
+- [`12_ml_learned_quadrature`](examples/12_ml_learned_quadrature/README.md) — Differentiable & machine-learned quadrature (`MockLearnedQuadrature`, `ParameterizedQuadrature`, & element-adaptive `AdaptiveMLPQuadrature` with exact centroid projection)
 
 ## Running Tests
 

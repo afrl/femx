@@ -9,7 +9,7 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 
-from ..physics.base import DerivedQuantitySpec, PhysicsModel
+from .base import DerivedQuantitySpec, PhysicsModel
 
 TrussStrainMeasure = Literal["linear", "green_lagrange", "engineering", "logarithmic"]
 _VALID_TRUSS_STRAINS: tuple[str, ...] = (
@@ -311,3 +311,9 @@ class TrussPhysics(PhysicsModel):
                 description="Axial strain energy per unit reference length 0.5 * E * A * (eps + pre_strain)^2.",
             ),
         }
+
+
+__all__ = [
+    "TrussPhysics",
+    "TrussStrainMeasure",
+]

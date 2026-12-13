@@ -26,7 +26,7 @@ A foundational architectural invariant of `femx` (enforced statically by `tests/
 ### 1.3 Baseline Bottlenecks & Gaps Identified on `main` @ `2081a1e`
 1. **Volumetric-only `ElementGeometry`**: `compute_element_geometry` required `vertices.shape[1] == ref_element.parametric_dim`, blocking embedded 1D structural beams/trusses in 2D/3D and 2D surface interfaces in 3D even though `Mesh` supported `dim >= topological_dim`.
 2. **Matrix-free preconditioner memory spike**: Extracting `(V, U, U)` nodal diagonal blocks for matrix-free `BlockJacobiPreconditioner` materialized full `(E, N*U, N*U)` element stiffness arrays (`1.21 GiB` transient allocation at $64^3$ `Hex8`, exceeding 50% VRAM budgets when combined with XLA buffers).
-3. **Single-mesh topology in `Problem`**: `Problem` lacked an abstraction for auxiliary interface or contact element blocks (`CohesiveInterface`, `JaxHashContactContribution`) with distinct connectivities and internal history states, as well as dynamic sparsity rebuilding when contact pairs change.
+3. **Single-mesh topology in `Problem`**: `Problem` lacked an abstraction for auxiliary interface or contact element blocks (`ElementContribution`, e.g. `CohesiveInterface` or downstream `texmechx` contact contributions) with distinct connectivities and internal history states, as well as dynamic sparsity rebuilding (`rebuild_sparsity`) and $O(1)$-compiled boundary-condition updates (`update_bcs`).
 4. **Missing continuation & initialization hooks**: `Problem` lacked built-in multi-step continuation (`solve_load_steps`) and pluggable kinematically admissible solver initializers (`SolverInitializer`).
 
 ---
@@ -49,13 +49,13 @@ A foundational architectural invariant of `femx` (enforced statically by `tests/
 - **Integration & Generalization (`ChennieMatrixDamage`)**:
   - Ported cleanly to `src/femx/physics/damage.py` with both `event_resolved=True` (default, AD-safe double-`jnp.where` root guards) and `event_resolved=False` (for direct plain-vs-resolved AD comparison), generalized from 2D plane strain to 2D `plane_strain`/`plane_stress` and full `3d` without `jnp.linalg.inv` bottlenecks, and equipped with `rollout_strain_path` + post-commit `sol.state` derived evaluators.
 
-### 2.3 `origin/nathan/beams` (`146d4fe`), `origin/keith/fiber_mechanics` (`3df17d0`), & Constraint Branches
-- **Constraint Branches (`keith/mpcs`, `periodic_bcs`)**: Already cleanly integrated on `main` @ `2081a1e` via `MultiPointConstraint`, `PeriodicBC`, and `ConstraintSystem`.
-- **Structural Beams & Trusses**: `origin/nathan/beams` and `origin/keith/fiber_mechanics` (built on legacy `fe_jax`) provided 2-node 3D Euler–Bernoulli + torsion beams (`compute_frozen_frame_triad`, Bhamidipati cubic Hermite quadrature + deformed-chord Green–Lagrange axial force), 2-node nonlinear trusses, fiber/tow geometry generators (`hex_pack`, `create_fiber_bundle`), pure-JAX spatial-hash contact (`jax_hash_contact.py`), and architecture decision records **ADR-0001** (gap-parameterized contact laws acting on surface clearance $g = L_{\mathrm{cur}} - (r_i + r_j)$ scaled by $d_{\mathrm{contact}} = 2\min(r_i, r_j)$) and **ADR-0002** (smooth $C^1$ halo transition for Newton–Raphson conditioning).
-- **Integration & Production Enhancements (`src/femx/fiber/`)**:
-  - Added variational 3D geodesic corotational beam formulation (`Beam3DPhysics(..., formulation="corotational")`) computing internal nodal forces/moments as the exact gradient $\mathbf{r}_e = \nabla_{\mathbf{u}_e}\Pi_e$ of a scalar corotational element energy (with Crisfield neutral-axis bowing correction and optional Timoshenko shear factor `kappa_shear`), guaranteeing strictly symmetric tangents ($\mathbf{K}_e = \mathbf{K}_e^\top$, `is_symmetric=True`) and accurate $>240^\circ$ elastica roll-up alongside `"linear"` and `"bhamidipati"` formulations.
-  - Productionized `jax_hash_contact_batch` by removing debug print statements and fixing `compute_dynamic_batch_params` to scale proportionally with `bytes_limit` on 6 GiB GPUs (eliminating a legacy hardcoded 2 GiB subtraction that underflowed under 45% VRAM caps and handling CPU `memory_stats() -> None` gracefully).
-  - Integrated contact directly into `Problem` via `JaxHashContactContribution(ElementContribution)` (supporting both 3-DOF truss nodes and 6-DOF beam nodes) and `solve_fiber_contact_bvp`.
+### 2.3 Structural Beams & Trusses (`src/femx/physics/{truss,beam}.py`) & `texmechx` Layering
+- **Constraint Branches (`keith/mpcs`, `periodic_bcs`)**: Cleanly integrated via `MultiPointConstraint`, `PeriodicBC`, and `ConstraintSystem`.
+- **General 1D Structural Physics in `femx.physics`**:
+  - `TrussPhysics` (`src/femx/physics/truss.py`): 1D/2D/3D 2-node axial structural truss elements supporting `"linear"`, `"engineering"`, `"green_lagrange"`, and `"logarithmic"` strain measures, `pre_strain`, exact symmetric geometric stiffness, and `axial_strain`/`axial_force`/`axial_stress`/`strain_energy` derived outputs.
+  - `Beam3DPhysics` (`src/femx/physics/beam.py`): 2-node 6-DOF/node 3D structural beams (`BeamDof`, `BeamSection`, `beam_local_stiffness`, `compute_frozen_frame_triad`) supporting `"linear"` (Euler–Bernoulli and Timoshenko `kappa_shear`), `"bhamidipati"` (frozen-frame cubic Hermite quadrature + deformed-chord Green–Lagrange axial force), and variational geodesic `"corotational"` formulations ($\mathbf{r}_e = \nabla_{\mathbf{u}_e}\Pi_e$ with Crisfield neutral-axis bowing correction, guaranteeing strictly symmetric tangents $\mathbf{K}_e = \mathbf{K}_e^\top$ and accurate $>240^\circ$ elastica roll-up).
+- **Clean Layering (`jetsci` $\to$ `femx` $\to$ `texmechx`)**:
+  - Domain-specific textile and filament mechanics (VTMS `.fib`/`.fab`/`.bdb` I/O, tow/weave generators, spline refinement, VTK tube export, and GPU spatial-hash filament contact) live in the companion `texmechx` package layered cleanly on `femx`'s `ElementContribution`, `Problem.rebuild_sparsity()`, `Problem.update_bcs()`, `TrussPhysics`, and `Beam3DPhysics`.
 
 ---
 
@@ -68,8 +68,8 @@ A foundational architectural invariant of `femx` (enforced statically by `tests/
 - **`uses_element_kernel` (`src/femx/physics/base.py`)**: Allows structural models with rotational DOFs (`Beam3DPhysics`, `TrussPhysics`) to supply `element_residual`, optional analytical `element_stiffness`, and `evaluate_element_derived` while sharing 100% of `FunctionSpace`, `Problem`, `ConstraintSystem`, `Solution`, and `FieldOutput`.
 
 ### 3.2 `ElementContribution` & Fused Multi-Block Sparsity
-- **`ElementContribution` (`src/femx/fem/assembly.py`)** and **`build_coupled_sparsity_pattern` (`src/femx/fem/sparse.py`)**: Precomputes a unified `SparsityPattern` across bulk elements and arbitrary auxiliary element blocks (`CohesiveInterface`, `JaxHashContactContribution`) so `assemble_csr_data` scatters `[K_bulk.ravel(), *(K_c.ravel())]` into a single GPU `CSRMatrix` in one kernel launch.
-- **`Problem.rebuild_sparsity()`**: Recomputes coupled CSR sparsity and invalidates stale JIT/operator caches whenever dynamic contact candidate pairs update between load increments.
+- **`ElementContribution` (`src/femx/fem/assembly.py`)** and **`build_coupled_sparsity_pattern` (`src/femx/fem/sparse.py`)**: Precomputes a unified `SparsityPattern` across bulk elements and arbitrary auxiliary element blocks (`CohesiveInterface` or downstream `ElementContribution` implementations) so `assemble_csr_data` scatters `[K_bulk.ravel(), *(K_c.ravel())]` into a single GPU `CSRMatrix` in one kernel launch.
+- **`Problem.rebuild_sparsity()` & `Problem.update_bcs(...)`**: `rebuild_sparsity()` recomputes coupled CSR sparsity and invalidates stale caches when dynamic contribution connectivity updates; `update_bcs(...)` updates Dirichlet/Neumann/body-force schedules in-place with $O(1)$ nonlinear XLA compilation.
 - **Matrix-free coupling**: `make_matrix_free_operator` and `assemble_nodal_diagonal_blocks` include auxiliary `contributions` seamlessly in `operator="matrix_free"` solves.
 
 ### 3.3 $>50\times$ Memory-Lean Matrix-Free Nodal Diagonal Blocks
@@ -86,12 +86,11 @@ A foundational architectural invariant of `femx` (enforced statically by `tests/
 
 | Subpackage | Exported Classes & Functions | Purpose |
 | :--- | :--- | :--- |
-| `femx.reference` | `TrialBasis`, `LagrangeBasis`, `HierarchicalTestBasis`, `BubbleMLPBasis`, `PartitionOfUnityMLPBasis`, `CustomTrialBasis`, `MockLearnedBasis`, `BasisValidationReport`, `validate_learned_basis` | Learned $C^2$ neural/analytical bases, Petrov–Galerkin test spaces, & Hessian/PU validation |
-| `femx.fem` | `ElementContribution` (+ `build_coupled_sparsity_pattern`, `assemble_nodal_diagonal_blocks`) | Auxiliary interface/contact element coupling & memory-lean matrix-free preconditioner blocks |
-| `femx.physics` | `evaluate_spatial_field`, `simp_penalized_modulus`, `halpin_tsai_orthotropic`, `HeterogeneousPhysics`, `SunChenCompositePlasticity`, `TsaiWuPlasticity`, `ChennieMatrixDamage`, `CompositeContinuumDamage`, `IsotropicContinuumDamage` | Differentiable spatial fields, Halpin–Tsai/SIMP micromechanics, PMC plasticity, & event-resolved/Hashin/Simo–Ju continuum damage |
+| `femx.reference` | `TrialBasis`, `LagrangeBasis`, `HierarchicalTestBasis`, `BubbleMLPBasis`, `PartitionOfUnityMLPBasis`, `CustomTrialBasis`, `MockLearnedBasis`, `BasisValidationReport`, `validate_learned_basis`, `LearnedQuadrature`, `MockLearnedQuadrature`, `ParameterizedQuadrature`, `AdaptiveMLPQuadrature`, `CustomLearnedQuadrature`, `validate_learned_quadrature` | Learned $C^2$ neural/analytical bases, Petrov–Galerkin test spaces, & differentiable/ML quadrature rules |
+| `femx.fem` | `ElementContribution` (+ `build_coupled_sparsity_pattern`, `assemble_nodal_diagonal_blocks`) | Auxiliary interface/coupling element blocks & memory-lean matrix-free preconditioner blocks |
+| `femx.physics` | `TrussPhysics`, `TrussStrainMeasure`, `BeamDof`, `BeamFormulation`, `BeamSection`, `Beam3DPhysics`, `beam_local_stiffness`, `compute_frozen_frame_triad`, `evaluate_spatial_field`, `simp_penalized_modulus`, `halpin_tsai_orthotropic`, `HeterogeneousPhysics`, `SunChenCompositePlasticity`, `TsaiWuPlasticity`, `ChennieMatrixDamage`, `CompositeContinuumDamage`, `IsotropicContinuumDamage` | 1D/2D/3D nonlinear trusses, 3D corotational/Bhamidipati/Timoshenko beams, Halpin–Tsai/SIMP micromechanics, PMC plasticity, & continuum damage |
 | `femx.ml` | `MLConstitutiveModel`, `MockMLConstitutiveModel`, `init_strain_energy_mlp`, `SolverInitializer`, `MLSolverInitializer`, `MockMLSolverInitializer` | Pure-JAX ICNN/stress/stateful neural constitutive laws & physics-informed/surrogate solver initializers |
 | `femx.cohesive` | `TractionSeparationLaw`, `BilinearCohesiveLaw`, `ExponentialCohesiveLaw`, `TrapezoidalCohesiveLaw`, `MLTractionSeparationLaw`, `MockMLTractionSeparationLaw`, `CohesiveInterface`, `insert_cohesive_interface` | 2D/3D zero-thickness cohesive zone elements, mesh interface splitting, & standard/ML TSLs |
-| `femx.fiber` | `TrussPhysics`, `BeamDof`, `BeamSection`, `Beam3DPhysics`, `ContactCapacityError`, `jax_hash_contact_batch`, `jax_hash_search`, `JaxHashContactContribution`, `solve_fiber_contact_bvp`, `FiberBundleMesh`, `create_straight_fiber`, `create_fiber_bundle`, `create_crossed_fibers`, `hex_pack` | 1D/2D/3D nonlinear trusses, 3D corotational/Bhamidipati/Timoshenko beams, tow generators, & pure-JAX GPU spatial-hash contact |
 
 ---
 
@@ -119,5 +118,3 @@ Full reproducible scripts and JSON telemetry live in `examples/11_large_mesh_gpu
   - `operator="matrix_free"` (Lean Nodal-Block PCG): $20^3$ (`27,783` DOFs, `0.713 s`, `154.5 MiB`) $\to$ $36^3$ (`151,959` DOFs, `7.437 s`, `663.0 MiB`) $\to$ $52^3$ (`446,631` DOFs, `32.555 s`, `1,760.0 MiB`) $\to$ **$64^3$ (`823,875` DOFs, `74.669 s`, `3,209.1 MiB`)**.
 - **3D Finite-Strain `MLConstitutiveModel` + `MockMLSolverInitializer` (`matrix_free` Newton–PCG)**:
   - Scales from $12^3$ (`6,591` DOFs, `5 -> 4` Newton iters, `133.6 MiB`) to **$36^3$ (`151,959` DOFs, `6 -> 4` Newton iters — 33.3% iteration reduction, `86.44 s -> 64.73 s` total wall-time reduction, `1,979.5 MiB` VRAM)**.
-- **3D Hex-Packed Multi-Tow `Beam3DPhysics` + `jax_hash_contact_batch`**:
-  - Scales from 37 fibers (`6,438` DOFs, `10.02 ms` hash search, `2,610` active contacts, `0.623 s`) to **721 wavy 3D fibers (`177,366` DOFs, `21.67 ms` GPU spatial-hash search over `249,744` candidate pairs & `84,264` active contact pairs, `6` Newton iterations in `53.66 s`, `2,361.7 MiB` VRAM)**.

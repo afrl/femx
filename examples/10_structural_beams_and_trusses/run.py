@@ -1,14 +1,12 @@
-"""Example 10: 3D Fiber Mechanics — Corotational Beam Elastica, Nonlinear Trusses, & Pure-JAX Spatial-Hash Contact.
+"""Example 10: 1D-in-3D Structural Mechanics — Corotational Beam Elastica & Nonlinear Truss Networks.
 
 Demonstrates:
   1. Large-rotation 3D variational corotational cantilever elastica roll-up
-     (> 240 deg tip rotation) via ``fx.Beam3DPhysics``, ``fx.BeamSection``,
-     and ``fx.BeamDof`` verified against the exact circular elastica solution.
-  2. Geometrically nonlinear 3D pre-tensioned truss cable network via
-     ``fx.TrussPhysics(strain_measure="green_lagrange", pre_strain=...)``.
-  3. 3D crossed-tow fiber compaction & hex-packed bundle contact search using
-     ``fx.create_crossed_fibers``, ``fx.hex_pack``, ``fx.jax_hash_contact_batch``,
-     and ``fx.solve_fiber_contact_bvp``.
+     (150 deg tip rotation) via ``fx.Beam3DPhysics``, ``fx.BeamSection``,
+     and ``fx.BeamDof`` verified against the exact circular Euler elastica.
+  2. Geometrically nonlinear 3D pre-tensioned truss cable network and shallow
+     snap-through arch via ``fx.TrussPhysics(strain_measure="green_lagrange")``
+     and ``Problem.update_bcs(...)`` ($O(1)$ XLA compilation across BC steps).
 """
 
 from __future__ import annotations
@@ -26,6 +24,7 @@ import matplotlib.pyplot as plt
 import numpy as np
 
 import femx as fx
+import femx.fem as fx_fem
 
 jax.config.update("jax_enable_x64", True)
 
@@ -33,8 +32,18 @@ FIG_DIR = Path(__file__).resolve().parent / "figures"
 FIG_DIR.mkdir(parents=True, exist_ok=True)
 
 
+def _line_mesh_3d(n_elements: int, x0: list[float], x1: list[float]) -> fx.Mesh:
+    p0 = np.asarray(x0, dtype=np.float64)
+    p1 = np.asarray(x1, dtype=np.float64)
+    s = np.linspace(0.0, 1.0, n_elements + 1, dtype=np.float64)[:, None]
+    vertices = (1.0 - s) * p0[None, :] + s * p1[None, :]
+    idx = np.arange(n_elements, dtype=np.int32)
+    cells = np.column_stack([idx, idx + 1])
+    return fx.Mesh(vertices=vertices, cells=cells, cell_type=fx.CellType.INTERVAL, degree=1)
+
+
 # ---------------------------------------------------------------------------
-# Part 1: 3D Corotational Cantilever Elastica Roll-Up & Bhamidipati Benchmark
+# Part 1: 3D Corotational Cantilever Elastica Roll-Up
 # ---------------------------------------------------------------------------
 
 
@@ -45,8 +54,7 @@ def run_part1_corotational_elastica() -> dict[str, float]:
     sec = fx.BeamSection.circular(diam)
     EI = E_val * sec.Iz
 
-    fb = fx.create_straight_fiber(24, [0.0, 0.0, 0.0], [L, 0.0, 0.0], diameter=diam)
-    mesh = fb.mesh
+    mesh = _line_mesh_3d(24, [0.0, 0.0, 0.0], [L, 0.0, 0.0])
     space = fx.FunctionSpace(mesh, n_components=6)
 
     phys_corot = fx.Beam3DPhysics(
@@ -56,8 +64,8 @@ def run_part1_corotational_elastica() -> dict[str, float]:
     root_node = mesh.locate_vertices(lambda x: np.isclose(x[:, 0], 0.0))
     tip_node = mesh.locate_vertices(lambda x: np.isclose(x[:, 0], L))
 
-    # Pure end bending moment M_z producing 150 deg (5*pi/6 rad > 135 deg) circular arc at scale=1.0
-    theta_target = (5.0 * math.pi) / 6.0  # 150 deg > 135 deg
+    # Pure end bending moment M_z producing 150 deg (5*pi/6 rad) circular arc at scale=1.0
+    theta_target = (5.0 * math.pi) / 6.0
     M_full = theta_target * EI / L
 
     bcs = [fx.DirichletBC(root_node, [0.0] * 6)]
@@ -90,7 +98,6 @@ def run_part1_corotational_elastica() -> dict[str, float]:
 
     mz_fo = sol_end.compute_derived("bending_moment_z")
 
-    # Plot Figure 1
     fig, axes = plt.subplots(1, 2, figsize=(12.5, 4.4), constrained_layout=True)
 
     cmap = plt.get_cmap("viridis")
@@ -167,12 +174,12 @@ def run_part1_corotational_elastica() -> dict[str, float]:
 
 
 # ---------------------------------------------------------------------------
-# Part 2: Nonlinear 3D Pre-Tensioned Crossed Truss Network
+# Part 2: Nonlinear 3D Pre-Tensioned Truss Cable Network & Snap-Through Arch
 # ---------------------------------------------------------------------------
 
 
-def run_part2_nonlinear_truss_net() -> dict[str, float]:
-    # Two orthogonal 3D cables intersecting at the center node (0, 0, 0)
+def run_part2_nonlinear_truss_network() -> dict[str, float]:
+    # 1. Two orthogonal 3D cables intersecting at the center node (0, 0, 0)
     n_half = 6
     s_vals = np.linspace(-5.0, 5.0, 2 * n_half + 1)
     verts_list = [[x, 0.0, 0.0] for x in s_vals]
@@ -218,189 +225,104 @@ def run_part2_nonlinear_truss_net() -> dict[str, float]:
 
     w_slack = [-float(np.asarray(s.u)[center_idx, 2]) for s in sols_slack]
     w_pre = [-float(np.asarray(s.u)[center_idx, 2]) for s in sols_pre]
-    assert w_pre[-1] < w_slack[-1]  # Pre-tension stiffens transverse deflection
+    assert w_pre[-1] < w_slack[-1]
 
-    n_force_pre = sols_pre[-1].compute_derived("axial_force").cell_values
+    n_force_pre = np.asarray(sols_pre[-1].compute_derived("axial_force").cell_values)
+    pts_net_def = mesh.vertices + np.asarray(sols_pre[-1].u)
 
-    return {
-        "uz_slack_mm": w_slack[-1],
-        "uz_pretens_mm": w_pre[-1],
-        "max_axial_force_n": float(np.max(n_force_pre)),
-        "scales": scales,  # type: ignore[dict-item]
-        "w_slack": w_slack,  # type: ignore[dict-item]
-        "w_pre": w_pre,  # type: ignore[dict-item]
-    }
+    # 2. 3D Von Mises shallow 2-bar arch snap-through via Problem.update_bcs(...)
+    B, H = 4.0, 1.0
+    L0 = math.hypot(B, H)
+    E_arch, A_arch = 1.0e5, 0.20
+    arch_verts = np.array([[-B, 0.0, 0.0], [0.0, 0.0, H], [B, 0.0, 0.0]], dtype=np.float64)
+    arch_cells = np.array([[0, 1], [1, 2]], dtype=np.int32)
+    arch_mesh = fx.Mesh(vertices=arch_verts, cells=arch_cells, cell_type=fx.CellType.INTERVAL, degree=1)
+    arch_space = fx.FunctionSpace(arch_mesh, n_components=3)
+    arch_phys = fx.TrussPhysics(E=E_arch, A=A_arch, dim=3, strain_measure="green_lagrange")
 
-
-# ---------------------------------------------------------------------------
-# Part 3: 3D Crossed-Tow Compaction & Spatial-Hash Contact
-# ---------------------------------------------------------------------------
-
-
-def run_part3_crossed_tow_contact(truss_data: dict[str, float]) -> dict[str, float | int]:
-    # 1. Verify jax_hash_contact_batch exactness against brute-force on a 3D hex-packed bundle
-    xy_centers = fx.hex_pack(radius_or_layers=2.2 * 0.14, pitch=0.14)  # 19 fibers
-    n_fib = xy_centers.shape[0]
-    x0 = np.column_stack([np.zeros(n_fib), xy_centers])
-    x1 = np.column_stack([np.full(n_fib, 1.6), xy_centers])
-    hex_bundle = fx.create_fiber_bundle(12, x0, x1, diameters=0.12)
-
-    cells_h, active_h, count_h, exhausted_h = fx.jax_hash_contact_batch(
-        points=hex_bundle.mesh.vertices,
-        point_fiber_ids=hex_bundle.fiber_ids,
-        adjacency_block=2,
-        point_diameters=hex_bundle.diameters,
-        search2radius_ratio=1.35,
+    v_steps = np.linspace(0.0, 2.3 * H, 16)
+    arch_prob = fx.Problem(
+        arch_space,
+        arch_phys,
+        dirichlet_bcs=[
+            fx.DirichletBC.on_nodes([0, 2], [0.0, 0.0, 0.0]),
+            fx.DirichletBC.on_nodes([1], [0.0, 0.0, 0.0]),
+        ],
     )
-    assert not bool(exhausted_h)
-    pairs_hash = {
-        (min(int(a), int(b)), max(int(a), int(b)))
-        for (a, b), act in zip(np.asarray(cells_h), np.asarray(active_h))
-        if act
-    }
+    P_num_hist: list[float] = []
+    u_prev = None
+    for v_down in v_steps:
+        arch_prob.update_bcs(
+            dirichlet_bcs=[
+                fx.DirichletBC.on_nodes([0, 2], [0.0, 0.0, 0.0]),
+                fx.DirichletBC.on_nodes([1], [0.0, 0.0, -float(v_down)]),
+            ]
+        )
+        sol_a = arch_prob.solve(cfg, u0=u_prev)
+        u_prev = sol_a.u_flat
+        r_int = fx_fem.assemble_internal_residual(
+            arch_space, arch_phys, sol_a.u_flat, arch_phys.default_params()
+        )
+        P_num_hist.append(-float(r_int.reshape(3, 3)[1, 2]))
 
-    # Exact brute-force check on hex_bundle
-    pts_np = hex_bundle.mesh.vertices
-    fids_np = hex_bundle.fiber_ids
-    rad_np = 0.5 * hex_bundle.diameters
-    diff = pts_np[:, None, :] - pts_np[None, :, :]
-    dist = np.linalg.norm(diff, axis=-1)
-    cutoff = 1.35 * (rad_np[:, None] + rad_np[None, :])
-    ii, jj = np.where(
-        (np.arange(pts_np.shape[0])[:, None] < np.arange(pts_np.shape[0])[None, :])
-        & (dist <= cutoff)
-        & ((fids_np[:, None] != fids_np[None, :]) | (np.abs(np.arange(pts_np.shape[0])[:, None] - np.arange(pts_np.shape[0])[None, :]) > 2))
+    P_exact_hist = (
+        (E_arch * A_arch / (L0**3)) * v_steps * (H - v_steps) * (2.0 * H - v_steps)
     )
-    pairs_bf = {(int(i), int(j)) for i, j in zip(ii, jj)}
-    assert pairs_hash == pairs_bf, f"Hash mismatch: {len(pairs_hash)} vs {len(pairs_bf)}"
+    snap_rel_err = float(np.max(np.abs(np.asarray(P_num_hist) - P_exact_hist)) / np.max(np.abs(P_exact_hist)))
+    assert snap_rel_err < 1e-11
 
-    # 2. Solve 3D crossed multi-fiber tow compaction BVP
-    diam = 0.14
-    gap0 = 0.02
-    L_tow = 2.4
-    crossed = fx.create_crossed_fibers(
-        n_elements_per_fiber=14,
-        length=L_tow,
-        diameter=diam,
-        gap=gap0,
-        angle_deg=75.0,
-        n_per_tow=4,
-        tow_pitch=0.17,
-    )
-    mesh = crossed.mesh
-    sec = fx.BeamSection.circular(diam)
-    beam_phys = fx.Beam3DPhysics(E=45e3, nu=0.30, section=sec, formulation="corotational")
-
-    # Clamp ends of both tows; apply progressive downward transverse load on top tow (bundle_id == 1)
-    verts = mesh.vertices
-    r_xy = np.hypot(verts[:, 0], verts[:, 1])
-    is_end = r_xy >= (0.5 * L_tow - 1e-6)
-    all_ends = np.flatnonzero(is_end).astype(np.int32)
-    top_interior = np.flatnonzero((~is_end) & (crossed.bundle_ids == 1)).astype(np.int32)
-
-    f_node_z = -4.5
-    bcs = [fx.DirichletBC(all_ends, [0.0] * 6)]
-    nbcs = [fx.NeumannBC.nodal(top_interior, f_node_z, component=2)]
-
-    load_scales = np.linspace(0.2, 1.0, 5)
-    cfg = fx.SolverConfig(
-        method="direct", nonlinear_max_iter=35, nonlinear_rtol=1e-8, nonlinear_atol=1e-9
-    )
-    sols, diag = fx.solve_fiber_contact_bvp(
-        mesh,
-        beam_phys,
-        point_diameters=crossed.diameters,
-        point_fiber_ids=crossed.fiber_ids,
-        dirichlet_bcs=bcs,
-        neumann_bcs=nbcs,
-        load_scales=load_scales,
-        contact_stiffness=2.5e3,
-        search_ratio=1.6,
-        adjacency_block=2,
-        contact_law="piecewise_quadratic",
-        solver=cfg,
-    )
-    assert all(bool(s.solver_info.converged) for s in sols)
-    assert diag["active_count"] > 0
-
-    sol_final = sols[-1]
-    u_def = np.asarray(sol_final.u)[:, :3]
-    pts_final = verts + u_def
-
-    # Plot Figure 2 (3-panel: Truss stiffening, 3D Crossed-Tow Contact, Contact Evolution)
-    fig = plt.figure(figsize=(15.8, 4.5), constrained_layout=True)
+    # Plot Figure 2 (3-panel: Cable Net Stiffening, Deformed 3D Cable Net, Snap-Through Curve)
+    fig = plt.figure(figsize=(15.6, 4.5), constrained_layout=True)
     ax0 = fig.add_subplot(1, 3, 1)
     ax1 = fig.add_subplot(1, 3, 2, projection="3d")
     ax2 = fig.add_subplot(1, 3, 3)
 
-    sc_t = np.asarray(truss_data["scales"]) * 25.0
-    ax0.plot(sc_t, truss_data["w_slack"], "o-", lw=2.2, color="#d62728", label=r"Low Pre-Strain ($\varepsilon_0=10^{-4}$)")
-    ax0.plot(sc_t, truss_data["w_pre"], "s-", lw=2.2, color="#1f77b4", label=r"Pre-Tensioned ($\varepsilon_0=8\times 10^{-3}$)")
+    sc_t = scales * 25.0
+    ax0.plot(sc_t, w_slack, "o-", lw=2.2, color="#d62728", label=r"Low Pre-Strain ($\varepsilon_0=10^{-4}$)")
+    ax0.plot(sc_t, w_pre, "s-", lw=2.2, color="#1f77b4", label=r"Pre-Tensioned ($\varepsilon_0=8\times 10^{-3}$)")
     ax0.set_title("(a) 3D Nonlinear Truss Cable Net")
     ax0.set_xlabel("Transverse Center Load $P_z$ [N]")
     ax0.set_ylabel("Center Deflection $-u_z$ [mm]")
     ax0.grid(True, alpha=0.3)
     ax0.legend(fontsize=8.5)
 
-    for f_id in np.unique(crossed.fiber_ids):
-        mask_f = crossed.fiber_ids == f_id
-        b_id = int(crossed.bundle_ids[mask_f][0])
-        col = "#1f77b4" if b_id == 0 else "#ff7f0e"
-        lbl = ("Bottom Tow (0°)" if f_id == 0 else ("Top Tow (75°)" if f_id == 4 else None))
-        ax1.plot(
-            pts_final[mask_f, 0],
-            pts_final[mask_f, 1],
-            pts_final[mask_f, 2],
-            "-",
-            lw=2.6,
-            color=col,
-            label=lbl,
-        )
-    ax1.set_title(f"(b) 3D Crossed-Tow Contact ({diag['active_count']} Active Pairs)")
+    for e_idx, (i0, i1) in enumerate(cells_list):
+        seg = pts_net_def[[i0, i1]]
+        col = "#1f77b4" if e_idx < 2 * n_half else "#ff7f0e"
+        lbl = ("Cable X" if e_idx == 0 else ("Cable Y" if e_idx == 2 * n_half else None))
+        ax1.plot(seg[:, 0], seg[:, 1], seg[:, 2], "o-", lw=2.4, ms=3.5, color=col, label=lbl)
+    ax1.set_title("(b) Deformed Pre-Tensioned 3D Cable Net")
     ax1.set_xlabel("$x$ [mm]")
     ax1.set_ylabel("$y$ [mm]")
     ax1.set_zlabel("$z$ [mm]")
-    ax1.legend(loc="upper right", fontsize=8.0)
+    ax1.legend(loc="upper right", fontsize=8.5)
 
-    disp_steps = np.abs(load_scales * f_node_z * top_interior.size)
-    ax2.plot(
-        disp_steps,
-        diag["step_active_counts"],
-        "o-",
-        lw=2.2,
-        color="#2ca02c",
-        label="Active Contact Pairs",
-    )
-    ax2_r = ax2.twinx()
-    ax2_r.plot(
-        disp_steps,
-        diag["step_max_forces"],
-        "s--",
-        lw=2.0,
-        color="#9467bd",
-        label="Peak Contact Force [N]",
-    )
-    ax2.set_title("(c) Spatial-Hash Contact Activation")
-    ax2.set_xlabel("Applied Top-Tow Compaction Force [N]")
-    ax2.set_ylabel("Active Contact Pair Count", color="#2ca02c")
-    ax2_r.set_ylabel("Peak Pair Contact Force [N]", color="#9467bd")
+    v_dense = np.linspace(0.0, 2.3 * H, 200)
+    P_dense = (E_arch * A_arch / (L0**3)) * v_dense * (H - v_dense) * (2.0 * H - v_dense)
+    ax2.plot(v_dense / H, P_dense, "-", lw=2.0, color="#2ca02c", label="Exact Crisfield Snap-Through")
+    ax2.plot(v_steps / H, P_num_hist, "o", ms=5.0, color="#9467bd", label="FEM (`Problem.update_bcs`)")
+    ax2.axhline(0.0, color="k", lw=0.8, alpha=0.5)
+    ax2.set_title(f"(c) 3D Arch Snap-Through (rel err={snap_rel_err:.2e})")
+    ax2.set_xlabel("Normalized Apex Displacement $v / H$")
+    ax2.set_ylabel("Equilibrium Force $P_z$ [N]")
     ax2.grid(True, alpha=0.3)
+    ax2.legend(fontsize=8.5)
 
-    fig.savefig(FIG_DIR / "crossed_tow_and_truss_contact.png", dpi=200)
+    fig.savefig(FIG_DIR / "nonlinear_truss_network.png", dpi=200)
     plt.close(fig)
 
     return {
-        "hex_hash_pairs": int(count_h),
-        "active_contacts": int(diag["active_count"]),
-        "max_penetration_mm": float(diag["max_penetration"]),
-        "max_contact_force_n": float(diag["max_contact_force"]),
+        "uz_slack_mm": w_slack[-1],
+        "uz_pretens_mm": w_pre[-1],
+        "max_axial_force_n": float(np.max(n_force_pre)),
+        "snap_rel_err": snap_rel_err,
     }
 
 
 def main() -> None:
     t0 = time.perf_counter()
     print("=" * 76)
-    print("Example 10: 3D Fiber Mechanics — Beams, Trusses, & Spatial-Hash Contact")
+    print("Example 10: 1D-in-3D Structural Mechanics — Corotational Beams & Trusses")
     print(f"JAX backend: {jax.default_backend()} | float64: {jax.config.jax_enable_x64}")
     print("=" * 76)
 
@@ -411,18 +333,11 @@ def main() -> None:
         f"|M_z|={m1['mz_mean']:.2f} vs exact {m1['mz_exact']:.2f} N*mm"
     )
 
-    m2 = run_part2_nonlinear_truss_net()
+    m2 = run_part2_nonlinear_truss_network()
     print(
         f"[Part 2] 3D Nonlinear Truss Net: deflection slack={m2['uz_slack_mm']:.4f} mm -> "
-        f"pre-tensioned={m2['uz_pretens_mm']:.4f} mm (max N={m2['max_axial_force_n']:.2f} N)"
-    )
-
-    m3 = run_part3_crossed_tow_contact(m2)
-    print(
-        f"[Part 3] JaxHash Contact: hex_pack exact pair match={m3['hex_hash_pairs']} pairs | "
-        f"Crossed-tow active_contacts={m3['active_contacts']}, "
-        f"max_penetration={m3['max_penetration_mm']:.4f} mm, "
-        f"max_force={m3['max_contact_force_n']:.3f} N"
+        f"pre-tensioned={m2['uz_pretens_mm']:.4f} mm (max N={m2['max_axial_force_n']:.2f} N, "
+        f"arch snap-through rel_err={m2['snap_rel_err']:.2e})"
     )
 
     elapsed = time.perf_counter() - t0

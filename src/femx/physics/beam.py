@@ -12,7 +12,7 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 
-from ..physics.base import DerivedQuantitySpec, PhysicsModel
+from .base import DerivedQuantitySpec, PhysicsModel
 
 BeamFormulation = Literal["linear", "bhamidipati", "corotational"]
 _VALID_BEAM_FORMULATIONS: tuple[str, ...] = ("linear", "bhamidipati", "corotational")
@@ -908,3 +908,13 @@ class Beam3DPhysics(PhysicsModel):
                 description="Total beam strain energy density per unit reference length.",
             ),
         }
+
+
+__all__ = [
+    "Beam3DPhysics",
+    "BeamDof",
+    "BeamFormulation",
+    "BeamSection",
+    "beam_local_stiffness",
+    "compute_frozen_frame_triad",
+]

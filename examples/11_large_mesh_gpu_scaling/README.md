@@ -1,10 +1,11 @@
 # Example 11: Isolated-Process Large-Mesh Single-GPU Scaling Suite
 
-This benchmark suite demonstrates **`femx`'s large-mesh `float64` GPU scaling** on a single 6,144 MiB NVIDIA RTX A3000 Laptop GPU across three distinct multi-physics problem classes:
+This benchmark suite demonstrates **`femx`'s large-mesh `float64` GPU scaling** on a single 6,144 MiB NVIDIA RTX A3000 Laptop GPU across two core 3D continuum and machine-learned multi-physics problem classes:
 
 1. **[`scale_3d_heterogeneous_composite.py`](scale_3d_heterogeneous_composite.py):** 3D Halpin–Tsai functionally graded steered-fiber orthotropic `Hex8` elasticity comparing assembled `operator="csr"` ELLPACK Block-Jacobi PCG (up to $40^3$, `206,763` DOFs) against memory-lean `operator="matrix_free"` Block-Jacobi PCG (up to $64^3$, **`823,875` `float64` DOFs**).
 2. **[`scale_nonlinear_ml_initialized_hyperelastic.py`](scale_nonlinear_ml_initialized_hyperelastic.py):** 3D finite-strain `MockMLConstitutiveModel` (compressible Neo-Hookean strain-energy potential differentiated via `jax.grad` and matrix-free `jax.jvp`) comparing zero initialization against `MockMLSolverInitializer.from_linear_surrogate` up to $36^3$ (`151,959` DOFs).
-3. **[`scale_fiber_network_contact.py`](scale_fiber_network_contact.py):** 3D hexagonally close-packed wavy multi-tow `Beam3DPhysics` (6-DOF/node variational corotational beams) coupled with pure-JAX `jax_hash_contact_batch` broad+narrow spatial hashing and `JaxHashContactContribution` smooth gap-parameterized penalty contact up to **721 fibers / `177,366` DOFs** (`249,744` candidate pairs, `84,264` active contact pairs).
+
+*(Note: Large-scale 3D multi-tow fiber network and GPU spatial-hash contact scaling lives in the companion `texmechx` repository under `examples/03_gpu_fiber_network_scaling/`.)*
 
 ---
 
@@ -12,9 +13,8 @@ This benchmark suite demonstrates **`femx`'s large-mesh `float64` GPU scaling** 
 
 `run_scaling.py` spawns every benchmark and mesh resolution sequentially in a **fresh isolated Python subprocess** (`subprocess.run([sys.executable, ...], check=True)`) with:
 - `XLA_PYTHON_CLIENT_PREALLOCATE=false`
-- `XLA_PYTHON_CLIENT_MEM_FRACTION=0.92` (explicitly overriding any inherited `0.45` test-suite cap)
-
-This ensures each large-mesh case has full access to device VRAM without accumulating XLA compilation caches across mesh sizes, and guarantees 100% GPU VRAM release upon subprocess exit before the next case launches.
+- `XLA_PYTHON_CLIENT_MEM_FRACTION` inherited from `os.environ` when set (or configured via `--mem-fraction`, defaulting to `0.45` under `--quick` for shared-GPU safety and `0.92` for standalone full-scale runs).
+- Under `--quick`, tracked `scaling_results.json` and `figures/scaling_summary.png` are preserved untouched unless `--json-out` / `--fig-out` are explicitly passed.
 
 ![Large-Mesh GPU Scaling Summary](figures/scaling_summary.png)
 
@@ -53,27 +53,15 @@ All figures below are recorded directly in [`scaling_results.json`](scaling_resu
 
 ---
 
-### Benchmark 3 — 3D Hex-Packed Multi-Tow `Beam3DPhysics` + `jax_hash_contact_batch`
-
-| Tow Configuration | Beam Elements | Nodes | DOFs | `jax_hash` Search [ms] | Candidate Pairs | Active Contact Pairs | Newton Iters | Coupled Solve [s] | Peak JAX VRAM [MiB] |
-| :--- | ---: | ---: | ---: | ---: | ---: | ---: | :---: | ---: | ---: |
-| 37 fibers $\times$ 28 elems | 1,036 | 1,073 | 6,438 | 10.02 | 7,650 | 2,610 | 6 | 0.6233 | 657.92 |
-| 127 fibers $\times$ 32 elems | 4,064 | 4,191 | 25,146 | 10.31 | 33,174 | 11,286 | 5 | 2.6669 | 513.38 |
-| 367 fibers $\times$ 36 elems | 13,212 | 13,579 | 81,474 | 18.55 | 112,488 | 38,184 | 6 | 15.4711 | 956.23 |
-| 721 fibers $\times$ 40 elems | 28,840 | 29,561 | **177,366** | **21.67** | **249,744** | **84,264** | 6 | 53.6636 | **2,361.72** |
-
-*Key takeaway*: Pure-JAX GPU spatial hashing (`jax_hash_contact_batch`) evaluates `29,561` 3D beam nodes across 721 wavy fibers and compacts `249,744` candidate pairs in **21.67 ms**, while the coupled corotational beam + smooth gap-penalty contact Newton–PCG solve converges in **6 Newton iterations** inside `2.31 GiB` VRAM.
-
----
-
 ## 3. Running the Scaling Suite
 
 ```bash
-# Full 15-subprocess GPU scaling benchmark suite (default)
+# Fast smoke check (--quick) with shared-GPU 45% VRAM cap
+XLA_PYTHON_CLIENT_PREALLOCATE=false XLA_PYTHON_CLIENT_MEM_FRACTION=0.45 MPLBACKEND=Agg \
+  /home/ballarmk/dev/femx-improved/.venv/bin/python \
+  examples/11_large_mesh_gpu_scaling/run_scaling.py --quick
+
+# Full 11-subprocess GPU scaling benchmark suite (standalone GPU)
 MPLBACKEND=Agg /home/ballarmk/dev/femx-improved/.venv/bin/python \
   examples/11_large_mesh_gpu_scaling/run_scaling.py
-
-# Fast smoke check (--quick) for CI or CPU verification
-MPLBACKEND=Agg /home/ballarmk/dev/femx-improved/.venv/bin/python \
-  examples/11_large_mesh_gpu_scaling/run_scaling.py --quick
 ```
