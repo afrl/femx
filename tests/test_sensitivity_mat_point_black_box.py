@@ -1,28 +1,27 @@
 """
-Event-resolving version of test_dmg_grad.py: AD sensitivities of s11 to the 11 matrix (epoxy) parameters at
-a single material point, through the whole loading history, with damage_elastic_isotropic_resolved_vmap
-(linear_elasticity_dmg_resolved.py) in place of damage_elastic_isotropic_vmap.
+Black-box AD: AD sensitivities of s11 to the 11 matrix (epoxy) parameters at a single material point,
+through the whole loading history, with the standard update damage_elastic_isotropic_vmap
+(linear_elasticity_dmg.py).
 
 The point is loaded along a proportional strain path (e11 to STRAIN_MAX, e22 = E22_RATIO * e11,
 engineering shear e12 = E12_RATIO * e11) in T_TOTAL steps, starting from zero ISVs. jax.jacfwd
 differentiates the whole lax.scan, so the derivative of s11 at step n includes how each parameter
 changed every earlier step.
 
-The loading, nominal parameters and output layout are the same as test_dmg_grad.py, so the two runs can be
-compared column by column. The resolved model carries 17 ISVs (the extra 6 are the strain and stress of the
-previous step); only the first 11 are saved, so `data` keeps the (T, 22) layout of the plain run.
-
-Saved to tests/output/test_dmg_grad_resolve/dmg_grad_resolve_mp_t{T_TOTAL}.npz:
+Saved to tests/output/sensitivity_mat_point_black_box/dmg_grad_mp_t{T_TOTAL}.npz:
     data        (T, 22)  [:, 0:11]  ISV after step n (isv_names)
                          [:, 11:22] AD ds11_n/dp, unscaled (param_names); multiply by theta for
                                     p * ds11/dp in MPa
     columns     (22,)    names of the data columns
-    s11         (T,)     damaged s11, the quantity being differentiated
+    s11         (T,)     damaged s11 = (1 - D) * ISV s11, the quantity being differentiated
     applied_strain, theta, param_names, isv_names
-and the figures dmg_grad_resolve_param_grads.png and dmg_grad_resolve_isvs.png next to it.
+and the figures dmg_grad_param_grads.png (theta * ds11/dp) and dmg_grad_isvs.png next to it.
+test_sensitivity_mat_point_smoothing.py and the two FD scripts (test_sensitivity_mat_point_fd.py,
+test_sensitivity_mat_point_fd_vs_event_resolved.py) import the loading and nominal parameters from here;
+the FD scripts also import make_run.
 
 Run from the repo root:
-    python tests/test_dmg_grad_resolve.py
+    python tests/test_sensitivity_mat_point_black_box.py
 """
 import os
 import time
@@ -31,10 +30,10 @@ import numpy as np
 import jax
 import jax.numpy as jnp
 jax.config.update("jax_enable_x64", True)   #   True or comment out both works. False cause incorrect result
-from fe_jax.linear_elasticity_dmg_resolved import damage_elastic_isotropic_resolved_vmap, N_ISV_RESOLVED
+from fe_jax.linear_elasticity_dmg import damage_elastic_isotropic_vmap
 from fe_jax.plot_results import plot_dmg_sensitivity
 
-OUT_DIR = "tests/output/test_dmg_grad_resolve"
+OUT_DIR = "tests/output/sensitivity_mat_point_black_box"
 
 Q = 1
 T_TOTAL = 500
@@ -44,7 +43,14 @@ STRAIN_MAX = 0.081    # final e11
 # to round-off and FD flips it.
 E22_RATIO = -0.39     # lateral contraction, -nu * e11
 E12_RATIO = 0.5       # engineering shear
-applied_strain = STRAIN_MAX * np.arange(1, T_TOTAL + 1) / T_TOTAL
+
+
+def strain_path(t_total):
+    """Applied e11 after each of the t_total load steps."""
+    return STRAIN_MAX * np.arange(1, t_total + 1) / t_total
+
+
+applied_strain = strain_path(T_TOTAL)
 
 param_names = ['E', 'nu', 'P1', 'P2', 'mu_visc', 'eps_c', 'eps_t',
                'sigmay_c', 'sigmay_t', 'H_ro', 'n_ro']
@@ -71,9 +77,9 @@ def nominal_params():
     return params_qm
 
 
-def initial_isv():
-    dt = 10/T_TOTAL
-    isv_qi = jnp.zeros(shape=(Q, N_ISV_RESOLVED))
+def initial_isv(t_total=T_TOTAL):
+    dt = 10/t_total    # the loading always takes pseudo-time 10, so dt shrinks with the strain increment
+    isv_qi = jnp.zeros(shape=(Q, 11))
     isv_qi = isv_qi.at[...,0:3].set(0)    # e11, e22, e12
     isv_qi = isv_qi.at[...,3:6].set(0)    # s11, s22, s12
     isv_qi = isv_qi.at[...,6]  .set(0)    # D       damage parameter
@@ -81,22 +87,21 @@ def initial_isv():
     isv_qi = isv_qi.at[...,8]  .set(0)    # tau0    initial damage threshold
     isv_qi = isv_qi.at[...,9]  .set(0)    # vM0
     isv_qi = isv_qi.at[...,10] .set(dt)   # dt
-    isv_qi = isv_qi.at[...,11:14].set(0)  # e11, e22, e12 of the previous step
-    isv_qi = isv_qi.at[...,14:17].set(0)  # s11, s22, s12 of the previous step
     return isv_qi
 
 
-def make_run():
-    """Jitted run(params_qm) -> (damaged s11 (T,), ISV after each step (T, 17)) for the whole loading."""
-    isv_qi = initial_isv()
+def make_run(t_total=T_TOTAL):
+    """Jitted run(params_qm) -> (damaged s11 (T,), ISV after each step (T, 11)) for the whole loading
+    in t_total load steps."""
+    isv_qi = initial_isv(t_total)
     # Proportional strain path, (T, Q, 2, 2); the tensor holds half the engineering shear
     eps_dd = jnp.array([[1.0, 0.5 * E12_RATIO], [0.5 * E12_RATIO, E22_RATIO]])
-    eps_tqdd = jnp.asarray(applied_strain)[:, None, None, None] * eps_dd
+    eps_tqdd = jnp.asarray(strain_path(t_total))[:, None, None, None] * eps_dd
 
     @jax.jit
     def run(params_qm):
         def step(isv_qi, eps_qdd):
-            stress_qdd, isv_qi = damage_elastic_isotropic_resolved_vmap(eps_qdd, params_qm, isv_qi)
+            stress_qdd, isv_qi = damage_elastic_isotropic_vmap(eps_qdd, params_qm, isv_qi)
             return isv_qi, (stress_qdd[0, 0, 0], isv_qi[0])
         _, (s11_t, isv_ti) = jax.lax.scan(step, isv_qi, eps_tqdd)
         return s11_t, isv_ti
@@ -104,7 +109,7 @@ def make_run():
     return run
 
 
-def test_ad_resolve():
+def test_black_box_ad():
     params_qm = nominal_params()
     run = make_run()
 
@@ -113,11 +118,11 @@ def test_ad_resolve():
     grad_tm = jax.jit(jax.jacfwd(lambda p: run(p)[0]))(params_qm)[:, 0, :]
 
     theta = np.asarray(params_qm[0])
-    data = np.concatenate([np.asarray(isv_ti[:, :11]), np.asarray(grad_tm)], axis=1)   # (T, 22)
+    data = np.concatenate([np.asarray(isv_ti), np.asarray(grad_tm)], axis=1)   # (T, 22)
     columns = isv_names + [f"ds11/d{name}" for name in param_names]
 
     os.makedirs(OUT_DIR, exist_ok=True)
-    out_path = os.path.join(OUT_DIR, f"dmg_grad_resolve_mp_t{T_TOTAL}.npz")
+    out_path = os.path.join(OUT_DIR, f"dmg_grad_mp_t{T_TOTAL}.npz")
     np.savez(out_path, data=data, columns=np.array(columns), s11=np.asarray(s11_t),
              applied_strain=applied_strain, theta=theta,
              param_names=np.array(param_names), isv_names=np.array(isv_names))
@@ -128,15 +133,14 @@ def test_ad_resolve():
     print(f"first yield at step {yield_step} ({100 * applied_strain[yield_step]:.2f} %), "
           f"damage criterion at step {damage_step} ({100 * applied_strain[damage_step]:.2f} %)")
     for k, name in enumerate(param_names):
-        print(f"{name:9s} max|p ds11/dp|  AD {np.max(np.abs(theta[k] * data[:, 11 + k])):10.3f}")
+        print(f"{name:9s} max|p ds11/dp|  Black-box AD {np.max(np.abs(theta[k] * data[:, 11 + k])):10.3f}")
 
-    plot_dmg_sensitivity(applied_strain, theta * data[:, 11:22], data[:, 0:11], OUT_DIR,
-                         'dmg_grad_resolve', 'AD, resolved')
+    plot_dmg_sensitivity(applied_strain, theta * data[:, 11:22], data[:, 0:11], OUT_DIR, 'dmg_grad', 'Black-box AD')
 
     return
 
 
 if __name__ == "__main__":
     t_start = time.perf_counter()
-    test_ad_resolve()
+    test_black_box_ad()
     print("Time used:", time.perf_counter() - t_start)

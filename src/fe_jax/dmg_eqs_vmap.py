@@ -1,6 +1,17 @@
 import jax
 import jax.numpy as jnp
 
+
+def safe_sqrt(x):
+    '''
+    sqrt with a finite derivative at 0. jnp.sqrt has an infinite derivative at 0. On the first step the state is
+    zero, and in reverse mode jnp.where sends a zero cotangent into the branch it does not use: 0 * inf = nan,
+    which reaches the parameters (docs/resolved_model_gradient.html, 5.3). The value is the same as jnp.sqrt.
+    '''
+    positive = x > 0
+    return jnp.where(positive, jnp.sqrt(jnp.where(positive, x, 1.0)), 0.0)
+
+
 def calc_I1(eps_d):
     '''
     calculate  first invariant of the stress 
@@ -63,46 +74,63 @@ def calc_yield_crit(stress_d,material_params_m):
     return yield_crit
 
 
-def calc_d(Y,d,tau0,dt,material_params_m, eps_cd,C_ss):
+def calc_tau(eps_cd, C_ss):
     '''
-    material_params_qm: jnp.ndarray,
-    prev_strain: jnp.ndarray,
+    damage threshold variable tau = sqrt(2 * strain energy)
+    input: eps_cd strain (Voigt), C_ss elastic stiffness
+    ouput: tau (0 at zero strain)
     '''
-    # Constants -  Material properties
-    E    = material_params_m[0]
-    nu   = material_params_m[1]
-    A    = material_params_m[2]
-    B    = material_params_m[3]
-    mu   = material_params_m[4]
-
-    # D_mat = compute_C_qss_matrix(E,nu)
-    # Compute the Strain energy
     DE = jnp.dot(C_ss, eps_cd)
     strain_energy = 0.5 * jnp.dot(eps_cd, DE)
-    
-    # damage threshold
-    tau = jnp.sqrt(2 * strain_energy)
+    return safe_sqrt(2 * strain_energy)
 
-    update_tau0 = jax.lax.cond(tau0 == 0,
-                        lambda x: tau.copy()*0.999,
-                        lambda x: tau0,
-                        operand=None)
-    
-    # Compute damage function, G
-    G = 1 - update_tau0/tau*(1-A) - A*jnp.exp(B*(update_tau0-tau))
+
+def calc_G(tau, tau0, material_params_m):
+    '''
+    damage function G
+    input: tau, and tau0 = the value of tau recorded at damage onset
+    ouput: G (set to 0 at zero strain, where tau = 0 and tau0 / tau is 0 / 0)
+    '''
+    A = material_params_m[2]
+    B = material_params_m[3]
+    tau_den = jnp.where(tau > 0, tau, 1.0)
+    G = 1 - tau0/tau_den*(1-A) - A*jnp.exp(B*(tau0-tau))
+    return jnp.where(tau > 0, G, 0.0)
+
+
+def calc_d_Y(G, Y, d, dt, material_params_m):
+    '''
+    viscous damage update: d grows while G is above the damage threshold Y, and Y moves toward G.
+    Both switches are kinks (the two branches agree at the switch), so AD is exact through them.
+    ouput: updated Y, updated d
+    '''
+    mu = material_params_m[4]
 
     # Compute current damage, d
-    update_d = jax.lax.cond(G-Y >= 0,
-                    lambda x: d + (mu * dt / (1 + mu * dt)) * (G - Y),
-                    lambda x: d,
-                    operand=None)
+    update_d = jnp.where(G - Y >= 0, d + (mu * dt / (1 + mu * dt)) * (G - Y), d)
 
     # Compute current damage thresh Y
     curr_damage_thresh = (Y + mu*dt*G) / (1 + mu*dt)
-    update_Y = jax.lax.cond(curr_damage_thresh > Y,
-                    lambda x: curr_damage_thresh,
-                    lambda x: Y,
-                    operand=None)
+    update_Y = jnp.where(curr_damage_thresh > Y, curr_damage_thresh, Y)
+
+    return update_Y, update_d
+
+
+def calc_d(Y,d,tau0,dt,material_params_m, eps_cd,C_ss):
+    '''
+    damage update of the standard model, used when the damage criterion is > 0
+    ouput: updated Y, updated d, tau0
+    '''
+    tau = calc_tau(eps_cd, C_ss)
+
+    # Record tau0 once, at the first step where the damage criterion is > 0; then it stays constant
+    update_tau0 = jax.lax.cond(tau0 == 0,
+                        lambda x: tau*0.999,
+                        lambda x: tau0,
+                        operand=None)
+
+    G = calc_G(tau, update_tau0, material_params_m)
+    update_Y, update_d = calc_d_Y(G, Y, d, dt, material_params_m)
 
     return update_Y, update_d, update_tau0
 
@@ -115,7 +143,7 @@ def calc_von_Mises(stress_cd):
     s11 = stress_cd[0]
     s22 = stress_cd[1]
     s12 = stress_cd[2]
-    return jnp.sqrt(s11**2 + s22**2 - s11 * s22 + 3.0 * s12**2)
+    return safe_sqrt(s11**2 + s22**2 - s11 * s22 + 3.0 * s12**2)
 
 
 def calc_H(von_mises,initial_VM,material_params_m):
@@ -165,20 +193,21 @@ def calc_Dmat_bar_increment(temp_tensor, Dmat_bar, H, temp_scalar):
     correction = Dmat_bar_increment * (-1.0 / (H + temp_scalar))
     return correction
 
-def calc_update_Dmat(material_params_qm, vM0, stress_cd,C_ss):
-    # Initalize
-    # Calculate von Mises stress
+def calc_plastic_increment(stress_cd, vM0, material_params_m, C_ss):
+    '''
+    plastic tangent increment delta_C, added to C_ss while yielding
+    input: stress_cd stress (Voigt), and vM0 = the von Mises stress recorded at yield onset
+    ouput: delta_C
+    At zero stress the yield direction dfdsigma is 0 / 0. A placeholder stress keeps the result and its derivative
+    finite; the yield criterion is < 0 at zero stress, so the switch keeps this increment off there.
+    '''
+    nonzero = jnp.any(stress_cd != 0)
+    stress_cd = jnp.where(nonzero, stress_cd, jnp.array([1.0, 0.0, 0.0]))
     von_Mises = calc_von_Mises(stress_cd)
 
-    # Update initial hardening von Mises
-    vM0 = jax.lax.cond(vM0 == 0,
-                        lambda x: von_Mises,
-                        lambda x: vM0,
-                        operand=None)
-
     # slope of the tangent line to the hardening portion of the material’s constitutive behavior
-    H = calc_H(von_Mises,vM0,material_params_qm)
-    
+    H = calc_H(von_Mises,vM0,material_params_m)
+
     # gradient of the von Mises yield function
     df_dsigma = calc_dfdsigma(stress_cd,von_Mises)
 
@@ -186,6 +215,22 @@ def calc_update_Dmat(material_params_qm, vM0, stress_cd,C_ss):
     temp_tensor = calc_temp_tensor(df_dsigma)
     temp_scalar = calc_temp_scalar(df_dsigma, C_ss)
 
-    C_ss_increment = calc_Dmat_bar_increment(temp_tensor,C_ss, H, temp_scalar)
+    return calc_Dmat_bar_increment(temp_tensor,C_ss, H, temp_scalar)
+
+
+def calc_update_Dmat(material_params_qm, vM0, stress_cd,C_ss):
+    '''
+    plastic update of the standard model, used when the yield criterion is > 0
+    ouput: vM0, delta_C
+    '''
+    von_Mises = calc_von_Mises(stress_cd)
+
+    # Record vM0 once, at the first step where the yield criterion is > 0; then it stays constant
+    vM0 = jax.lax.cond(vM0 == 0,
+                        lambda x: von_Mises,
+                        lambda x: vM0,
+                        operand=None)
+
+    C_ss_increment = calc_plastic_increment(stress_cd, vM0, material_params_qm, C_ss)
 
     return vM0, C_ss_increment
