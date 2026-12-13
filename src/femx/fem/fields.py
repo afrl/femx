@@ -24,12 +24,13 @@ def _get_lumped_project_jit(space: FunctionSpace) -> Callable[[jax.Array, jax.Ar
     cells = space.cells
     n_nodes = space.n_nodes
     m_lump = space.lumped_mass_diag
+    m_safe = jnp.where(m_lump != 0.0, m_lump, 1.0)
 
     @jax.jit
     def _project_lumped(q_flat: jax.Array, JxW: jax.Array) -> jax.Array:
         rhs_e = jnp.einsum("qn,eqk,eq->enk", phi, q_flat, JxW)
         rhs = jnp.zeros((n_nodes, q_flat.shape[2]), dtype=jnp.float64).at[cells].add(rhs_e)
-        return rhs / m_lump[:, None]
+        return rhs / m_safe[:, None]
 
     cache["lumped_l2"] = _project_lumped
     return _project_lumped
@@ -46,11 +47,15 @@ def _get_consistent_project_jit(space: FunctionSpace) -> Callable[[jax.Array, ja
     cells = space.cells
     n_nodes = space.n_nodes
     M_e = jnp.einsum("qn,qm,eq->enm", phi, phi, space_JxW)  # (E, N, N)
-    prec = JacobiPreconditioner.from_diagonal(space.consistent_mass_diag)
+    diag = space.consistent_mass_diag
+    unused_mask = diag <= 0.0
+    diag_safe = jnp.where(unused_mask, 1.0, diag)
+    prec = JacobiPreconditioner.from_diagonal(diag_safe)
 
     def _mass_matvec(v: jax.Array) -> jax.Array:
         y_e = jnp.einsum("enm,em->en", M_e, v[cells])
-        return jnp.zeros((n_nodes,), dtype=v.dtype).at[cells].add(y_e)
+        y = jnp.zeros((n_nodes,), dtype=v.dtype).at[cells].add(y_e)
+        return jnp.where(unused_mask, v, y)
 
     def _solve_one_comp(b_col: jax.Array) -> jax.Array:
         x_col, _ = solve_cg(
@@ -99,16 +104,15 @@ def _get_subset_project_jit(
     space_JxW_r = space.geometry.JxW[elem_idx_jax]  # (E_r, Q)
 
     if use_lumped:
-        w_n = jnp.sum(phi, axis=0)  # (N,) - wait: lumped mass is sum_q phi_qn * JxW_eq
         m_e = jnp.einsum("qn,eq->en", phi, space_JxW_r)
         m_lump_r = jnp.zeros((n_local,), dtype=jnp.float64).at[local_cells].add(m_e)
-        del w_n
+        m_lump_safe = jnp.where(m_lump_r != 0.0, m_lump_r, 1.0)
 
         @jax.jit
         def _project_sub_lumped(q_flat_r: jax.Array, JxW_r: jax.Array) -> jax.Array:
             rhs_e = jnp.einsum("qn,eqk,eq->enk", phi, q_flat_r, JxW_r)
             rhs_r = jnp.zeros((n_local, q_flat_r.shape[2]), dtype=jnp.float64).at[local_cells].add(rhs_e)
-            vals_r = rhs_r / m_lump_r[:, None]
+            vals_r = rhs_r / m_lump_safe[:, None]
             out = jnp.full((n_nodes, q_flat_r.shape[2]), jnp.nan, dtype=jnp.float64)
             return out.at[uniq_nodes].set(vals_r)
 
@@ -119,7 +123,7 @@ def _get_subset_project_jit(
     M_e_r = jnp.einsum("qn,qm,eq->enm", phi, phi, space_JxW_r)  # (E_r, N, N)
     diag_e_r = jnp.diagonal(M_e_r, axis1=1, axis2=2)  # (E_r, N)
     diag_r = jnp.zeros((n_local,), dtype=jnp.float64).at[local_cells].add(diag_e_r)
-    prec_r = JacobiPreconditioner.from_diagonal(diag_r)
+    prec_r = JacobiPreconditioner.from_diagonal(jnp.where(diag_r > 0.0, diag_r, 1.0))
 
     def _mass_matvec_r(v: jax.Array) -> jax.Array:
         y_e = jnp.einsum("enm,em->en", M_e_r, v[local_cells])
@@ -157,7 +161,7 @@ class FieldOutput:
     Attributes
     ----------
     name : str
-        Derived quantity identifier (e.g. ``"stress"``, ``"strain"``, ``"heat_flux"``).
+        Derived quantity identifier (e.g. ``"stress"``, ``"strain"``, ``"flux"``).
     quadrature_values : jax.Array of shape ``(E, Q, *val_shape)``, float64
         Values evaluated at physical quadrature points.
     quadrature_coords : jax.Array of shape ``(E, Q, D)``, float64
@@ -169,7 +173,7 @@ class FieldOutput:
     element_indices : np.ndarray of shape ``(E_sub,)``, optional
         When this field is restricted to a single mesh region (e.g. via
         ``sol.compute_derived(name, region=...)``), holds the corresponding
-        global element indices.  ``None`` denotes all elements of ``space``.
+        global element indices. ``None`` denotes all elements of ``space``.
     """
 
     name: str
@@ -218,7 +222,7 @@ class FieldOutput:
             When ``True``, performs independent subdomain $L^2$ projections on
             each tagged material region in ``space.mesh.cell_tags``, avoiding
             cross-interface smearing of discontinuous fields (such as tangential
-            stress or plastic strain).  Returns ``dict[str | int, jax.Array]``
+            stress or plastic strain). Returns ``dict[str | int, jax.Array]``
             keyed by region name (from ``mesh.region_names``) or integer tag,
             where each array has shape ``(V, *val_shape)`` with ``NaN`` on
             vertices outside that region.

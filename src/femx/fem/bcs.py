@@ -159,13 +159,20 @@ def compile_dirichlet_bcs(
             continue
         coords = space.mesh.vertices[bc.nodes]
         if bc.component is not None:
-            dofs = space.dof_index(bc.nodes, component=bc.component)
+            dofs = space.dof_index(bc.nodes, component=bc.component, enrichment=0)
             vals = _evaluate_bc_values(bc.value, coords, space.n_components, bc.component)
         else:
-            dofs = space.dof_index(bc.nodes, component=None)
+            dofs = space.dof_index(bc.nodes, component=None, enrichment=0)
             vals = _evaluate_bc_values(bc.value, coords, space.n_components, None).ravel()
         assigned[dofs] = True
         val_buf[dofs] = vals
+
+        # Vertex-shifted nodal PU enrichment DOFs vanish on Dirichlet boundaries.
+        if space.n_nodal_enrichments > 0:
+            enrich_dofs = space.enrichment_dof_index(bc.nodes, component=bc.component)
+            if enrich_dofs.size > 0:
+                assigned[enrich_dofs] = True
+                val_buf[enrich_dofs] = 0.0
 
     dep_dofs = np.flatnonzero(assigned).astype(np.int32)
     dep_vals = val_buf[dep_dofs]
@@ -263,11 +270,10 @@ def integrate_neumann_bc(space: FunctionSpace, bc: NeumannBC) -> jax.Array:
         if facets.shape[0] == 0:
             return f_nodes
 
-        if space.dim == 1:
+        fct = space.mesh.cell_type.facet_cell_type
+        if fct is None:
             fg = compute_facet_geometry(space.mesh.vertices, facets)
         else:
-            fct = space.mesh.cell_type.facet_cell_type
-            assert fct is not None
             fref = get_reference_element(fct, space.mesh.degree)
             fquad = make_quadrature(fct, fref.default_quadrature_degree())
             fg = compute_facet_geometry(space.mesh.vertices, facets, fref, fquad)
@@ -291,6 +297,126 @@ def integrate_neumann_bc(space: FunctionSpace, bc: NeumannBC) -> jax.Array:
         f_facet = jnp.einsum("qn,fqu,fq->fnu", fg.phi, t_q, fg.dsW)
         facets_jax = jnp.asarray(facets, dtype=jnp.int32)
         return f_nodes.at[facets_jax].add(f_facet)
+
+    raise ValueError(f"Unknown NeumannBC kind: {bc.kind!r}")
+
+
+def _map_facets_to_parent_cells(
+    space: FunctionSpace,
+    facets: np.ndarray,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Map each boundary facet to ``(parent_cell_idx, local_facet_idx)``."""
+    cells = space.mesh.cells
+    local_facets = space.element.facet_local_nodes
+    lookup: dict[tuple[int, ...], tuple[int, int]] = {}
+    for e in range(cells.shape[0]):
+        cell = cells[e]
+        for lf, lnodes in enumerate(local_facets):
+            key = tuple(sorted(int(cell[i]) for i in lnodes))
+            lookup[key] = (e, lf)
+
+    parent_cells = np.empty((facets.shape[0],), dtype=np.int32)
+    local_idx = np.empty((facets.shape[0],), dtype=np.int32)
+    for f in range(facets.shape[0]):
+        key = tuple(sorted(int(v) for v in facets[f]))
+        if key not in lookup:
+            raise ValueError(f"Facet {facets[f].tolist()} not found in mesh cells.")
+        parent_cells[f], local_idx[f] = lookup[key]
+    return parent_cells, local_idx
+
+
+def integrate_neumann_bc_dofs(space: FunctionSpace, bc: NeumannBC) -> jax.Array:
+    """Integrate a :class:`NeumannBC` directly into a global DOF load vector ``(n_dofs,)``.
+
+    Handles standard spaces, shifted nodal Partition-of-Unity test spaces (evaluating
+    the exact facet trace of ``test_basis``), and spaces with interior bubbles (whose
+    boundary traces vanish identically).
+    """
+    if space.n_nodal_enrichments == 0:
+        f_nodes = integrate_neumann_bc(space, bc)  # (V, U)
+        if space.n_dofs == space.n_nodal_global_dofs:
+            return f_nodes.ravel()
+        out = space.zeros()
+        return out.at[: space.n_nodal_global_dofs].set(f_nodes.ravel())
+
+    # Enriched nodal PU space:
+    u_comp = space.n_components
+    out = space.zeros()
+
+    if bc.kind == "nodal":
+        # Shifted nodal PU test functions vanish at every mesh vertex, so nodal
+        # point loads act purely on primary vertex DOFs (slot 0).
+        assert bc.nodes is not None
+        if bc.nodes.size == 0:
+            return out
+        coords = space.mesh.vertices[bc.nodes]
+        vals = _evaluate_bc_values(bc.value, coords, u_comp, bc.component)
+        dofs = jnp.asarray(
+            space.dof_index(bc.nodes, component=bc.component, enrichment=0),
+            dtype=jnp.int32,
+        )
+        return out.at[dofs].add(jnp.asarray(vals, dtype=jnp.float64).ravel())
+
+    if bc.kind == "boundary":
+        assert bc.facets is not None
+        facets = bc.facets
+        if facets.shape[0] == 0:
+            return out
+        fct = space.mesh.cell_type.facet_cell_type
+        if fct is None:
+            # 0D point facets: shifted PU modes vanish at mesh vertices.
+            f_nodes = integrate_neumann_bc(space, bc)
+            prim_dofs = jnp.asarray(
+                space.dof_index(
+                    np.arange(space.n_nodes, dtype=np.int32), component=None, enrichment=0
+                ),
+                dtype=jnp.int32,
+            )
+            return out.at[prim_dofs].add(f_nodes.ravel())
+
+        fref = get_reference_element(fct, space.mesh.degree)
+        fquad = make_quadrature(fct, max(fref.default_quadrature_degree() + 2, 4))
+        fg = compute_facet_geometry(space.mesh.vertices, facets, fref, fquad)
+
+        n_facets, n_qf, dim = fg.x_q.shape
+        x_flat = np.asarray(fg.x_q, dtype=np.float64).reshape(n_facets * n_qf, dim)
+        vals = _evaluate_bc_values(bc.value, x_flat, u_comp, bc.component)
+        if bc.component is not None:
+            comp = int(bc.component)
+            t_q = jnp.zeros((n_facets, n_qf, u_comp), dtype=jnp.float64)
+            t_q = t_q.at[:, :, comp].set(
+                jnp.asarray(vals, dtype=jnp.float64).reshape(n_facets, n_qf)
+            )
+        else:
+            t_q = jnp.asarray(vals, dtype=jnp.float64).reshape(n_facets, n_qf, u_comp)
+
+        # Map facet quadrature points into each owning cell's reference coordinates
+        # and evaluate the exact test_basis trace.
+        parent_cells, local_fidx = _map_facets_to_parent_cells(space, facets)
+        ref_nodes = space.element.reference_nodes  # (N, P)
+        p_dim = space.element.parametric_dim
+        local_facets = space.element.facet_local_nodes
+        phi_f = np.asarray(fg.phi, dtype=np.float64)  # (Q_f, N_f)
+
+        xi_cells = np.zeros((n_facets, n_qf, p_dim), dtype=np.float64)
+        for f in range(n_facets):
+            lnodes = list(local_facets[int(local_fidx[f])])
+            # Align facet node ordering with owning cell's local facet node ordering.
+            cell_verts = space.mesh.cells[int(parent_cells[f])]
+            cell_facet_global = [int(cell_verts[i]) for i in lnodes]
+            perm = [cell_facet_global.index(int(v)) for v in facets[f]]
+            ordered_ref = ref_nodes[[lnodes[p] for p in perm]]  # (N_f, P)
+            xi_cells[f] = phi_f @ ordered_ref  # (Q_f, P)
+
+        assert space.test_basis is not None
+        n_nodal_loc = space.n_local_nodal_shape_functions
+        test_vals = jax.vmap(
+            jax.vmap(lambda pt: space.test_basis.eval_point(pt)[:n_nodal_loc])
+        )(jnp.asarray(xi_cells, dtype=jnp.float64))  # (F, Q_f, N_nodal)
+
+        f_local = jnp.einsum("fqn,fqu,fq->fnu", test_vals, t_q, fg.dsW).reshape(n_facets, -1)
+        facet_dofs = space.nodal_elem_dofs[jnp.asarray(parent_cells, dtype=jnp.int32)]
+        return out.at[facet_dofs].add(f_local)
 
     raise ValueError(f"Unknown NeumannBC kind: {bc.kind!r}")
 
@@ -406,16 +532,17 @@ class PeriodicBC:
                     off_val = float(off_arr[idx, c_pos])
                 else:
                     raise ValueError(f"Unsupported PeriodicBC offset shape {off_arr.shape}.")
-                s_dof = int(s_node) * space.n_components + int(comp)
-                m_dof = int(m_node) * space.n_components + int(comp)
-                mpcs.append(
-                    MultiPointConstraint(
-                        dependent_dof=s_dof,
-                        independent_dofs=(m_dof,),
-                        weights=(1.0,),
-                        offset=off_val,
+                for slot in range(space.n_dofs_per_node):
+                    s_dof = int(space.dof_index(int(s_node), component=int(comp), enrichment=slot)[0])
+                    m_dof = int(space.dof_index(int(m_node), component=int(comp), enrichment=slot)[0])
+                    mpcs.append(
+                        MultiPointConstraint(
+                            dependent_dof=s_dof,
+                            independent_dofs=(m_dof,),
+                            weights=(1.0,),
+                            offset=off_val if slot == 0 else 0.0,
+                        )
                     )
-                )
         return mpcs
 
 

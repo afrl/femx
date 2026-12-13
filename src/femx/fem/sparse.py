@@ -9,6 +9,7 @@ is provided by ``jetsci``.
 from __future__ import annotations
 
 from dataclasses import dataclass
+from typing import Sequence
 
 import jax
 import jax.numpy as jnp
@@ -78,27 +79,30 @@ class SparsityPattern:
         )
 
 
-def build_sparsity_pattern(
-    elem_dofs: np.ndarray | jax.Array,
+def build_coupled_sparsity_pattern(
+    dof_blocks: Sequence[np.ndarray | jax.Array],
     n_dofs: int,
 ) -> SparsityPattern:
-    """Build a CSR :class:`SparsityPattern` from element DOF connectivity.
+    """Build a multi-block CSR :class:`SparsityPattern` from a sequence of element DOF blocks.
 
-    Guarantees that every diagonal entry ``(i, i)`` for ``0 <= i < n_dofs``
-    is present in the sparsity graph (even for isolated DOFs) and that column
-    indices are strictly sorted ascending within every row.
+    Each block ``b`` has shape ``(E_b, n_edofs_b)``. The resulting ``elem_to_csr``
+    has length ``sum_b E_b * n_edofs_b**2``, allowing bulk and auxiliary
+    interface/contact element matrices to be assembled into a single GPU
+    :class:`CSRMatrix` in one fused scatter-add.
     """
     n_dofs = int(n_dofs)
     if n_dofs < 0:
         raise ValueError(f"n_dofs must be non-negative, got {n_dofs}")
 
-    edofs = np.asarray(elem_dofs, dtype=np.int64)
-    if edofs.ndim != 2:
-        raise ValueError(
-            f"elem_dofs must be a 2D array of shape (E, n_edofs), got shape {edofs.shape}"
-        )
+    parsed_blocks: list[np.ndarray] = []
+    for block in dof_blocks:
+        edofs = np.asarray(block, dtype=np.int64)
+        if edofs.ndim != 2:
+            raise ValueError(
+                f"elem_dofs must be a 2D array of shape (E, n_edofs), got shape {edofs.shape}"
+            )
+        parsed_blocks.append(edofs)
 
-    n_elems, n_edofs = edofs.shape
     if n_dofs == 0:
         empty_i32 = jnp.zeros((0,), dtype=jnp.int32)
         return SparsityPattern(
@@ -111,24 +115,27 @@ def build_sparsity_pattern(
             elem_to_csr=empty_i32,
         )
 
-    if edofs.size > 0:
-        if edofs.min() < 0 or edofs.max() >= n_dofs:
-            raise ValueError(
-                f"elem_dofs entries must lie in [0, {n_dofs}), "
-                f"got range [{int(edofs.min())}, {int(edofs.max())}]"
-            )
+    r_parts: list[np.ndarray] = []
+    c_parts: list[np.ndarray] = []
+    n_elem_entries = 0
 
-    n_elem_entries = n_elems * n_edofs * n_edofs
-    if n_elem_entries > 0:
-        r_elem = np.repeat(edofs, n_edofs, axis=1).ravel()
-        c_elem = np.tile(edofs, (1, n_edofs)).ravel()
-    else:
-        r_elem = np.empty((0,), dtype=np.int64)
-        c_elem = np.empty((0,), dtype=np.int64)
+    for edofs in parsed_blocks:
+        if edofs.size > 0:
+            if edofs.min() < 0 or edofs.max() >= n_dofs:
+                raise ValueError(
+                    f"elem_dofs entries must lie in [0, {n_dofs}), "
+                    f"got range [{int(edofs.min())}, {int(edofs.max())}]"
+                )
+        n_elems_b, n_edofs_b = edofs.shape
+        n_entries_b = n_elems_b * n_edofs_b * n_edofs_b
+        if n_entries_b > 0:
+            r_parts.append(np.repeat(edofs, n_edofs_b, axis=1).ravel())
+            c_parts.append(np.tile(edofs, (1, n_edofs_b)).ravel())
+            n_elem_entries += n_entries_b
 
     diag_dofs = np.arange(n_dofs, dtype=np.int64)
-    r_all = np.concatenate((r_elem, diag_dofs))
-    c_all = np.concatenate((c_elem, diag_dofs))
+    r_all = np.concatenate((*r_parts, diag_dofs)) if r_parts else diag_dofs
+    c_all = np.concatenate((*c_parts, diag_dofs)) if c_parts else diag_dofs
 
     # Row-major 64-bit pair encoding guarantees sorted (row, col) order from np.unique.
     stride = np.int64(n_dofs)
@@ -169,6 +176,19 @@ def build_sparsity_pattern(
         ell_indices=ell_indices,
         ell_mask=ell_mask,
     )
+
+
+def build_sparsity_pattern(
+    elem_dofs: np.ndarray | jax.Array,
+    n_dofs: int,
+) -> SparsityPattern:
+    """Build a CSR :class:`SparsityPattern` from element DOF connectivity.
+
+    Guarantees that every diagonal entry ``(i, i)`` for ``0 <= i < n_dofs``
+    is present in the sparsity graph (even for isolated DOFs) and that column
+    indices are strictly sorted ascending within every row.
+    """
+    return build_coupled_sparsity_pattern((elem_dofs,), n_dofs)
 
 
 def _gather_ell_data(
