@@ -1,16 +1,17 @@
 """
 Smoothing (the smoothed update): a variant of the standard update damage_elastic_isotropic_vmap
-(linear_elasticity_dmg.py) in which the two initiation switches are smoothed. It is one of the methods the
-paper compares with FD, black-box AD and the event-resolved update (linear_elasticity_dmg_resolved.py).
+(linear_elasticity_dmg.py) in which the two initiation switches are smoothed. It is a baseline for comparison
+with FD, Black-box AD and the event-resolved update (linear_elasticity_dmg_resolved.py).
 
 Both initiation switches (damage criterion, yield criterion) become a sigmoid of the lagged criterion,
 s = sigmoid(c / (alpha * c_ref)), with c_ref = 2 eps_c eps_t for damage and 2 sigmay_c sigmay_t for yield
-(the criterion value at zero strain or stress). The switched update is weighted by s.
+(the criterion at zero strain or stress is -c_ref). The switched update is weighted by s.
 
 The recorded initiation values tau0 and vM0 cannot be weighted the same way, since they are recorded once.
 They become smoothed first-crossing records:
-    tau0 = sum_k w_k tau_k / sum_k w_k,   with w_k = s_k prod_{j<k} (1 - s_j),
-carried as an accumulated sum and a record fraction L = sum_k w_k.
+    tau0 = sum_k w_k 0.999 tau_k / sum_k w_k,   with w_k = s_k prod_{j<k} (1 - s_j),
+and the same for vM0 with the von Mises stress (no 0.999 factor), as in the standard update. Each is carried
+as an accumulated sum and a record fraction L = sum_k w_k.
 As alpha -> 0 this is the standard update. Any alpha > 0 changes the forward result, also before initiation,
 where s > 0.
 

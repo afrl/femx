@@ -6,7 +6,7 @@ def safe_sqrt(x):
     '''
     sqrt with a finite derivative at 0. jnp.sqrt has an infinite derivative at 0. On the first step the state is
     zero, and in reverse mode jnp.where sends a zero cotangent into the branch it does not use: 0 * inf = nan,
-    which reaches the parameters (docs/resolved_model_gradient.html, 5.3). The value is the same as jnp.sqrt.
+    which reaches the parameters. The value is the same as jnp.sqrt.
     '''
     positive = x > 0
     return jnp.where(positive, jnp.sqrt(jnp.where(positive, x, 1.0)), 0.0)
@@ -14,10 +14,9 @@ def safe_sqrt(x):
 
 def calc_I1(eps_d):
     '''
-    calculate  first invariant of the stress 
-    input: s11,s22,s12 are the stress tensors
-    
-    return: I1 stress
+    calculate first invariant of a strain or stress (used for both)
+    input: eps_d = [x11, x22, x12] in Voigt order
+    output: I1
     '''
     e11 = eps_d[0]
     e22 = eps_d[1]
@@ -26,9 +25,9 @@ def calc_I1(eps_d):
 
 def calc_J2(eps_d):
     '''
-    calculate second invariant of the deviatoric stress 
-    input: s11,s22,s12 are the stress tensors
-    ouput: J2 stress
+    calculate second invariant of the deviatoric part of a strain or stress (used for both)
+    input: eps_d = [x11, x22, x12] in Voigt order
+    output: J2
     '''
     e11 = eps_d[0]
     e22 = eps_d[1]
@@ -38,14 +37,13 @@ def calc_J2(eps_d):
 
 def calc_dmg_crit(eps_d,material_params_m):
     '''
-    calculate yield criterion  
-    input: 
-        J2: second invariant of the deviatoric stress 
-        I1: first invariant of the stress 
-        sigmay_c: dmg strengths of the epoxy under compression
-        sigmay_t: dmg strengths of the epoxy under tension
-    ouput: yield_criterion
-    '''        
+    calculate damage criterion (damage starts where it is > 0)
+    input:
+        eps_d: strain (Voigt), from which J2 and I1 are computed
+        eps_c: damage strain of the epoxy under compression (material_params_m[5])
+        eps_t: damage strain of the epoxy under tension (material_params_m[6])
+    output: dmg_crit
+    '''
     eps_c = material_params_m[5]
     eps_t = material_params_m[6]
 
@@ -57,14 +55,13 @@ def calc_dmg_crit(eps_d,material_params_m):
 
 def calc_yield_crit(stress_d,material_params_m):
     '''
-    calculate yield criterion  
-    input: 
-        J2: second invariant of the deviatoric stress 
-        I1: first invariant of the stress 
-        sigmay_c: yield strengths of the epoxy under compression
-        sigmay_t: yield strengths of the epoxy under tension
-    ouput: yield_criterion
-    '''        
+    calculate yield criterion (yield starts where it is > 0)
+    input:
+        stress_d: stress (Voigt), from which J2 and I1 are computed
+        sigmay_c: yield strength of the epoxy under compression (material_params_m[7])
+        sigmay_t: yield strength of the epoxy under tension (material_params_m[8])
+    output: yield_crit
+    '''
     sig_c = material_params_m[7]
     sig_t = material_params_m[8]
 
@@ -78,7 +75,7 @@ def calc_tau(eps_cd, C_ss):
     '''
     damage threshold variable tau = sqrt(2 * strain energy)
     input: eps_cd strain (Voigt), C_ss elastic stiffness
-    ouput: tau (0 at zero strain)
+    output: tau (0 at zero strain)
     '''
     DE = jnp.dot(C_ss, eps_cd)
     strain_energy = 0.5 * jnp.dot(eps_cd, DE)
@@ -89,7 +86,7 @@ def calc_G(tau, tau0, material_params_m):
     '''
     damage function G
     input: tau, and tau0 = the value of tau recorded at damage onset
-    ouput: G (set to 0 at zero strain, where tau = 0 and tau0 / tau is 0 / 0)
+    output: G (set to 0 at zero strain, where tau = 0 and tau0 / tau is 0 / 0)
     '''
     A = material_params_m[2]
     B = material_params_m[3]
@@ -102,7 +99,7 @@ def calc_d_Y(G, Y, d, dt, material_params_m):
     '''
     viscous damage update: d grows while G is above the damage threshold Y, and Y moves toward G.
     Both switches are kinks (the two branches agree at the switch), so AD is exact through them.
-    ouput: updated Y, updated d
+    output: updated Y, updated d
     '''
     mu = material_params_m[4]
 
@@ -119,7 +116,7 @@ def calc_d_Y(G, Y, d, dt, material_params_m):
 def calc_d(Y,d,tau0,dt,material_params_m, eps_cd,C_ss):
     '''
     damage update of the standard model, used when the damage criterion is > 0
-    ouput: updated Y, updated d, tau0
+    output: updated Y, updated d, tau0
     '''
     tau = calc_tau(eps_cd, C_ss)
 
@@ -138,7 +135,7 @@ def calc_von_Mises(stress_cd):
     '''
     calculate von mises stress 
     input: s11,s22,s12 are the stress tensors
-    ouput: von mises stress
+    output: von mises stress
     '''    
     s11 = stress_cd[0]
     s22 = stress_cd[1]
@@ -153,7 +150,7 @@ def calc_H(von_mises,initial_VM,material_params_m):
         H_ro, n_ro: Epoxy hardening properties
         initial_VM
         von_mises
-    ouput: H
+    output: H
     '''   
     H_ro = material_params_m[9]
     n_ro = material_params_m[10]
@@ -164,7 +161,7 @@ def calc_dfdsigma(stress_cd, von_Mises):
     '''
     calculate gradient of the von Mises yield function
     input: s11,s22,s12 are the stress tensors
-    ouput: dfdsigma
+    output: dfdsigma
     '''        
     s11 = stress_cd[0]
     s22 = stress_cd[1]
@@ -197,9 +194,10 @@ def calc_plastic_increment(stress_cd, vM0, material_params_m, C_ss):
     '''
     plastic tangent increment delta_C, added to C_ss while yielding
     input: stress_cd stress (Voigt), and vM0 = the von Mises stress recorded at yield onset
-    ouput: delta_C
+    output: delta_C
     At zero stress the yield direction dfdsigma is 0 / 0. A placeholder stress keeps the result and its derivative
-    finite; the yield criterion is < 0 at zero stress, so the switch keeps this increment off there.
+    finite. The yield criterion is < 0 at zero stress, so the standard and event-resolved updates give this
+    increment weight 0 there; the smoothed update gives it weight sigmoid(-1 / alpha), which is small but not 0.
     '''
     nonzero = jnp.any(stress_cd != 0)
     stress_cd = jnp.where(nonzero, stress_cd, jnp.array([1.0, 0.0, 0.0]))
@@ -221,7 +219,7 @@ def calc_plastic_increment(stress_cd, vM0, material_params_m, C_ss):
 def calc_update_Dmat(material_params_qm, vM0, stress_cd,C_ss):
     '''
     plastic update of the standard model, used when the yield criterion is > 0
-    ouput: vM0, delta_C
+    output: vM0, delta_C
     '''
     von_Mises = calc_von_Mises(stress_cd)
 

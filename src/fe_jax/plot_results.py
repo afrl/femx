@@ -7,8 +7,8 @@ plot_comparison() writes three figures into the run's output folder:
 
 It reads the VTK series written during the run, so call it after the timed solve.
 
-plot_dmg_sensitivity() plots a single-material-point damage run (tests/test_dmg_grad.py,
-tests/test_fd_sensitivity.py) against applied strain, on 3x4 grids with the legend in the last panel:
+plot_dmg_sensitivity() plots a single-material-point AD run (tests/test_sensitivity_mat_point_black_box.py,
+_event_resolved.py and _smoothing.py) against applied strain, on 3x4 grids with the legend in the last panel:
   - <prefix>_param_grads.png : p * ds11/dp of the 11 matrix parameters
   - <prefix>_isvs.png        : the 11 ISVs
 
@@ -227,11 +227,12 @@ def dmg_onsets(strain, isv_ti):
             for name, i in (('first yield', 9), ('damage onset', 8)) if np.any(isv_ti[:, i] > 0)}
 
 
-def plot_grid_vs_strain(strain, curves, titles, save_path, onsets, ylabel=None):
+def plot_grid_vs_strain(strain, curves, titles, save_path, onsets, ylabel=None, suptitle=None):
     """Column k of every curve against strain (%) in panel k of a 3x4 grid, legend in the 12th panel.
 
-    curves : list of (values_tk, label, plot kwargs), drawn in order (later on top)
-    onsets : {name in ONSET_STYLES: strain (%)}, drawn as vertical lines in every panel
+    curves   : list of (values_tk, label, plot kwargs), drawn in order (later on top)
+    onsets   : {name in ONSET_STYLES: strain (%)}, drawn as vertical lines in every panel
+    suptitle : optional title above the whole grid
     """
     with matplotlib.rc_context({'font.size': 14}):
         fig = Figure(figsize=(18, 11))
@@ -252,6 +253,8 @@ def plot_grid_vs_strain(strain, curves, titles, save_path, onsets, ylabel=None):
         ax.flat[-1].axis('off')
         handles, labels = ax.flat[0].get_legend_handles_labels()
         ax.flat[-1].legend(handles, labels, loc='center', frameon=False, ncol=1 if len(handles) <= 8 else 2)
+        if suptitle is not None:
+            fig.suptitle(suptitle)
         fig.tight_layout()
         fig.savefig(save_path, bbox_inches='tight', dpi=DPI)
 
@@ -263,7 +266,7 @@ def plot_dmg_sensitivity(strain, sens_tm, isv_ti, out_dir, prefix, label):
     sens_tm : p * ds11/dp (MPa), shape (T, 11)
     isv_ti  : ISVs after each step, shape (T, 11); vM0 > 0 and tau0 > 0 mark the yield and damage onsets
     prefix  : file names are <prefix>_param_grads.png and <prefix>_isvs.png in out_dir
-    label   : legend entry of the curves, e.g. 'AD' or 'FD, h = 5e-02'
+    label   : legend entry of the curves, e.g. 'Black-box AD' or 'FD, h = 5e-02'
     """
     strain = 100 * np.asarray(strain)
     onsets = dmg_onsets(strain, isv_ti)

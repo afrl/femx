@@ -2,9 +2,8 @@
 Event-resolving variant of damage_elastic_isotropic_vmap (linear_elasticity_dmg.py).
 
 This changes the forward result, by O(dt), so that the result is a continuous function of the material
-parameters. Plain AD then differentiates
-it exactly, and AD agrees with small-h FD. Two things change, both on the step where the damage or yield
-criterion changes sign:
+parameters. AD of this update is then exact, and it agrees with small-h FD. Two things change, both on the
+step where the damage or yield criterion changes sign:
   1. Partial onset step: the switched update (damage, or the plastic tangent increment) is applied only
      for the fraction of the crossing interval on the active side of the criterion, instead of all or
      nothing.
@@ -19,10 +18,6 @@ The criteria are lagged one step, as in the original, so the crossing lies betwe
 back and the previous state. Damage stays explicit, and the stress stays linear in the current strain.
 
 ISV layout (17): [prev_eps(3), prev_stress(3), d, Y, tau0, vM0, dt, prev2_eps(3), prev2_stress(3)]
-
-Formulation, why the plain gradient misses the onset terms, how the gradient is computed through the FE
-solve, and the JAX-specific choices: docs/resolved_model_gradient.html
-(published at https://claude.ai/artifact/BeBYypP7rYAFC4ySc2LDr7).
 
 """
 import jax

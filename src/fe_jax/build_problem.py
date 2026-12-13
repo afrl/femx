@@ -95,7 +95,9 @@ def build_problem(num_fib, t_total, param_names, strain_max=0.012, solver_option
     Returns
         default            : forward, theta_nominal
         return_damage=True : forward, theta_nominal, matrix_element_areas
-        field_param given  : forward, theta_nominal, field_size (number of entries forward expects in field)
+        field_param given  : forward, theta_nominal, field_size (number of entries forward expects in field).
+                             With return_damage=True as well, forward still returns (s11, damage), but
+                             matrix_element_areas is not returned.
 
     forward(theta) returns the global s11 after every load step, shape (t_total,).
     theta_nominal holds the nominal values (NOMINAL) of param_names.
@@ -145,7 +147,8 @@ def build_problem(num_fib, t_total, param_names, strain_max=0.012, solver_option
                 constitutive_model = matrix_model
                 # e11, e22, e12, s11, s22, s12, D, Y, tau0, vM0, dt
                 # (the event-resolved model stores 6 more: the previous strain and stress;
-                #  the smoothing model stores 3 more: the two record fractions and alpha)
+                #  the smoothing model keeps weighted sums in the tau0 and vM0 slots and stores 3 more:
+                #  the two record fractions and alpha)
                 internal_state = jnp.zeros((E, Q, n_isv_matrix))
                 internal_state = internal_state.at[:, :, 10].set(dt)
                 if smooth_alpha is not None:
