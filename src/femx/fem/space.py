@@ -22,8 +22,17 @@ from ..reference.basis import (
     validate_learned_basis,
 )
 from ..reference.elements import ReferenceElement, get_reference_element
+from ..reference.learned_quadrature import (
+    LearnedQuadrature,
+    validate_learned_quadrature,
+)
 from ..reference.quadrature import QuadratureRule, make_quadrature
-from .geometry import ElementGeometry, compute_element_geometry, evaluate_basis_physical
+from .geometry import (
+    ElementGeometry,
+    compute_element_geometry,
+    compute_element_geometry_jax,
+    evaluate_basis_physical,
+)
 from .sparse import SparsityPattern, build_sparsity_pattern
 
 
@@ -44,7 +53,7 @@ class FunctionSpace:
         mesh: Mesh,
         n_components: int = 1,
         element: ReferenceElement | None = None,
-        quadrature: QuadratureRule | None = None,
+        quadrature: QuadratureRule | LearnedQuadrature | None = None,
         quadrature_degree: int | None = None,
         *,
         trial_basis: TrialBasis | None = None,
@@ -52,6 +61,7 @@ class FunctionSpace:
         condense_interior: bool = True,
         cell_features: np.ndarray | jax.Array | None = None,
         validate_basis: bool = True,
+        validate_quadrature: bool = True,
         hessian_tol: float = 1e-8,
     ) -> None:
         if int(n_components) < 1:
@@ -129,7 +139,10 @@ class FunctionSpace:
         self._condense_interior: bool = bool(condense_interior) and (self._n_interior_bubbles > 0)
         self._hessian_tol: float = float(hessian_tol)
 
-        # Optional per-element features z_e conditioned into learned trial bases.
+        # Optional per-element features z_e conditioned into learned trial bases and/or learned quadrature.
+        learned_quad: LearnedQuadrature | None = (
+            quadrature if isinstance(quadrature, LearnedQuadrature) else None
+        )
         if cell_features is not None:
             cf = jnp.asarray(cell_features, dtype=jnp.float64)
             if cf.ndim == 1:
@@ -147,6 +160,15 @@ class FunctionSpace:
                     f"cell_features has F={cf.shape[1]}, but trial_basis expects "
                     f"n_cell_features={self._trial_basis.n_cell_features}."
                 )
+            if (
+                learned_quad is not None
+                and learned_quad.n_cell_features > 0
+                and cf.shape[1] != learned_quad.n_cell_features
+            ):
+                raise ValueError(
+                    f"cell_features has F={cf.shape[1]}, but learned quadrature expects "
+                    f"n_cell_features={learned_quad.n_cell_features}."
+                )
             self._cell_features: jax.Array | None = cf
         else:
             if self._trial_basis is not None and self._trial_basis.n_cell_features > 0:
@@ -154,39 +176,94 @@ class FunctionSpace:
                     f"trial_basis requires cell_features of shape ({mesh.n_cells}, "
                     f"{self._trial_basis.n_cell_features}), got None."
                 )
-            self._cell_features = None
+            if learned_quad is not None and learned_quad.is_per_element:
+                if learned_quad.n_cell_features > 0:
+                    raise ValueError(
+                        f"Per-element learned quadrature requires cell_features of shape "
+                        f"({mesh.n_cells}, {learned_quad.n_cell_features}), got None."
+                    )
+                self._cell_features = jnp.zeros((mesh.n_cells, 1), dtype=jnp.float64)
+            else:
+                self._cell_features = None
 
-        if quadrature is None:
-            if quadrature_degree is not None:
-                qdeg = int(quadrature_degree)
-            elif self._trial_basis is not None and self._test_basis is not None:
-                qdeg = max(
-                    self._trial_basis.default_quadrature_degree(),
-                    self._test_basis.default_quadrature_degree(),
+        self._learned_quadrature: LearnedQuadrature | None = learned_quad
+        self._vertices_jax: jax.Array = jnp.asarray(mesh.vertices, dtype=jnp.float64)
+        self._cells_jax: jax.Array = jnp.asarray(mesh.cells, dtype=jnp.int32)
+
+        if learned_quad is not None:
+            if learned_quad.cell_type != mesh.cell_type:
+                raise ValueError(
+                    f"Learned quadrature cell_type ({learned_quad.cell_type}) does not match "
+                    f"mesh cell_type ({mesh.cell_type})."
+                )
+            if validate_quadrature:
+                z_sample = (
+                    self._cell_features[: min(4, mesh.n_cells)]
+                    if self._cell_features is not None and mesh.n_cells > 0
+                    else None
+                )
+                validate_learned_quadrature(
+                    learned_quad,
+                    learned_quad.default_params(),
+                    cell_features_sample=z_sample,
+                )
+            q_pts, q_wts = learned_quad.evaluate_jax(
+                learned_quad.default_params(),
+                cell_features=self._cell_features,
+            )
+            self._quad_points_jax: jax.Array = q_pts
+            self._quad_weights_jax: jax.Array = q_wts
+            if learned_quad.is_per_element:
+                pts_snap = np.asarray(q_pts[0] if mesh.n_cells > 0 else np.zeros((learned_quad.n_points, element.parametric_dim)), dtype=np.float64).copy()
+                wts_snap = np.asarray(q_wts[0] if mesh.n_cells > 0 else np.zeros((learned_quad.n_points,)), dtype=np.float64).copy()
+                pts_snap.setflags(write=False)
+                wts_snap.setflags(write=False)
+                self._quadrature: QuadratureRule = QuadratureRule(
+                    points=pts_snap,
+                    weights=wts_snap,
+                    degree=learned_quad.degree,
+                    cell_type=mesh.cell_type,
                 )
             else:
-                qdeg = element.default_quadrature_degree()
-            quadrature = make_quadrature(mesh.cell_type, qdeg)
-        if quadrature.cell_type != mesh.cell_type:
-            raise ValueError(
-                f"Quadrature cell_type ({quadrature.cell_type}) does not match mesh "
-                f"cell_type ({mesh.cell_type})."
+                self._quadrature = learned_quad.to_quadrature_rule()
+            self._geometry: ElementGeometry = compute_element_geometry_jax(
+                self._vertices_jax, self._cells_jax, element, q_pts, q_wts
             )
-        self._quadrature = quadrature
+        else:
+            if quadrature is None:
+                if quadrature_degree is not None:
+                    qdeg = int(quadrature_degree)
+                elif self._trial_basis is not None and self._test_basis is not None:
+                    qdeg = max(
+                        self._trial_basis.default_quadrature_degree(),
+                        self._test_basis.default_quadrature_degree(),
+                    )
+                else:
+                    qdeg = element.default_quadrature_degree()
+                quadrature = make_quadrature(mesh.cell_type, qdeg)
+            if quadrature.cell_type != mesh.cell_type:
+                raise ValueError(
+                    f"Quadrature cell_type ({quadrature.cell_type}) does not match mesh "
+                    f"cell_type ({mesh.cell_type})."
+                )
+            self._quadrature = quadrature
+            pts_arr = jnp.asarray(quadrature.points, dtype=jnp.float64)
+            if pts_arr.ndim == 1 and element.parametric_dim == 1:
+                pts_arr = pts_arr[:, None]
+            self._quad_points_jax = pts_arr
+            self._quad_weights_jax = jnp.asarray(quadrature.weights, dtype=jnp.float64)
+            self._geometry = compute_element_geometry(
+                mesh.vertices, mesh.cells, element, quadrature
+            )
 
-        # Fixed Lagrange geometry mapping (J, det J, inv J, x_q, JxW).
-        self._geometry: ElementGeometry = compute_element_geometry(
-            mesh.vertices, mesh.cells, element, quadrature
-        )
-        self._cells_jax: jax.Array = jnp.asarray(mesh.cells, dtype=jnp.int32)
         self._cell_coords_jax: jax.Array | None = None
 
         # Precompute fixed test-space physical (phi, dphi_dx) for Petrov-Galerkin spaces.
         if self._test_basis is not None:
             t_phi, t_dphi_dx = evaluate_basis_physical(
-                self._geometry, self._test_basis, self._quadrature
+                self._geometry, self._test_basis, self._quad_points_jax
             )
-            self._test_phi: jax.Array = t_phi  # (Q, N_loc)
+            self._test_phi: jax.Array = t_phi  # (Q, N_loc) or (E, Q, N_loc)
             self._test_dphi_dx: jax.Array = t_dphi_dx  # (E, Q, N_loc, D)
         else:
             self._test_phi = self._geometry.phi
@@ -265,6 +342,18 @@ class FunctionSpace:
     @property
     def quadrature(self) -> QuadratureRule:
         return self._quadrature
+
+    @property
+    def learned_quadrature(self) -> LearnedQuadrature | None:
+        return self._learned_quadrature
+
+    @property
+    def has_learned_quadrature(self) -> bool:
+        return self._learned_quadrature is not None
+
+    @property
+    def has_per_element_quadrature(self) -> bool:
+        return self._learned_quadrature is not None and self._learned_quadrature.is_per_element
 
     @property
     def geometry(self) -> ElementGeometry:
@@ -413,7 +502,10 @@ class FunctionSpace:
     def lumped_mass_diag(self) -> jax.Array:
         """Lazily computed scalar nodal row-sum lumped mass vector of shape ``(V,)``, ``float64``."""
         if self._lumped_mass_diag is None:
-            m_e = jnp.einsum("qn,eq->en", self._geometry.phi, self._geometry.JxW)
+            if self._geometry.phi.ndim == 2:
+                m_e = jnp.einsum("qn,eq->en", self._geometry.phi, self._geometry.JxW)
+            else:
+                m_e = jnp.einsum("eqn,eq->en", self._geometry.phi, self._geometry.JxW)
             val = (
                 jnp.zeros((self.n_nodes,), dtype=jnp.float64)
                 .at[self._cells_jax]
@@ -428,12 +520,20 @@ class FunctionSpace:
     def consistent_mass_diag(self) -> jax.Array:
         """Lazily computed strictly positive diagonal of the consistent scalar mass matrix ``(V,)``."""
         if self._consistent_mass_diag is None:
-            m_e = jnp.einsum(
-                "qn,qn,eq->en",
-                self._geometry.phi,
-                self._geometry.phi,
-                self._geometry.JxW,
-            )
+            if self._geometry.phi.ndim == 2:
+                m_e = jnp.einsum(
+                    "qn,qn,eq->en",
+                    self._geometry.phi,
+                    self._geometry.phi,
+                    self._geometry.JxW,
+                )
+            else:
+                m_e = jnp.einsum(
+                    "eqn,eqn,eq->en",
+                    self._geometry.phi,
+                    self._geometry.phi,
+                    self._geometry.JxW,
+                )
             val = (
                 jnp.zeros((self.n_nodes,), dtype=jnp.float64)
                 .at[self._cells_jax]
@@ -463,14 +563,48 @@ class FunctionSpace:
     # Trial-space evaluation & DOF gather/scatter helpers
     # ------------------------------------------------------------------
 
+    def evaluate_geometry(
+        self,
+        quad_params: Any = None,
+    ) -> tuple[ElementGeometry, jax.Array, jax.Array, jax.Array]:
+        """Return ``(geom, quad_points, test_phi, test_dphi_dx)`` for static or dynamic quadrature.
+
+        When ``quad_params is None`` (or the space does not use a :class:`LearnedQuadrature`),
+        returns the precomputed cached geometry with zero runtime overhead.
+        """
+        if quad_params is None or self._learned_quadrature is None:
+            return self._geometry, self._quad_points_jax, self._test_phi, self._test_dphi_dx
+
+        pts, wts = self._learned_quadrature.evaluate_jax(
+            quad_params, cell_features=self._cell_features
+        )
+        geom = compute_element_geometry_jax(
+            self._vertices_jax, self._cells_jax, self._element, pts, wts
+        )
+        if self._test_basis is not None:
+            t_phi, t_dphi_dx = evaluate_basis_physical(geom, self._test_basis, pts)
+        else:
+            t_phi = geom.phi
+            t_dphi_dx = geom.dphi_dx
+        return geom, pts, t_phi, t_dphi_dx
+
     def evaluate_trial_basis(
         self,
         basis_params: Any = None,
         u_flat: jax.Array | None = None,
+        *,
+        quad_params: Any = None,
+        geom: ElementGeometry | None = None,
+        quad_points: jax.Array | None = None,
     ) -> tuple[jax.Array, jax.Array]:
         """Evaluate physical trial basis ``(phi, dphi_dx)`` at quadrature points."""
+        if geom is None or quad_points is None:
+            g_eff, pts_eff, _, _ = self.evaluate_geometry(quad_params=quad_params)
+        else:
+            g_eff, pts_eff = geom, quad_points
+
         if self._trial_basis is None:
-            return self._geometry.phi, self._geometry.dphi_dx
+            return g_eff.phi, g_eff.dphi_dx
 
         p = self._trial_basis.default_params() if basis_params is None else basis_params
         u_e_nodal: jax.Array | None = None
@@ -478,9 +612,9 @@ class FunctionSpace:
             u_vec = self.zeros() if u_flat is None else u_flat
             u_e_nodal = self.extract_nodal_element_dofs(u_vec)  # (E, N_nodal, U)
         return evaluate_basis_physical(
-            self._geometry,
+            g_eff,
             self._trial_basis,
-            self._quadrature,
+            pts_eff,
             basis_params=p,
             u_e=u_e_nodal,
             cell_features=self._cell_features,

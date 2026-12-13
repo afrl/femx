@@ -65,6 +65,7 @@ from .mesh.mesh import Mesh
 from .physics.base import PhysicsModel
 from .physics.regions import RegionPhysics
 from .reference.basis import validate_learned_basis
+from .reference.learned_quadrature import validate_learned_quadrature
 
 
 @dataclass(frozen=True)
@@ -135,6 +136,7 @@ class Solution:
     solver_info: LinearSolveInfo | NonlinearSolveInfo
     state: Any = None
     basis_params: Any = None
+    quad_params: Any = None
     u_interior: jax.Array | None = None
     contrib_params: tuple[Any, ...] = ()
     contrib_states: tuple[Any, ...] = ()
@@ -149,17 +151,27 @@ class Solution:
         """Names of all derived quantities registered on ``self.physics``."""
         return tuple(self.physics.derived_quantities().keys())
 
+    def _active_geometry(self):
+        geom, _, _, _ = self.space.evaluate_geometry(quad_params=self.quad_params)
+        return geom
+
     def _quadrature_primary_fields(self) -> tuple[jax.Array, jax.Array]:
+        geom, q_pts, _, _ = self.space.evaluate_geometry(quad_params=self.quad_params)
         if not self.space.is_petrov_galerkin:
-            geom = self.space.geometry
             u_e = self.u[self.space.cells]  # (E, N, U)
-            u_q = jnp.einsum("qn,enu->equ", geom.phi, u_e)
+            u_q = (
+                jnp.einsum("qn,enu->equ", geom.phi, u_e)
+                if geom.phi.ndim == 2
+                else jnp.einsum("eqn,enu->equ", geom.phi, u_e)
+            )
             grad_u_q = jnp.einsum("eqnd,enu->equd", geom.dphi_dx, u_e)
             return u_q, grad_u_q
 
         phi_tr, dphi_dx_tr = self.space.evaluate_trial_basis(
             basis_params=self.basis_params,
             u_flat=self.u_flat,
+            geom=geom,
+            quad_points=q_pts,
         )
         if self.space.has_condensed_interior:
             u_e_nodal = self.space.extract_nodal_element_dofs(self.u_flat)
@@ -188,7 +200,7 @@ class Solution:
 
     def _eval_element_kernel_derived(self, name: str) -> jax.Array:
         specs = self.physics.derived_quantities()
-        geom = self.space.geometry
+        geom = self._active_geometry()
         n_elem, n_quad = geom.JxW.shape
         has_elem_eval = (
             type(self.physics).evaluate_element_derived is not PhysicsModel.evaluate_element_derived
@@ -335,7 +347,7 @@ class Solution:
             return {name: self.compute_derived(name) for name in specs}
 
         u_q, grad_u_q = self._quadrature_primary_fields()
-        geom = self.space.geometry
+        geom = self._active_geometry()
         return {
             name: FieldOutput(
                 name=name,
@@ -352,7 +364,7 @@ class Solution:
     def l2_error(self, exact_fn: Callable[[jax.Array], Any]) -> float:
         """Compute exact quadrature $L^2(\\Omega)$ error of primary field against ``exact_fn(x)``."""
         u_q, _ = self._quadrature_primary_fields()
-        geom = self.space.geometry
+        geom = self._active_geometry()
         n_elem, n_quad, dim = geom.x_q.shape
         u_comp = self.space.n_components
 
@@ -382,7 +394,7 @@ class Solution:
     def h1_seminorm_error(self, exact_grad_fn: Callable[[jax.Array], Any]) -> float:
         """Compute exact quadrature $H^1(\\Omega)$ seminorm error ``||grad(u_h - u)||_{L2}``."""
         _, grad_u_q = self._quadrature_primary_fields()
-        geom = self.space.geometry
+        geom = self._active_geometry()
         n_elem, n_quad, dim = geom.x_q.shape
         u_comp = self.space.n_components
 
@@ -628,6 +640,9 @@ class Problem:
             if self.constraints
             else None
         )
+        self._neumann_load: jax.Array = assemble_external_load(
+            space, neumann_bcs=self.neumann_bcs
+        )
         self._external_load: jax.Array = assemble_external_load(
             space, body_force=body_force, neumann_bcs=self.neumann_bcs
         )
@@ -748,6 +763,42 @@ class Problem:
             return self.space.trial_basis.default_params()
         return None
 
+    def _resolve_quad_params(self, quad_params: Any) -> Any:
+        if quad_params is not None:
+            return quad_params
+        if self.space.learned_quadrature is not None:
+            return self.space.learned_quadrature.default_params()
+        return None
+
+    def _compute_loads_for_quad(
+        self,
+        quad_params: Any,
+        *,
+        load_scale: float = 1.0,
+        use_default_quad: bool = True,
+    ) -> tuple[jax.Array, jax.Array]:
+        scale_f = float(load_scale)
+        if use_default_quad or quad_params is None or not self.space.has_learned_quadrature:
+            if scale_f == 1.0:
+                return self._external_load, self._interior_body_load
+            s = jnp.asarray(scale_f, dtype=jnp.float64)
+            return self._external_load * s, self._interior_body_load * s
+
+        if self.body_force is not None:
+            ext = self._neumann_load + assemble_external_load(
+                self.space, body_force=self.body_force, quad_params=quad_params
+            )
+            f_b = assemble_interior_body_load(
+                self.space, body_force=self.body_force, quad_params=quad_params
+            )
+        else:
+            ext = self._neumann_load
+            f_b = self._interior_body_load
+        if scale_f == 1.0:
+            return ext, f_b
+        s = jnp.asarray(scale_f, dtype=jnp.float64)
+        return ext * s, f_b * s
+
     def _resolve_contrib_params(self, contrib_params: Sequence[Any] | None) -> tuple[Any, ...]:
         n_c = len(self.contributions)
         if n_c == 0:
@@ -832,6 +883,7 @@ class Problem:
         cp_in: tuple[Any, ...],
         cst_in: tuple[Any, ...],
         mask: jax.Array,
+        qp_in: Any = None,
     ) -> tuple[jax.Array, jax.Array | None]:
         """Compute matrix-free diagonal and optional ``(V, U, U)`` nodal blocks."""
         u_comp = self.space.n_components
@@ -843,6 +895,7 @@ class Problem:
                 p_in,
                 constrained_mask=mask,
                 state=st_in,
+                quad_params=qp_in,
                 contributions=self.contributions,
                 contrib_params=cp_in,
                 contrib_states=cst_in,
@@ -857,6 +910,7 @@ class Problem:
             p_in,
             state=st_in,
             basis_params=bp_in,
+            quad_params=qp_in,
             interior_body_load=f_b_in,
         )
         diag_e = jnp.diagonal(K_e, axis1=1, axis2=2)
@@ -878,6 +932,7 @@ class Problem:
         *,
         state: Any = None,
         basis_params: Any = None,
+        quad_params: Any = None,
         contrib_params: Sequence[Any] | None = None,
         contrib_states: Sequence[Any] | None = None,
     ) -> tuple[CSRMatrix, jax.Array]:
@@ -885,10 +940,12 @@ class Problem:
         self._sync_contrib_cache()
         p = self.physics.default_params() if params is None else params
         bp = self._resolve_basis_params(basis_params)
+        use_def_q = quad_params is None
+        qp = None if use_def_q else quad_params
         cp = self._resolve_contrib_params(contrib_params)
         st = self.init_state() if (self.physics.is_stateful and state is None) else state
         cst = self._resolve_contrib_states(contrib_states)
-        f_b = self._interior_body_load
+        ext_load, f_b = self._compute_loads_for_quad(qp, use_default_quad=use_def_q)
         cs = self._constraint_system
         pattern = self.sparsity_pattern
 
@@ -901,6 +958,7 @@ class Problem:
                     p,
                     state=st,
                     basis_params=bp,
+                    quad_params=qp,
                     interior_body_load=f_b,
                     contributions=self.contributions,
                     contrib_params=cp,
@@ -909,7 +967,7 @@ class Problem:
                 )
                 K_red = cs.reduce_matrix_csr(K_raw)
                 rhs_base = (
-                    self._external_load
+                    ext_load
                     - assemble_internal_residual(
                         self.space,
                         self.physics,
@@ -917,13 +975,14 @@ class Problem:
                         p,
                         state=st,
                         basis_params=bp,
+                        quad_params=qp,
                         interior_body_load=f_b,
                         contributions=self.contributions,
                         contrib_params=cp,
                         contrib_states=cst,
                     )
                     if self.space.has_condensed_interior
-                    else self._external_load - K_raw.matvec(cs.g)
+                    else ext_load - K_raw.matvec(cs.g)
                 )
                 b_red = cs.restrict_residual(rhs_base)
                 return K_red, b_red
@@ -935,6 +994,7 @@ class Problem:
                 p,
                 state=st,
                 basis_params=bp,
+                quad_params=qp,
                 interior_body_load=f_b,
                 contributions=self.contributions,
                 contrib_params=cp,
@@ -947,9 +1007,10 @@ class Problem:
                 self.physics,
                 u_vec,
                 p,
-                external_load=self._external_load,
+                external_load=ext_load,
                 state=st,
                 basis_params=bp,
+                quad_params=qp,
                 interior_body_load=f_b,
                 contributions=self.contributions,
                 contrib_params=cp,
@@ -968,6 +1029,7 @@ class Problem:
                 p,
                 state=st,
                 basis_params=bp,
+                quad_params=qp,
                 interior_body_load=f_b,
                 contributions=self.contributions,
                 contrib_params=cp,
@@ -976,7 +1038,7 @@ class Problem:
             )
             K_bc = apply_dirichlet_csr(K_raw, pattern, mask)
             rhs_free = (
-                self._external_load
+                ext_load
                 - assemble_internal_residual(
                     self.space,
                     self.physics,
@@ -984,13 +1046,14 @@ class Problem:
                     p,
                     state=st,
                     basis_params=bp,
+                    quad_params=qp,
                     interior_body_load=f_b,
                     contributions=self.contributions,
                     contrib_params=cp,
                     contrib_states=cst,
                 )
                 if self.space.has_condensed_interior
-                else self._external_load - K_raw.matvec(g_full)
+                else ext_load - K_raw.matvec(g_full)
             )
             b_mod = jnp.where(mask, g_full, rhs_free)
             return K_bc, b_mod
@@ -1007,6 +1070,7 @@ class Problem:
             p,
             state=st,
             basis_params=bp,
+            quad_params=qp,
             interior_body_load=f_b,
             contributions=self.contributions,
             contrib_params=cp,
@@ -1019,9 +1083,10 @@ class Problem:
             self.physics,
             u_vec,
             p,
-            external_load=self._external_load,
+            external_load=ext_load,
             state=st,
             basis_params=bp,
+            quad_params=qp,
             interior_body_load=f_b,
             contributions=self.contributions,
             contrib_params=cp,
@@ -1058,13 +1123,14 @@ class Problem:
         has_cond_int = self.space.has_condensed_interior
 
         @jax.jit
-        def _fused(p, bp, cp, ext_load, f_b, g_full, mask, x0):
+        def _fused(p, bp, qp, cp, ext_load, f_b, g_full, mask, x0):
             K_raw = assemble_tangent_csr(
                 self.space,
                 self.physics,
                 None,
                 p,
                 basis_params=bp,
+                quad_params=qp,
                 interior_body_load=f_b,
                 contributions=self.contributions,
                 contrib_params=cp,
@@ -1078,6 +1144,7 @@ class Problem:
                     g_full,
                     p,
                     basis_params=bp,
+                    quad_params=qp,
                     interior_body_load=f_b,
                     contributions=self.contributions,
                     contrib_params=cp,
@@ -1116,13 +1183,14 @@ class Problem:
         has_cond_int = self.space.has_condensed_interior
 
         @jax.jit
-        def _assemble(p, bp, cp, ext_load, f_b, g_full, mask):
+        def _assemble(p, bp, qp, cp, ext_load, f_b, g_full, mask):
             K_raw = assemble_tangent_csr(
                 self.space,
                 self.physics,
                 None,
                 p,
                 basis_params=bp,
+                quad_params=qp,
                 interior_body_load=f_b,
                 contributions=self.contributions,
                 contrib_params=cp,
@@ -1136,6 +1204,7 @@ class Problem:
                     g_full,
                     p,
                     basis_params=bp,
+                    quad_params=qp,
                     interior_body_load=f_b,
                     contributions=self.contributions,
                     contrib_params=cp,
@@ -1213,7 +1282,7 @@ class Problem:
         empty_cst = tuple(None for _ in self.contributions)
 
         @jax.jit
-        def _fused_mf(p, bp, cp, ext_load, f_b, g_full, mask, x0):
+        def _fused_mf(p, bp, qp, cp, ext_load, f_b, g_full, mask, x0):
             matvec = make_matrix_free_operator(
                 self.space,
                 self.physics,
@@ -1221,6 +1290,7 @@ class Problem:
                 p,
                 mask,
                 basis_params=bp,
+                quad_params=qp,
                 interior_body_load=f_b,
                 contributions=self.contributions,
                 contrib_params=cp,
@@ -1234,6 +1304,7 @@ class Problem:
                     g_full,
                     p,
                     basis_params=bp,
+                    quad_params=qp,
                     interior_body_load=f_b,
                     contributions=self.contributions,
                     contrib_params=cp,
@@ -1249,7 +1320,7 @@ class Problem:
             diag = None
             if prec_name in ("jacobi", "block_jacobi", "chebyshev"):
                 diag, nodal_blocks = self._mf_preconditioner_diag_and_blocks(
-                    None, p, bp, f_b, None, cp, empty_cst, mask
+                    None, p, bp, f_b, None, cp, empty_cst, mask, qp_in=qp
                 )
 
             prec = build_jax_preconditioner(
@@ -1299,6 +1370,8 @@ class Problem:
         is_unit_load: bool = True,
         basis_params: Any = None,
         use_default_basis_params: bool = True,
+        quad_params: Any = None,
+        use_default_quad_params: bool = True,
         contrib_params: tuple[Any, ...] = (),
         use_default_contrib_params: bool = True,
         interior_body_load: jax.Array | None = None,
@@ -1307,6 +1380,7 @@ class Problem:
         mask = self._dirichlet.constrained_mask
         g_full = self._dirichlet.full_values
         f_b = self._interior_body_load if interior_body_load is None else interior_body_load
+        qp = None if use_default_quad_params else quad_params
         is_csr = cfg.operator == "csr"
         block_size = self.space.node_block_size
         sym = self.effective_is_symmetric
@@ -1329,12 +1403,13 @@ class Problem:
             reuse_operator
             and use_default_params
             and use_default_basis_params
+            and use_default_quad_params
             and use_default_contrib_params
         )
 
         if not is_csr:
             fused_mf = self._get_linear_mf_fused_jit(method, prec_name, lin_cfg, has_x0)
-            return fused_mf(params, basis_params, contrib_params, ext_load, f_b, g_full, mask, x0_arr)
+            return fused_mf(params, basis_params, qp, contrib_params, ext_load, f_b, g_full, mask, x0_arr)
 
         if prec_name == "amg" or can_cache_op:
             op_key = (method, prec_name)
@@ -1351,6 +1426,7 @@ class Problem:
                             g_full,
                             params,
                             basis_params=basis_params,
+                            quad_params=qp,
                             interior_body_load=f_b,
                             contributions=self.contributions,
                             contrib_params=contrib_params,
@@ -1365,7 +1441,7 @@ class Problem:
             else:
                 assemble_fn = self._get_linear_csr_assemble_jit()
                 K_raw, K_bc, b_lift = assemble_fn(
-                    params, basis_params, contrib_params, ext_load, f_b, g_full, mask
+                    params, basis_params, qp, contrib_params, ext_load, f_b, g_full, mask
                 )
                 if method == "direct":
                     prec = None
@@ -1392,7 +1468,7 @@ class Problem:
             return solve_only(K_bc, b_lift, prec, g_full, mask, x0_arr)
 
         fused = self._get_linear_csr_fused_jit(method, prec_name, lin_cfg, has_x0)
-        return fused(params, basis_params, contrib_params, ext_load, f_b, g_full, mask, x0_arr)
+        return fused(params, basis_params, qp, contrib_params, ext_load, f_b, g_full, mask, x0_arr)
 
     def _solve_linear_constrained(
         self,
@@ -1404,6 +1480,8 @@ class Problem:
         ext_load: jax.Array,
         basis_params: Any = None,
         use_default_basis_params: bool = True,
+        quad_params: Any = None,
+        use_default_quad_params: bool = True,
         contrib_params: tuple[Any, ...] = (),
         use_default_contrib_params: bool = True,
         interior_body_load: jax.Array | None = None,
@@ -1413,10 +1491,12 @@ class Problem:
         lin_cfg = cfg.to_linear_config()
         sym = self.effective_is_symmetric
         f_b = self._interior_body_load if interior_body_load is None else interior_body_load
+        qp = None if use_default_quad_params else quad_params
         can_cache_op = (
             reuse_operator
             and use_default_params
             and use_default_basis_params
+            and use_default_quad_params
             and use_default_contrib_params
         )
 
@@ -1432,6 +1512,7 @@ class Problem:
                     None,
                     params,
                     basis_params=basis_params,
+                    quad_params=qp,
                     interior_body_load=f_b,
                     contributions=self.contributions,
                     contrib_params=contrib_params,
@@ -1465,6 +1546,7 @@ class Problem:
                     cs.g,
                     params,
                     basis_params=basis_params,
+                    quad_params=qp,
                     interior_body_load=f_b,
                     contributions=self.contributions,
                     contrib_params=contrib_params,
@@ -1498,6 +1580,7 @@ class Problem:
             params,
             None,
             basis_params=basis_params,
+            quad_params=qp,
             interior_body_load=f_b,
             contributions=self.contributions,
             contrib_params=contrib_params,
@@ -1509,6 +1592,7 @@ class Problem:
             cs.g,
             params,
             basis_params=basis_params,
+            quad_params=qp,
             interior_body_load=f_b,
             contributions=self.contributions,
             contrib_params=contrib_params,
@@ -1583,6 +1667,7 @@ class Problem:
         def _fused_nl(
             p_in: Any,
             bp_in: Any,
+            qp_in: Any,
             cp_in: tuple[Any, ...],
             u0_proj: jax.Array,
             ext_load_in: jax.Array,
@@ -1593,7 +1678,7 @@ class Problem:
             cst_old: tuple[Any, ...],
         ) -> tuple[jax.Array, NonlinearSolveInfo, Any, tuple[Any, ...]]:
             def residual_bc(u: jax.Array, arg_pack: Any) -> jax.Array:
-                p_a, bp_a, cp_a = arg_pack
+                p_a, bp_a, qp_a, cp_a = arg_pack
                 u_eff = jnp.where(mask, g_full, u)
                 r_raw = assemble_residual(
                     self.space,
@@ -1603,6 +1688,7 @@ class Problem:
                     external_load=ext_load_in,
                     state=st_old,
                     basis_params=bp_a,
+                    quad_params=qp_a,
                     interior_body_load=f_b_in,
                     contributions=self.contributions,
                     contrib_params=cp_a,
@@ -1613,7 +1699,7 @@ class Problem:
             def tangent_solve_fn(
                 u: jax.Array, arg_pack: Any, rhs: jax.Array, *, transpose: bool = False
             ) -> tuple[jax.Array, LinearSolveInfo]:
-                p_a, bp_a, cp_a = arg_pack
+                p_a, bp_a, qp_a, cp_a = arg_pack
                 u_eff = jnp.where(mask, g_full, u)
                 if resolved_lin_cfg.operator == "csr":
                     assert pattern is not None
@@ -1624,6 +1710,7 @@ class Problem:
                         p_a,
                         state=st_old,
                         basis_params=bp_a,
+                        quad_params=qp_a,
                         interior_body_load=f_b_in,
                         contributions=self.contributions,
                         contrib_params=cp_a,
@@ -1664,13 +1751,14 @@ class Problem:
                     mask,
                     state=st_old,
                     basis_params=bp_a,
+                    quad_params=qp_a,
                     interior_body_load=f_b_in,
                     contributions=self.contributions,
                     contrib_params=cp_a,
                     contrib_states=cst_old,
                 )
                 diag, nodal_blocks = self._mf_preconditioner_diag_and_blocks(
-                    u_eff, p_a, bp_a, f_b_in, st_old, cp_a, cst_old, mask
+                    u_eff, p_a, bp_a, f_b_in, st_old, cp_a, cst_old, mask, qp_in=qp_a
                 )
                 op = matvec
                 if transpose and not sym:
@@ -1691,7 +1779,7 @@ class Problem:
                 residual_bc,
                 tangent_solve_fn,
                 u0_proj,
-                (p_in, bp_in, cp_in),
+                (p_in, bp_in, qp_in, cp_in),
                 resolved_nl_cfg,
                 symmetric=sym,
             )
@@ -1702,6 +1790,7 @@ class Problem:
                 st_old,
                 p_in,
                 basis_params=bp_in,
+                quad_params=qp_in,
                 interior_body_load=f_b_in,
             )
             cst_new = self._update_contrib_states(u_sol, cst_old, cp_in)
@@ -1795,6 +1884,7 @@ class Problem:
         interior_body_load: jax.Array | None = None,
         state: Any = None,
         basis_params: Any = None,
+        quad_params: Any = None,
         contrib_params: tuple[Any, ...] = (),
         contrib_states: tuple[Any, ...] | None = None,
     ) -> tuple[jax.Array, NonlinearSolveInfo, Any, tuple[Any, ...]]:
@@ -1803,6 +1893,7 @@ class Problem:
         ext_load_arr = self._external_load if ext_load is None else ext_load
         f_b_arr = self._interior_body_load if interior_body_load is None else interior_body_load
         bp = self._resolve_basis_params(basis_params)
+        qp = quad_params
         st_old = self.init_state() if (self.physics.is_stateful and state is None) else state
         cst_old = self._resolve_contrib_states(contrib_states)
         block_size = self.space.node_block_size
@@ -1835,57 +1926,58 @@ class Problem:
             if not (is_csr and method != "direct" and prec_name == "amg"):
                 fused_nl = self._get_nonlinear_std_fused_jit(nl_cfg, method, prec_name)
                 return fused_nl(
-                    params, bp, contrib_params, u0_proj, ext_load_arr, f_b_arr, g_full, mask, st_old, cst_old
+                    params, bp, qp, contrib_params, u0_proj, ext_load_arr, f_b_arr, g_full, mask, st_old, cst_old
                 )
 
-            res_jit, asm_jit, slv_jit = self._get_nl_amg_step_jits(method, lin_cfg)
+            if qp is None:
+                res_jit, asm_jit, slv_jit = self._get_nl_amg_step_jits(method, lin_cfg)
 
-            def residual_bc_amg(u: jax.Array, arg_pack: Any) -> jax.Array:
-                p_a, bp_a, cp_a = arg_pack
-                return res_jit(u, p_a, bp_a, cp_a, ext_load_arr, f_b_arr, g_full, mask, st_old, cst_old)
+                def residual_bc_amg(u: jax.Array, arg_pack: Any) -> jax.Array:
+                    p_a, bp_a, cp_a = arg_pack
+                    return res_jit(u, p_a, bp_a, cp_a, ext_load_arr, f_b_arr, g_full, mask, st_old, cst_old)
 
-            def tangent_solve_amg(
-                u: jax.Array, arg_pack: Any, rhs: jax.Array, *, transpose: bool = False
-            ) -> tuple[jax.Array, LinearSolveInfo]:
-                p_a, bp_a, cp_a = arg_pack
-                K_bc = asm_jit(u, p_a, bp_a, cp_a, f_b_arr, g_full, mask, st_old, cst_old)
-                if transpose and not sym:
-                    assert pattern is not None
-                    return solve_linear(
-                        K_bc.rmatvec,
-                        rhs,
-                        lin_cfg,
-                        symmetric=False,
+                def tangent_solve_amg(
+                    u: jax.Array, arg_pack: Any, rhs: jax.Array, *, transpose: bool = False
+                ) -> tuple[jax.Array, LinearSolveInfo]:
+                    p_a, bp_a, cp_a = arg_pack
+                    K_bc = asm_jit(u, p_a, bp_a, cp_a, f_b_arr, g_full, mask, st_old, cst_old)
+                    if transpose and not sym:
+                        assert pattern is not None
+                        return solve_linear(
+                            K_bc.rmatvec,
+                            rhs,
+                            lin_cfg,
+                            symmetric=False,
+                            block_size=block_size,
+                            diag=K_bc.diagonal(diag_idx=pattern.diag_idx),
+                            constrained_mask=mask,
+                            transpose_matvec=K_bc.matvec,
+                        )
+                    prec = SmoothedAggregationAMG.from_csr(
+                        K_bc,
                         block_size=block_size,
-                        diag=K_bc.diagonal(diag_idx=pattern.diag_idx),
                         constrained_mask=mask,
-                        transpose_matvec=K_bc.matvec,
                     )
-                prec = SmoothedAggregationAMG.from_csr(
-                    K_bc,
-                    block_size=block_size,
-                    constrained_mask=mask,
-                )
-                return slv_jit(K_bc, rhs, prec)
+                    return slv_jit(K_bc, rhs, prec)
 
-            u_sol, info = newton_solve(
-                residual_bc_amg,
-                tangent_solve_amg,
-                u0_proj,
-                (params, bp, contrib_params),
-                nl_cfg,
-                symmetric=sym,
-            )
-            if self.effective_is_stateful:
-                st_new, cst_new = self._get_state_update_jit()(
-                    u_sol, st_old, params, bp, f_b_arr, cst_old, contrib_params
+                u_sol, info = newton_solve(
+                    residual_bc_amg,
+                    tangent_solve_amg,
+                    u0_proj,
+                    (params, bp, contrib_params),
+                    nl_cfg,
+                    symmetric=sym,
                 )
-            else:
-                st_new, cst_new = None, tuple(None for _ in self.contributions)
-            return u_sol, info, st_new, cst_new
+                if self.effective_is_stateful:
+                    st_new, cst_new = self._get_state_update_jit()(
+                        u_sol, st_old, params, bp, f_b_arr, cst_old, contrib_params
+                    )
+                else:
+                    st_new, cst_new = None, tuple(None for _ in self.contributions)
+                return u_sol, info, st_new, cst_new
 
         def residual_bc(u: jax.Array, bundle: Any) -> jax.Array:
-            p_in, bp_in, cp_in, st_in, cst_in, ext_in, fb_in = bundle
+            p_in, bp_in, qp_in, cp_in, st_in, cst_in, ext_in, fb_in = bundle
             u_eff = jnp.where(mask, g_full, u)
             r_raw = assemble_residual(
                 self.space,
@@ -1895,6 +1987,7 @@ class Problem:
                 external_load=ext_in,
                 state=st_in,
                 basis_params=bp_in,
+                quad_params=qp_in,
                 interior_body_load=fb_in,
                 contributions=self.contributions,
                 contrib_params=cp_in,
@@ -1905,7 +1998,7 @@ class Problem:
         def tangent_solve_fn(
             u: jax.Array, bundle: Any, rhs: jax.Array, *, transpose: bool = False
         ) -> tuple[jax.Array, LinearSolveInfo]:
-            p_in, bp_in, cp_in, st_in, cst_in, _, fb_in = bundle
+            p_in, bp_in, qp_in, cp_in, st_in, cst_in, _, fb_in = bundle
             u_eff = jnp.where(mask, g_full, u)
             if lin_cfg.operator == "csr":
                 assert pattern is not None
@@ -1916,6 +2009,7 @@ class Problem:
                     p_in,
                     state=st_in,
                     basis_params=bp_in,
+                    quad_params=qp_in,
                     interior_body_load=fb_in,
                     contributions=self.contributions,
                     contrib_params=cp_in,
@@ -1956,13 +2050,14 @@ class Problem:
                 mask,
                 state=st_in,
                 basis_params=bp_in,
+                quad_params=qp_in,
                 interior_body_load=fb_in,
                 contributions=self.contributions,
                 contrib_params=cp_in,
                 contrib_states=cst_in,
             )
             diag, nodal_blocks = self._mf_preconditioner_diag_and_blocks(
-                u_eff, p_in, bp_in, fb_in, st_in, cp_in, cst_in, mask
+                u_eff, p_in, bp_in, fb_in, st_in, cp_in, cst_in, mask, qp_in=qp_in
             )
             op = matvec
             if transpose and not sym:
@@ -1983,7 +2078,7 @@ class Problem:
             residual_bc,
             tangent_solve_fn,
             u0_proj,
-            (params, bp, contrib_params, st_old, cst_old, ext_load_arr, f_b_arr),
+            (params, bp, qp, contrib_params, st_old, cst_old, ext_load_arr, f_b_arr),
             nl_cfg,
             symmetric=sym,
         )
@@ -1994,6 +2089,7 @@ class Problem:
             st_old,
             params,
             basis_params=bp,
+            quad_params=qp,
             interior_body_load=f_b_arr,
         )
         cst_new = self._update_contrib_states(u_sol, cst_old, contrib_params)
@@ -2011,6 +2107,7 @@ class Problem:
         interior_body_load: jax.Array | None = None,
         state: Any = None,
         basis_params: Any = None,
+        quad_params: Any = None,
         contrib_params: tuple[Any, ...] = (),
         contrib_states: tuple[Any, ...] | None = None,
     ) -> tuple[jax.Array, NonlinearSolveInfo, Any, tuple[Any, ...]]:
@@ -2024,6 +2121,7 @@ class Problem:
         ext_load_arr = self._external_load if ext_load is None else ext_load
         f_b_arr = self._interior_body_load if interior_body_load is None else interior_body_load
         bp = self._resolve_basis_params(basis_params)
+        qp = quad_params
         st_old = self.init_state() if (self.physics.is_stateful and state is None) else state
         cst_old = self._resolve_contrib_states(contrib_states)
         sym = self.effective_is_symmetric
@@ -2031,7 +2129,7 @@ class Problem:
         u0_full = self.space.zeros() if u0 is None else jnp.asarray(u0, dtype=jnp.float64)
         u0_red = cs.reduce_initial_guess(u0_full)
 
-        if not ad_safe and lin_cfg.operator == "csr":
+        if not ad_safe and lin_cfg.operator == "csr" and qp is None:
             res_key = ("nl_constrained_res",)
             res_jit = self._jit_cache.get(res_key)
             if res_jit is None:
@@ -2132,7 +2230,7 @@ class Problem:
         pattern = self.sparsity_pattern if lin_cfg.operator == "csr" else None
 
         def residual_red(u_red: jax.Array, bundle: Any) -> jax.Array:
-            p_in, bp_in, cp_in, st_in, cst_in, ext_in, fb_in = bundle
+            p_in, bp_in, qp_in, cp_in, st_in, cst_in, ext_in, fb_in = bundle
             u_full = cs.prolongate(u_red)
             r_full = assemble_residual(
                 self.space,
@@ -2142,6 +2240,7 @@ class Problem:
                 external_load=ext_in,
                 state=st_in,
                 basis_params=bp_in,
+                quad_params=qp_in,
                 interior_body_load=fb_in,
                 contributions=self.contributions,
                 contrib_params=cp_in,
@@ -2152,7 +2251,7 @@ class Problem:
         def tangent_solve_red(
             u_red: jax.Array, bundle: Any, rhs: jax.Array, *, transpose: bool = False
         ) -> tuple[jax.Array, LinearSolveInfo]:
-            p_in, bp_in, cp_in, st_in, cst_in, _, fb_in = bundle
+            p_in, bp_in, qp_in, cp_in, st_in, cst_in, _, fb_in = bundle
             u_full = cs.prolongate(u_red)
             if ad_safe and lin_cfg.method == "direct" and lin_cfg.operator == "csr":
                 K_raw = assemble_tangent_csr(
@@ -2162,6 +2261,7 @@ class Problem:
                     p_in,
                     state=st_in,
                     basis_params=bp_in,
+                    quad_params=qp_in,
                     interior_body_load=fb_in,
                     contributions=self.contributions,
                     contrib_params=cp_in,
@@ -2184,6 +2284,7 @@ class Problem:
                 None,
                 state=st_in,
                 basis_params=bp_in,
+                quad_params=qp_in,
                 interior_body_load=fb_in,
                 contributions=self.contributions,
                 contrib_params=cp_in,
@@ -2206,7 +2307,7 @@ class Problem:
             residual_red,
             tangent_solve_red,
             u0_red,
-            (params, bp, contrib_params, st_old, cst_old, ext_load_arr, f_b_arr),
+            (params, bp, qp, contrib_params, st_old, cst_old, ext_load_arr, f_b_arr),
             nl_cfg,
             symmetric=sym,
         )
@@ -2218,6 +2319,7 @@ class Problem:
             st_old,
             params,
             basis_params=bp,
+            quad_params=qp,
             interior_body_load=f_b_arr,
         )
         cst_new = self._update_contrib_states(u_full_star, cst_old, contrib_params)
@@ -2246,7 +2348,7 @@ class Problem:
         )
 
         def residual_bc(u: jax.Array, bundle: Any) -> jax.Array:
-            phys_p, bas_p, cp_in, st_in, cst_in, ext_load_in, f_b_in = bundle
+            phys_p, bas_p, quad_p, cp_in, st_in, cst_in, ext_load_in, f_b_in = bundle
             u_eff = jnp.where(mask, g_full, u)
             r_raw = assemble_residual(
                 self.space,
@@ -2256,6 +2358,7 @@ class Problem:
                 external_load=ext_load_in,
                 state=st_in,
                 basis_params=bas_p,
+                quad_params=quad_p,
                 interior_body_load=f_b_in,
                 contributions=self.contributions,
                 contrib_params=cp_in,
@@ -2266,7 +2369,7 @@ class Problem:
         def lagged_solve_fn(
             u_lag: jax.Array, bundle: Any, rhs: jax.Array, *, transpose: bool = False
         ) -> tuple[jax.Array, LinearSolveInfo]:
-            phys_p, bas_p, cp_in, st_in, cst_in, _, f_b_in = bundle
+            phys_p, bas_p, quad_p, cp_in, st_in, cst_in, _, f_b_in = bundle
             u_eff = jnp.where(mask, g_full, u_lag)
             if resolved_lin.operator == "csr":
                 assert pattern is not None
@@ -2277,6 +2380,7 @@ class Problem:
                     phys_p,
                     state=st_in,
                     basis_params=bas_p,
+                    quad_params=quad_p,
                     interior_body_load=f_b_in,
                     contributions=self.contributions,
                     contrib_params=cp_in,
@@ -2317,13 +2421,14 @@ class Problem:
                 mask,
                 state=st_in,
                 basis_params=bas_p,
+                quad_params=quad_p,
                 interior_body_load=f_b_in,
                 contributions=self.contributions,
                 contrib_params=cp_in,
                 contrib_states=cst_in,
             )
             diag, nodal_blocks = self._mf_preconditioner_diag_and_blocks(
-                u_eff, phys_p, bas_p, f_b_in, st_in, cp_in, cst_in, mask
+                u_eff, phys_p, bas_p, f_b_in, st_in, cp_in, cst_in, mask, qp_in=quad_p
             )
             op = matvec
             if transpose and not sym:
@@ -2347,7 +2452,7 @@ class Problem:
             def adjoint_prec_fn(
                 u_star: jax.Array, bundle: Any, *, transpose: bool = False
             ) -> Any:
-                phys_p, bas_p, cp_in, st_in, cst_in, _, f_b_in = bundle
+                phys_p, bas_p, quad_p, cp_in, st_in, cst_in, _, f_b_in = bundle
                 u_eff = jnp.where(mask, g_full, u_star)
                 K_raw = assemble_tangent_csr(
                     self.space,
@@ -2356,6 +2461,7 @@ class Problem:
                     phys_p,
                     state=st_in,
                     basis_params=bas_p,
+                    quad_params=quad_p,
                     interior_body_load=f_b_in,
                     contributions=self.contributions,
                     contrib_params=cp_in,
@@ -2415,7 +2521,7 @@ class Problem:
             g_full: jax.Array,
             mask: jax.Array,
         ) -> tuple[jax.Array, NonlinearSolveInfo, Any, tuple[Any, ...]]:
-            phys_p, bas_p, cp_in, st_in, cst_in, _, f_b_in = bundle
+            phys_p, bas_p, quad_p, cp_in, st_in, cst_in, _, f_b_in = bundle
             residual_bc, lagged_solve_fn, adjoint_prec_fn = self._build_picard_callbacks(
                 pic_cfg, method, prec_name, pattern, g_full, mask
             )
@@ -2434,6 +2540,7 @@ class Problem:
                 st_in,
                 phys_p,
                 basis_params=bas_p,
+                quad_params=quad_p,
                 interior_body_load=f_b_in,
             )
             cst_new = self._update_contrib_states(u_sol, cst_in, cp_in)
@@ -2453,6 +2560,7 @@ class Problem:
         ext_load: jax.Array | None = None,
         interior_body_load: jax.Array | None = None,
         state: Any = None,
+        quad_params: Any = None,
         contrib_params: tuple[Any, ...] = (),
         contrib_states: tuple[Any, ...] | None = None,
     ) -> tuple[jax.Array, NonlinearSolveInfo, Any, tuple[Any, ...]]:
@@ -2484,7 +2592,7 @@ class Problem:
 
         u0_raw = self.space.zeros() if u0 is None else jnp.asarray(u0, dtype=jnp.float64)
         u0_proj = jnp.where(mask, g_full, u0_raw)
-        bundle = (params, basis_params, contrib_params, st_old, cst_old, ext_load_arr, f_b_arr)
+        bundle = (params, basis_params, quad_params, contrib_params, st_old, cst_old, ext_load_arr, f_b_arr)
 
         if not ad_safe:
             fused = self._get_picard_std_fused_jit(pic_cfg, method, prec_name)
@@ -2509,6 +2617,7 @@ class Problem:
             st_old,
             params,
             basis_params=basis_params,
+            quad_params=quad_params,
             interior_body_load=f_b_arr,
         )
         cst_new = self._update_contrib_states(u_sol, cst_old, contrib_params)
@@ -2520,6 +2629,7 @@ class Problem:
         *,
         params: Any = None,
         basis_params: Any = None,
+        quad_params: Any = None,
         contrib_params: Sequence[Any] | None = None,
         u0: jax.Array | None = None,
         initializer: Any = None,
@@ -2528,15 +2638,18 @@ class Problem:
         state: Any = None,
         contrib_states: Sequence[Any] | None = None,
         validate_basis: bool = True,
+        validate_quadrature: bool = True,
     ) -> Solution:
         """Solve the boundary value problem on GPU and return a :class:`Solution`."""
         self._sync_contrib_cache()
         cfg = SolverConfig() if solver is None else solver
         use_default_params = params is None
         use_default_basis = basis_params is None
+        use_default_quad = quad_params is None
         use_default_contrib = contrib_params is None
         p = self.physics.default_params() if use_default_params else params
         bp = self._resolve_basis_params(basis_params)
+        qp = None if use_default_quad else quad_params
         cp = self._resolve_contrib_params(contrib_params)
 
         if (
@@ -2557,17 +2670,27 @@ class Problem:
                 hessian_tol=self.space.hessian_tol,
             )
 
+        if (
+            validate_quadrature
+            and self.space.has_learned_quadrature
+            and not use_default_quad
+            and self.space.learned_quadrature is not None
+        ):
+            z_sample = (
+                self.space.cell_features[: min(4, self.space.n_elements)]
+                if self.space.cell_features is not None and self.space.n_elements > 0
+                else None
+            )
+            validate_learned_quadrature(
+                self.space.learned_quadrature,
+                qp,
+                cell_features_sample=z_sample,
+            )
+
         scale_f = float(load_scale)
         is_unit_load = scale_f == 1.0
-        ext_load = (
-            self._external_load
-            if is_unit_load
-            else self._external_load * jnp.asarray(scale_f, dtype=jnp.float64)
-        )
-        f_b = (
-            self._interior_body_load
-            if is_unit_load
-            else self._interior_body_load * jnp.asarray(scale_f, dtype=jnp.float64)
+        ext_load, f_b = self._compute_loads_for_quad(
+            qp, load_scale=scale_f, use_default_quad=use_default_quad
         )
 
         # Resolve initial guess via explicit u0 or learned/surrogate initializer.
@@ -2593,6 +2716,8 @@ class Problem:
                     ext_load,
                     basis_params=bp,
                     use_default_basis_params=use_default_basis,
+                    quad_params=qp,
+                    use_default_quad_params=use_default_quad,
                     contrib_params=cp,
                     use_default_contrib_params=use_default_contrib,
                     interior_body_load=f_b,
@@ -2608,6 +2733,8 @@ class Problem:
                     is_unit_load=is_unit_load,
                     basis_params=bp,
                     use_default_basis_params=use_default_basis,
+                    quad_params=qp,
+                    use_default_quad_params=use_default_quad,
                     contrib_params=cp,
                     use_default_contrib_params=use_default_contrib,
                     interior_body_load=f_b,
@@ -2631,6 +2758,7 @@ class Problem:
                     ext_load=ext_load,
                     interior_body_load=f_b,
                     state=state,
+                    quad_params=qp,
                     contrib_params=cp,
                     contrib_states=contrib_states,
                 )
@@ -2644,6 +2772,7 @@ class Problem:
                     interior_body_load=f_b,
                     state=state,
                     basis_params=bp,
+                    quad_params=qp,
                     contrib_params=cp,
                     contrib_states=contrib_states,
                 )
@@ -2657,6 +2786,7 @@ class Problem:
                     interior_body_load=f_b,
                     state=state,
                     basis_params=bp,
+                    quad_params=qp,
                     contrib_params=cp,
                     contrib_states=contrib_states,
                 )
@@ -2666,19 +2796,20 @@ class Problem:
             rec_jit = self._jit_cache.get(rec_key)
             if rec_jit is None:
                 @jax.jit
-                def rec_jit(u_in, p_in, bp_in, fb_in, st_in):
+                def rec_jit(u_in, p_in, bp_in, qp_in, fb_in, st_in):
                     return recover_condensed_interior_dofs(
                         self.space,
                         self.physics,
                         u_in,
                         p_in,
                         basis_params=bp_in,
+                        quad_params=qp_in,
                         interior_body_load=fb_in,
                         state=st_in,
                     )
 
                 self._jit_cache[rec_key] = rec_jit
-            u_interior = rec_jit(u_sol, p, bp, f_b, state)
+            u_interior = rec_jit(u_sol, p, bp, qp, f_b, state)
         else:
             u_interior = None
 
@@ -2691,6 +2822,7 @@ class Problem:
             solver_info=info,
             state=st_new,
             basis_params=bp,
+            quad_params=qp,
             u_interior=u_interior,
             contrib_params=cp,
             contrib_states=cst_new,
@@ -2752,27 +2884,32 @@ class Problem:
         arg: Any,
         fixed_phys: Any,
         fixed_basis: Any,
+        fixed_quad: Any,
         fixed_contribs: tuple[Any, ...],
-    ) -> tuple[Any, Any, tuple[Any, ...]]:
+    ) -> tuple[Any, Any, Any, tuple[Any, ...]]:
         if wrt == "physics":
-            return arg, fixed_basis, fixed_contribs
+            return arg, fixed_basis, fixed_quad, fixed_contribs
         if wrt == "basis":
-            return fixed_phys, arg, fixed_contribs
+            return fixed_phys, arg, fixed_quad, fixed_contribs
+        if wrt == "quadrature":
+            return fixed_phys, fixed_basis, arg, fixed_contribs
         if wrt == "both":
             if isinstance(arg, Mapping):
                 return (
                     arg.get("physics", fixed_phys),
                     arg.get("basis", fixed_basis),
+                    fixed_quad,
                     fixed_contribs,
                 )
             phys_a, bas_a = arg
-            return phys_a, bas_a, fixed_contribs
+            return phys_a, bas_a, fixed_quad, fixed_contribs
         if wrt == "contributions":
-            return fixed_phys, fixed_basis, self._resolve_contrib_params(arg)
+            return fixed_phys, fixed_basis, fixed_quad, self._resolve_contrib_params(arg)
         if wrt == "all":
             if not isinstance(arg, Mapping):
                 raise TypeError(
-                    f"wrt='all' expects a Mapping with keys in ('physics', 'basis', 'contributions'), "
+                    "wrt='all' expects a Mapping with keys in "
+                    "('physics', 'basis', 'quadrature', 'contributions'), "
                     f"got {type(arg).__name__}."
                 )
             c_raw = arg.get("contributions", None)
@@ -2780,28 +2917,34 @@ class Problem:
             return (
                 arg.get("physics", fixed_phys),
                 arg.get("basis", fixed_basis),
+                arg.get("quadrature", fixed_quad),
                 c_eff,
             )
         raise ValueError(
-            f"wrt must be 'physics', 'basis', 'both', 'contributions', or 'all', got {wrt!r}."
+            f"wrt must be 'physics', 'basis', 'quadrature', 'both', 'contributions', or 'all', got {wrt!r}."
         )
 
     def differentiable_solve(
         self,
         solver: SolverConfig | None = None,
         *,
-        wrt: Literal["physics", "basis", "both", "contributions", "all"] = "physics",
+        wrt: Literal["physics", "basis", "quadrature", "both", "contributions", "all"] = "physics",
         params: Any = None,
         basis_params: Any = None,
+        quad_params: Any = None,
         contrib_params: Sequence[Any] | None = None,
         state: Any = None,
         contrib_states: Sequence[Any] | None = None,
         load_scale: float = 1.0,
     ) -> Callable[[Any], jax.Array]:
         """Return a pure differentiable callable compatible with ``jax.jit``, ``jax.grad``, and ``jax.jacfwd``."""
-        valid_wrt = ("physics", "basis", "both", "contributions", "all")
+        valid_wrt = ("physics", "basis", "quadrature", "both", "contributions", "all")
         if wrt not in valid_wrt:
             raise ValueError(f"wrt must be one of {valid_wrt}, got {wrt!r}.")
+        if wrt == "quadrature" and not self.space.has_learned_quadrature:
+            raise ValueError(
+                "wrt='quadrature' requires a FunctionSpace constructed with a LearnedQuadrature."
+            )
         self._sync_contrib_cache()
 
         cfg = SolverConfig() if solver is None else solver
@@ -2810,25 +2953,27 @@ class Problem:
 
         fixed_phys = self.physics.default_params() if params is None else params
         fixed_basis = self._resolve_basis_params(basis_params)
+        fixed_quad = quad_params
         fixed_contribs = self._resolve_contrib_params(contrib_params)
+        dynamic_quad = (wrt in ("quadrature", "all")) or (quad_params is not None)
 
-        def _unpack(arg: Any) -> tuple[Any, Any, tuple[Any, ...]]:
-            return self._unpack_diff_arg(wrt, arg, fixed_phys, fixed_basis, fixed_contribs)
+        def _unpack(arg: Any) -> tuple[Any, Any, Any, tuple[Any, ...]]:
+            return self._unpack_diff_arg(
+                wrt, arg, fixed_phys, fixed_basis, fixed_quad, fixed_contribs
+            )
 
         lin_cfg = cfg.to_linear_config()
         mask = self._dirichlet.constrained_mask
         g_full = self._dirichlet.full_values
         scale_f = float(load_scale)
-        ext_load = (
-            self._external_load
-            if scale_f == 1.0
-            else self._external_load * jnp.asarray(scale_f, dtype=jnp.float64)
-        )
-        f_b = (
-            self._interior_body_load
-            if scale_f == 1.0
-            else self._interior_body_load * jnp.asarray(scale_f, dtype=jnp.float64)
-        )
+
+        def _loads(qp_in: Any) -> tuple[jax.Array, jax.Array]:
+            return self._compute_loads_for_quad(
+                qp_in,
+                load_scale=scale_f,
+                use_default_quad=(not dynamic_quad or qp_in is None),
+            )
+
         block_size = self.space.node_block_size
         is_pg = self.space.is_petrov_galerkin
         sym = self.effective_is_symmetric
@@ -2843,32 +2988,35 @@ class Problem:
 
                 @jax.jit
                 def _solve_lin_constrained(arg: Any) -> jax.Array:
-                    p_in, bp_in, cp_in = _unpack(arg)
+                    p_in, bp_in, qp_in, cp_in = _unpack(arg)
+                    ext_l, f_b_l = _loads(qp_in)
                     K_raw = assemble_tangent_csr(
                         self.space,
                         self.physics,
                         None,
                         p_in,
                         basis_params=bp_in,
-                        interior_body_load=f_b,
+                        quad_params=qp_in,
+                        interior_body_load=f_b_l,
                         contributions=self.contributions,
                         contrib_params=cp_in,
                         sparsity_pattern=pattern_c,
                     )
                     rhs_base = (
-                        ext_load
+                        ext_l
                         - assemble_internal_residual(
                             self.space,
                             self.physics,
                             cs.g,
                             p_in,
                             basis_params=bp_in,
-                            interior_body_load=f_b,
+                            quad_params=qp_in,
+                            interior_body_load=f_b_l,
                             contributions=self.contributions,
                             contrib_params=cp_in,
                         )
                         if has_cond_int
-                        else ext_load - K_raw.matvec(cs.g)
+                        else ext_l - K_raw.matvec(cs.g)
                     )
                     b_red = cs.restrict_residual(rhs_base)
                     if use_direct_dense:
@@ -2890,7 +3038,8 @@ class Problem:
 
             @jax.jit
             def _solve_lin_standard(arg: Any) -> jax.Array:
-                p_in, bp_in, cp_in = _unpack(arg)
+                p_in, bp_in, qp_in, cp_in = _unpack(arg)
+                ext_l, f_b_l = _loads(qp_in)
                 if lin_cfg.operator == "csr":
                     assert pattern is not None
                     K_raw = assemble_tangent_csr(
@@ -2899,25 +3048,27 @@ class Problem:
                         None,
                         p_in,
                         basis_params=bp_in,
-                        interior_body_load=f_b,
+                        quad_params=qp_in,
+                        interior_body_load=f_b_l,
                         contributions=self.contributions,
                         contrib_params=cp_in,
                         sparsity_pattern=pattern,
                     )
                     K_bc = apply_dirichlet_csr(K_raw, pattern, mask)
                     if has_cond_int:
-                        rhs_free = ext_load - assemble_internal_residual(
+                        rhs_free = ext_l - assemble_internal_residual(
                             self.space,
                             self.physics,
                             g_full,
                             p_in,
                             basis_params=bp_in,
-                            interior_body_load=f_b,
+                            quad_params=qp_in,
+                            interior_body_load=f_b_l,
                             contributions=self.contributions,
                             contrib_params=cp_in,
                         )
                     else:
-                        rhs_free = ext_load - K_raw.matvec(g_full) if has_nz_dir else ext_load
+                        rhs_free = ext_l - K_raw.matvec(g_full) if has_nz_dir else ext_l
                     b_lift = jnp.where(mask, 0.0, rhs_free)
                     du, _ = solve_linear(
                         K_bc,
@@ -2939,30 +3090,32 @@ class Problem:
                     p_in,
                     mask,
                     basis_params=bp_in,
-                    interior_body_load=f_b,
+                    quad_params=qp_in,
+                    interior_body_load=f_b_l,
                     contributions=self.contributions,
                     contrib_params=cp_in,
                     contrib_states=empty_cst,
                 )
                 rhs_free = (
-                    ext_load
+                    ext_l
                     - assemble_internal_residual(
                         self.space,
                         self.physics,
                         g_full,
                         p_in,
                         basis_params=bp_in,
-                        interior_body_load=f_b,
+                        quad_params=qp_in,
+                        interior_body_load=f_b_l,
                         contributions=self.contributions,
                         contrib_params=cp_in,
                         contrib_states=empty_cst,
                     )
                     if (has_nz_dir or has_cond_int)
-                    else ext_load
+                    else ext_l
                 )
                 b_lift = jnp.where(mask, 0.0, rhs_free)
                 diag, nodal_blocks = self._mf_preconditioner_diag_and_blocks(
-                    None, p_in, bp_in, f_b, None, cp_in, empty_cst, mask
+                    None, p_in, bp_in, f_b_l, None, cp_in, empty_cst, mask, qp_in=qp_in
                 )
                 du, _ = solve_linear(
                     matvec,
@@ -2998,7 +3151,8 @@ class Problem:
 
         @jax.jit
         def _solve_nonlinear(arg: Any) -> jax.Array:
-            p_in, bp_in, cp_in = _unpack(arg)
+            p_in, bp_in, qp_in, cp_in = _unpack(arg)
+            ext_l, f_b_l = _loads(qp_in)
             if use_picard:
                 u_sol, _, _, _ = self._solve_picard_standard(
                     cfg,
@@ -3006,9 +3160,10 @@ class Problem:
                     bp_in,
                     None,
                     ad_safe=True,
-                    ext_load=ext_load,
-                    interior_body_load=f_b,
+                    ext_load=ext_l,
+                    interior_body_load=f_b_l,
                     state=st_init,
+                    quad_params=qp_in,
                     contrib_params=cp_in,
                     contrib_states=cst_init,
                 )
@@ -3020,10 +3175,11 @@ class Problem:
                     None,
                     ad_safe=True,
                     T_dense=T_dense_nl,
-                    ext_load=ext_load,
-                    interior_body_load=f_b,
+                    ext_load=ext_l,
+                    interior_body_load=f_b_l,
                     state=st_init,
                     basis_params=bp_in,
+                    quad_params=qp_in,
                     contrib_params=cp_in,
                     contrib_states=cst_init,
                 )
@@ -3033,10 +3189,11 @@ class Problem:
                 p_in,
                 None,
                 ad_safe=True,
-                ext_load=ext_load,
-                interior_body_load=f_b,
+                ext_load=ext_l,
+                interior_body_load=f_b_l,
                 state=st_init,
                 basis_params=bp_in,
+                quad_params=qp_in,
                 contrib_params=cp_in,
                 contrib_states=cst_init,
             )
@@ -3048,9 +3205,10 @@ class Problem:
         self,
         solver: SolverConfig | None = None,
         *,
-        wrt: Literal["physics", "basis", "both", "contributions", "all"] | None = None,
+        wrt: Literal["physics", "basis", "quadrature", "both", "contributions", "all"] | None = None,
         params: Any = None,
         basis_params: Any = None,
+        quad_params: Any = None,
         contrib_params: Sequence[Any] | None = None,
     ) -> Callable[..., tuple[jax.Array, Any]]:
         """Return a pure step callable compatible with ``jax.jit``, ``jax.grad``, and ``jax.lax.scan``.
@@ -3064,7 +3222,7 @@ class Problem:
           and ``arg`` follows ``wrt`` (auto-detecting ``{"physics": ..., "contributions": ...}``
           mappings when ``wrt`` is ``None``).
         """
-        if wrt is not None and wrt not in ("physics", "basis", "both", "contributions", "all"):
+        if wrt is not None and wrt not in ("physics", "basis", "quadrature", "both", "contributions", "all"):
             raise ValueError(f"Unsupported wrt={wrt!r}.")
         self._sync_contrib_cache()
 
@@ -3091,22 +3249,31 @@ class Problem:
 
         fixed_phys = self.physics.default_params() if params is None else params
         fixed_basis = self._resolve_basis_params(basis_params)
+        fixed_quad = quad_params
         fixed_contribs = self._resolve_contrib_params(contrib_params)
+        dynamic_quad = (wrt in ("quadrature", "all")) or (quad_params is not None)
         has_contribs = len(self.contributions) > 0
         region_keys = (
             set(self.physics.region_keys) if isinstance(self.physics, RegionPhysics) else set()
         )
 
-        def _unpack_step_arg(arg: Any) -> tuple[Any, Any, tuple[Any, ...]]:
+        def _unpack_step_arg(arg: Any) -> tuple[Any, Any, Any, tuple[Any, ...]]:
             if wrt is not None:
-                return self._unpack_diff_arg(wrt, arg, fixed_phys, fixed_basis, fixed_contribs)
+                return self._unpack_diff_arg(
+                    wrt, arg, fixed_phys, fixed_basis, fixed_quad, fixed_contribs
+                )
             if (
                 has_contribs
                 and isinstance(arg, Mapping)
-                and any(k in arg and k not in region_keys for k in ("physics", "basis", "contributions"))
+                and any(
+                    k in arg and k not in region_keys
+                    for k in ("physics", "basis", "quadrature", "contributions")
+                )
             ):
-                return self._unpack_diff_arg("all", arg, fixed_phys, fixed_basis, fixed_contribs)
-            return arg, fixed_basis, fixed_contribs
+                return self._unpack_diff_arg(
+                    "all", arg, fixed_phys, fixed_basis, fixed_quad, fixed_contribs
+                )
+            return arg, fixed_basis, fixed_quad, fixed_contribs
 
         def _unpack_step_state(state_in: Any) -> tuple[Any, tuple[Any, ...]]:
             if not has_contribs:
@@ -3125,11 +3292,14 @@ class Problem:
             load_scale: jax.Array | float = 1.0,
             u0: jax.Array | None = None,
         ) -> tuple[jax.Array, Any]:
-            p_in, bp_in, cp_in = _unpack_step_arg(params_or_arg)
+            p_in, bp_in, qp_in, cp_in = _unpack_step_arg(params_or_arg)
             st_in, cst_in = _unpack_step_state(state_old)
             scale_arr = jnp.asarray(load_scale, dtype=jnp.float64)
-            ext_load = self._external_load * scale_arr
-            f_b = self._interior_body_load * scale_arr
+            ext_base, fb_base = self._compute_loads_for_quad(
+                qp_in, use_default_quad=(not dynamic_quad or qp_in is None)
+            )
+            ext_load = ext_base * scale_arr
+            f_b = fb_base * scale_arr
 
             if use_picard:
                 u_sol, _, st_new, cst_new = self._solve_picard_standard(
@@ -3141,6 +3311,7 @@ class Problem:
                     ext_load=ext_load,
                     interior_body_load=f_b,
                     state=st_in,
+                    quad_params=qp_in,
                     contrib_params=cp_in,
                     contrib_states=cst_in,
                 )
@@ -3155,6 +3326,7 @@ class Problem:
                     interior_body_load=f_b,
                     state=st_in,
                     basis_params=bp_in,
+                    quad_params=qp_in,
                     contrib_params=cp_in,
                     contrib_states=cst_in,
                 )
@@ -3168,6 +3340,7 @@ class Problem:
                     interior_body_load=f_b,
                     state=st_in,
                     basis_params=bp_in,
+                    quad_params=qp_in,
                     contrib_params=cp_in,
                     contrib_states=cst_in,
                 )

@@ -19,6 +19,7 @@ A curated suite of ten self-contained, quantitatively verified multi-physics fin
 | **09** | [Composite Plasticity, Damage, & Cohesive Delamination](09_composite_damage_cohesive/README.md) ([`run.py`](09_composite_damage_cohesive/run.py)) | `ChennieMatrixDamage` (event-resolved AD), `SunChenCompositePlasticity`, `CompositeContinuumDamage`, & `CohesiveInterface` (`Bilinear`, `Exponential`, `Trapezoidal`, `MockML`) | Off-axis waisted `Q1` coupon + split bi-material & DCB meshes (`insert_cohesive_interface`) | `jax.lax.scan` AD rollout + `Problem.solve_load_steps` coupled bulk/cohesive Newton | `damage`, `matrix_damage`, `shear_damage`, `equivalent_plastic_strain`, cohesive `delta_local` & `traction_local` | Chennie event-resolved AD vs FD err $1.11\times 10^{-8}$ (vs `1.00` unsmoothed); `MockML` vs `Exponential` TSL err $3.61\times 10^{-17}$; exact Bilinear $G_{Ic} = 0.4000\ \mathrm{N/mm}$ |
 | **10** | [3D Fiber Mechanics: Beams, Trusses, & JaxHash Contact](10_fiber_beam_contact/README.md) ([`run.py`](10_fiber_beam_contact/run.py)) | 3D Variational Corotational `Beam3DPhysics`, Green–Lagrange `TrussPhysics`, & `jax_hash_contact_batch` (`solve_fiber_contact_bvp`) | 24-elem cantilever, 3D crossed cable net, 19-fiber `hex_pack` tow, & $75^\circ$ crossed 4-fiber ribbons | Undamped/damped Newton–Raphson + dynamic `rebuild_sparsity()` contact coupling | `bending_moment_z`, `axial_force`, `axial_strain`, contact `active_count`, `min_gap`, `max_contact_force` | $150^\circ$ elastica roll-up tip pos err $5.44\times 10^{-8}$; `jax_hash_contact_batch` 100% pair match (`546` pairs); 29 active crossed-tow contacts (`max_pen = 0.0040 mm`) |
 | **11** | [Isolated-Process Large-Mesh GPU Scaling](11_large_mesh_gpu_scaling/README.md) ([`run_scaling.py`](11_large_mesh_gpu_scaling/run_scaling.py)) | 3D Halpin–Tsai `Hex8` Composite (CSR vs Matrix-Free), 3D ML-Initialized Finite-Strain Hyperelasticity, & 3D Multi-Tow Beam Contact | Up to $64^3$ `Hex8` (`823,875` DOFs) & 721-fiber `Beam3D` tow (`177,366` DOFs) | Isolated subprocesses (`MEM_FRACTION=0.92`), Block-Jacobi PCG & Matrix-Free Newton–PCG | Throughput, Krylov/Newton iterations, `jax_peak_vram_mib`, `nvidia_smi_used_mib`, `host_rss_mib` | `64^3` `Hex8` (`823,875` DOFs) in `3,209 MiB` VRAM (`74.7s`); `36^3` ML-init Newton `6 -> 4` iters (`86.4s -> 64.7s`); `177,366`-DOF 721-fiber `jax_hash` search in `21.7 ms` (`84,264` active contacts) |
+| **12** | [Differentiable & Machine-Learned Quadrature](12_ml_learned_quadrature/README.md) ([`run.py`](12_ml_learned_quadrature/run.py)) | `MockLearnedQuadrature`, `ParameterizedQuadrature`, & per-element `AdaptiveMLPQuadrature` with exact centroid projection (`HeterogeneousPhysics` + `LinearElasticity` patch test) | $6 \times 6$ `Q1` quads with localized high-$k$ inclusion | Direct CSR + `Problem.differentiable_solve(wrt="quadrature")` + Adam | Learned `(xi_q, w_q)` reference/physical maps, nodal error vs 16-pt Gauss | `MockLearnedQuadrature` vs Gauss err $8.88\times 10^{-16}$; AD vs FD err $4.45\times 10^{-8}$; Q1 patch test $3.32\times 10^{-18}$; `AdaptiveMLPQuadrature` beats 2×2 Gauss by `2.52x` (`1.04e-09` vs `2.63e-09`) at 4 pts/cell |
 
 ---
 
@@ -121,6 +122,15 @@ Executes 15 sequential isolated-subprocess scaling benchmarks (`XLA_PYTHON_CLIEN
 
 ---
 
+### 12 — Differentiable & Machine-Learned Quadrature (Mock-Up, Shared, & Element-Adaptive)
+Wraps known Gauss–Legendre rules in `MockLearnedQuadrature` (`max |u_mock - u_gauss| = 8.88e-16`, AD vs FD `4.45e-08`), trains a shared 4-point `ParameterizedQuadrature` (`303.1x` MSE reduction), and trains a feature-conditioned per-element `AdaptiveMLPQuadrature` with exact convex centroid projection (Q1 constant-strain patch test `3.32e-18`, outperforming 2×2 Gauss by `2.52x` at the same 4 pts/cell budget). See [12_ml_learned_quadrature/README.md](12_ml_learned_quadrature/README.md) and [`run.py`](12_ml_learned_quadrature/run.py).
+
+| Training Convergence & Shared Reference Rule | Per-Element Adaptive MLP Points & Reference Field |
+| :---: | :---: |
+| ![12 Shared & Training Convergence](12_ml_learned_quadrature/figures/shared_and_training_convergence.png) | ![12 Adaptive MLP Quadrature](12_ml_learned_quadrature/figures/adaptive_mlp_quadrature.png) |
+
+---
+
 ## 3. Running the Examples (CPU & CUDA GPU)
 
 All commands below are run from the repository root using the project virtual environment (`.venv/bin/python`) with headless Matplotlib (`MPLBACKEND=Agg`).
@@ -138,6 +148,7 @@ JAX_PLATFORMS=cpu MPLBACKEND=Agg .venv/bin/python examples/08_heterogeneous_ml_m
 JAX_PLATFORMS=cpu MPLBACKEND=Agg .venv/bin/python examples/09_composite_damage_cohesive/run.py
 JAX_PLATFORMS=cpu MPLBACKEND=Agg .venv/bin/python examples/10_fiber_beam_contact/run.py
 JAX_PLATFORMS=cpu MPLBACKEND=Agg .venv/bin/python examples/11_large_mesh_gpu_scaling/run_scaling.py --quick
+JAX_PLATFORMS=cpu MPLBACKEND=Agg .venv/bin/python examples/12_ml_learned_quadrature/run.py
 ```
 
 ### CUDA GPU Execution (Shared-GPU VRAM Hygiene)

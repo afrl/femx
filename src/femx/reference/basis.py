@@ -420,7 +420,7 @@ class TrialBasis(ABC):
             pts = pts[:, None]
         p = self.default_params() if basis_params is None else basis_params
 
-        if u_e is None and cell_features is None:
+        if pts.ndim == 2 and u_e is None and cell_features is None:
             fn_static = getattr(self, "_tabulate_static_jit", None)
             if fn_static is None:
                 @jax.jit
@@ -435,9 +435,10 @@ class TrialBasis(ABC):
                 self._tabulate_static_jit = fn_static
             return fn_static(pts, p)
 
+        in_pts = 0 if pts.ndim == 3 else None
         in_u = 0 if u_e is not None else None
         in_z = 0 if cell_features is not None else None
-        key = ("_tabulate_elem_jit", in_u, in_z)
+        key = ("_tabulate_elem_jit", in_pts, in_u, in_z)
         cache = getattr(self, "_jit_cache", None)
         if cache is None:
             cache = {}
@@ -448,15 +449,15 @@ class TrialBasis(ABC):
             def fn_elem(
                 pts_in: jax.Array, p_in: Any, u_in: Any, z_in: Any
             ) -> tuple[jax.Array, jax.Array]:
-                def _one_elem(u_el: Any, z_el: Any) -> tuple[jax.Array, jax.Array]:
+                def _one_elem(pts_el: jax.Array, u_el: Any, z_el: Any) -> tuple[jax.Array, jax.Array]:
                     def _one_pt(pt: jax.Array) -> tuple[jax.Array, jax.Array]:
                         val = self.eval_point(pt, p_in, u_el, z_el)
                         grad = jax.jacfwd(lambda x: self.eval_point(x, p_in, u_el, z_el))(pt)
                         return val, grad
 
-                    return jax.vmap(_one_pt)(pts_in)
+                    return jax.vmap(_one_pt)(pts_el)
 
-                return jax.vmap(_one_elem, in_axes=(in_u, in_z))(u_in, z_in)
+                return jax.vmap(_one_elem, in_axes=(in_pts, in_u, in_z))(pts_in, u_in, z_in)
 
             cache[key] = fn_elem
         return fn_elem(pts, p, u_e, cell_features)

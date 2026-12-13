@@ -113,9 +113,11 @@ def _normalize_contrib_args(
 def _eval_body_force(
     space: FunctionSpace,
     body_force: float | int | Sequence[float] | np.ndarray | jax.Array | Callable[[jax.Array], Any],
+    *,
+    geom: Any = None,
 ) -> jax.Array:
     """Evaluate body force at quadrature points, returning shape ``(E, Q, U)``."""
-    geom = space.geometry
+    geom = space.geometry if geom is None else geom
     n_elem, n_quad, dim = geom.x_q.shape
     u = space.n_components
 
@@ -163,18 +165,52 @@ def _contract_test_value_flux(phi_te: jax.Array, val_flux: jax.Array, JxW: jax.A
     return jnp.einsum("eqn,equ,eq->enu", phi_te, val_flux, JxW)
 
 
+def _contract_phi_phi_M(
+    phi_a: jax.Array,
+    phi_b: jax.Array,
+    M: jax.Array,
+    JxW_b: jax.Array,
+) -> jax.Array:
+    """Assemble reaction-tangent block ``K_5d[e, a, i, b, k]`` for 2D or 3D ``phi_a, phi_b``."""
+    a_3d = phi_a.ndim == 3
+    b_3d = phi_b.ndim == 3
+    if M.ndim == 2:
+        if not a_3d and not b_3d:
+            M_geom = jnp.einsum("qa,qb,eq->eab", phi_a, phi_b, JxW_b)
+        elif not a_3d and b_3d:
+            M_geom = jnp.einsum("qa,eqb,eq->eab", phi_a, phi_b, JxW_b)
+        elif a_3d and not b_3d:
+            M_geom = jnp.einsum("eqa,qb,eq->eab", phi_a, phi_b, JxW_b)
+        else:
+            M_geom = jnp.einsum("eqa,eqb,eq->eab", phi_a, phi_b, JxW_b)
+        return jnp.einsum("eab,ik->eaibk", M_geom, M)
+    if M.ndim == 4:
+        if not a_3d and not b_3d:
+            return jnp.einsum("qa,qb,eqik,eq->eaibk", phi_a, phi_b, M, JxW_b)
+        if not a_3d and b_3d:
+            return jnp.einsum("qa,eqb,eqik,eq->eaibk", phi_a, phi_b, M, JxW_b)
+        if a_3d and not b_3d:
+            return jnp.einsum("eqa,qb,eqik,eq->eaibk", phi_a, phi_b, M, JxW_b)
+        return jnp.einsum("eqa,eqb,eqik,eq->eaibk", phi_a, phi_b, M, JxW_b)
+    raise ValueError(
+        f"reaction_tangent must have shape (U, U) or (E, Q, U, U), got {M.shape}."
+    )
+
+
 def assemble_interior_body_load(
     space: FunctionSpace,
     body_force: Any = None,
+    *,
+    quad_params: Any = None,
 ) -> jax.Array:
     """Assemble element-local interior bubble external load ``f_b`` of shape ``(E, M_int * U)``."""
     n_b = space.n_interior_bubbles * space.n_components
     if body_force is None or n_b == 0:
         return jnp.zeros((space.n_elements, n_b), dtype=jnp.float64)
-    geom = space.geometry
-    b_q = _eval_body_force(space, body_force)  # (E, Q, U)
+    geom, _, test_phi, _ = space.evaluate_geometry(quad_params=quad_params)
+    b_q = _eval_body_force(space, body_force, geom=geom)  # (E, Q, U)
     n_nodal = space.n_local_nodal_shape_functions
-    phi_te_b = space.test_phi[..., n_nodal:]  # (Q, M_int)
+    phi_te_b = test_phi[..., n_nodal:]  # (Q, M_int) or (E, Q, M_int)
     f_b = _contract_test_value_flux(phi_te_b, b_q, geom.JxW)  # (E, M_int, U)
     return f_b.reshape(space.n_elements, n_b)
 
@@ -183,6 +219,8 @@ def assemble_external_load(
     space: FunctionSpace,
     body_force: Any = None,
     neumann_bcs: Sequence[NeumannBC] = (),
+    *,
+    quad_params: Any = None,
 ) -> jax.Array:
     """Assemble volumetric body forces and boundary/nodal Neumann loads into ``(n_dofs,)``.
 
@@ -192,10 +230,10 @@ def assemble_external_load(
     f_global = space.zeros()
 
     if body_force is not None:
-        geom = space.geometry
-        b_q = _eval_body_force(space, body_force)
+        geom, _, test_phi, _ = space.evaluate_geometry(quad_params=quad_params)
+        b_q = _eval_body_force(space, body_force, geom=geom)
         n_asm = space.n_assembled_local_shape_functions
-        phi_te_asm = space.test_phi[..., :n_asm]
+        phi_te_asm = test_phi[..., :n_asm]
         f_e = _contract_test_value_flux(phi_te_asm, b_q, geom.JxW)  # (E, N_asm, U)
         f_global = f_global + space.scatter_element_vector(f_e)
 
@@ -242,7 +280,7 @@ def _block_element_residual(
         r_e_b, _ = physics_b.element_residual(u_e_b, x_e_b, p_eff, st_in)
         return r_e_b
 
-    u_q = jnp.einsum("qn,enu->equ", phi, u_e_b)
+    u_q = _contract_phi_u(phi, u_e_b)
     grad_u_q = jnp.einsum("eqnd,enu->equd", dphi_dx_b, u_e_b)
 
     if physics_b.is_stateful:
@@ -259,7 +297,7 @@ def _block_element_residual(
 
     r_e = jnp.einsum("eqnd,equd,eq->enu", dphi_dx_b, grad_flux, JxW_b)
     if value_flux is not None:
-        r_e = r_e + jnp.einsum("qn,equ,eq->enu", phi, value_flux, JxW_b)
+        r_e = r_e + _contract_test_value_flux(phi, value_flux, JxW_b)
     return r_e
 
 
@@ -277,7 +315,7 @@ def _assemble_block_stiffness(
     """Assemble element tangent stiffness ``(E_b, N*U, N*U)`` for a homogeneous block."""
     n_elem_b = int(x_q_b.shape[0])
     n_quad = int(x_q_b.shape[1])
-    n_loc = int(phi.shape[1])
+    n_loc = int(phi.shape[-1])
     u_comp = int(physics_b.n_components)
     n_edofs = n_loc * u_comp
 
@@ -367,15 +405,7 @@ def _assemble_block_stiffness(
             )
 
         if M is not None:
-            if M.ndim == 2:
-                M_geom = jnp.einsum("qa,qb,eq->eab", phi, phi, JxW_b)
-                K_5d = K_5d + jnp.einsum("eab,ik->eaibk", M_geom, M)
-            elif M.ndim == 4:
-                K_5d = K_5d + jnp.einsum("qa,qb,eqik,eq->eaibk", phi, phi, M, JxW_b)
-            else:
-                raise ValueError(
-                    f"reaction_tangent must have shape (U, U) or (E, Q, U, U), got {M.shape}."
-                )
+            K_5d = K_5d + _contract_phi_phi_M(phi, phi, M, JxW_b)
 
         return K_5d.reshape(n_elem_b, n_edofs, n_edofs)
 
@@ -388,6 +418,7 @@ def _assemble_block_stiffness(
     )
     p_eff = physics_b.default_params() if params_b is None else params_b
     param_axes = physics_b.param_element_axes(p_eff, n_elem_b, n_quad)
+    phi_axes = 0 if phi.ndim == 3 else None
 
     if physics_b.is_stateful:
         st_eff = physics_b.init_state(n_elem_b, n_quad) if state_b is None else state_b
@@ -395,6 +426,7 @@ def _assemble_block_stiffness(
 
         def _single_elem_residual_stateful(
             u_el_flat: jax.Array,
+            phi_el: jax.Array,
             dphi_el: jax.Array,
             jxw_el: jax.Array,
             xq_el: jax.Array,
@@ -402,7 +434,7 @@ def _assemble_block_stiffness(
             st_el: Any,
         ) -> jax.Array:
             u_el = u_el_flat.reshape(n_loc, u_comp)
-            u_q = jnp.einsum("qn,nu->qu", phi, u_el)[None, ...]
+            u_q = jnp.einsum("qn,nu->qu", phi_el, u_el)[None, ...]
             grad_u_q = jnp.einsum("qnd,nu->qud", dphi_el, u_el)[None, ...]
             p_batched = jax.tree_util.tree_map(
                 lambda leaf, ax: leaf[None, ...] if ax == 0 else leaf,
@@ -421,23 +453,24 @@ def _assemble_block_stiffness(
             )
             r_el = jnp.einsum("qnd,qud,q->nu", dphi_el, grad_f[0], jxw_el)
             if val_f is not None:
-                r_el = r_el + jnp.einsum("qn,qu,q->nu", phi, val_f[0], jxw_el)
+                r_el = r_el + jnp.einsum("qn,qu,q->nu", phi_el, val_f[0], jxw_el)
             return r_el.ravel()
 
         return jax.vmap(
             jax.jacfwd(_single_elem_residual_stateful, argnums=0),
-            in_axes=(0, 0, 0, 0, param_axes, state_axes),
-        )(u_eb_flat, dphi_dx_b, JxW_b, x_q_b, p_eff, st_eff)
+            in_axes=(0, phi_axes, 0, 0, 0, param_axes, state_axes),
+        )(u_eb_flat, phi, dphi_dx_b, JxW_b, x_q_b, p_eff, st_eff)
 
     def _single_elem_residual(
         u_el_flat: jax.Array,
+        phi_el: jax.Array,
         dphi_el: jax.Array,
         jxw_el: jax.Array,
         xq_el: jax.Array,
         p_el: Any,
     ) -> jax.Array:
         u_el = u_el_flat.reshape(n_loc, u_comp)
-        u_q = jnp.einsum("qn,nu->qu", phi, u_el)[None, ...]
+        u_q = jnp.einsum("qn,nu->qu", phi_el, u_el)[None, ...]
         grad_u_q = jnp.einsum("qnd,nu->qud", dphi_el, u_el)[None, ...]
         p_batched = jax.tree_util.tree_map(
             lambda leaf, ax: leaf[None, ...] if ax == 0 else leaf,
@@ -450,13 +483,13 @@ def _assemble_block_stiffness(
         )
         r_el = jnp.einsum("qnd,qud,q->nu", dphi_el, grad_f[0], jxw_el)
         if val_f is not None:
-            r_el = r_el + jnp.einsum("qn,qu,q->nu", phi, val_f[0], jxw_el)
+            r_el = r_el + jnp.einsum("qn,qu,q->nu", phi_el, val_f[0], jxw_el)
         return r_el.ravel()
 
     return jax.vmap(
         jax.jacfwd(_single_elem_residual, argnums=0),
-        in_axes=(0, 0, 0, 0, param_axes),
-    )(u_eb_flat, dphi_dx_b, JxW_b, x_q_b, p_eff)
+        in_axes=(0, phi_axes, 0, 0, 0, param_axes),
+    )(u_eb_flat, phi, dphi_dx_b, JxW_b, x_q_b, p_eff)
 
 
 # ---------------------------------------------------------------------------
@@ -500,32 +533,14 @@ def _pg_block_element_stiffness(
             )
 
         if M is not None:
-            if phi_tr_b.ndim == 2:
-                if M.ndim == 2:
-                    M_geom = jnp.einsum("qa,qb,eq->eab", phi_te, phi_tr_b, JxW_b)
-                    K_5d = K_5d + jnp.einsum("eab,ik->eaibk", M_geom, M)
-                elif M.ndim == 4:
-                    K_5d = K_5d + jnp.einsum("qa,qb,eqik,eq->eaibk", phi_te, phi_tr_b, M, JxW_b)
-                else:
-                    raise ValueError(
-                        f"reaction_tangent must have shape (U, U) or (E, Q, U, U), got {M.shape}."
-                    )
-            else:
-                if M.ndim == 2:
-                    M_geom = jnp.einsum("qa,eqb,eq->eab", phi_te, phi_tr_b, JxW_b)
-                    K_5d = K_5d + jnp.einsum("eab,ik->eaibk", M_geom, M)
-                elif M.ndim == 4:
-                    K_5d = K_5d + jnp.einsum("qa,eqb,eqik,eq->eaibk", phi_te, phi_tr_b, M, JxW_b)
-                else:
-                    raise ValueError(
-                        f"reaction_tangent must have shape (U, U) or (E, Q, U, U), got {M.shape}."
-                    )
+            K_5d = K_5d + _contract_phi_phi_M(phi_te, phi_tr_b, M, JxW_b)
 
         return K_5d.reshape(n_elem_b, n_edofs, n_edofs)
 
     p_eff = physics_b.default_params() if params_b is None else params_b
     param_axes = physics_b.param_element_axes(p_eff, n_elem_b, n_quad)
     phi_tr_axes = 0 if phi_tr_b.ndim == 3 else None
+    phi_te_axes = 0 if phi_te.ndim == 3 else None
 
     if physics_b.is_stateful:
         st_eff = physics_b.init_state(n_elem_b, n_quad) if state_b is None else state_b
@@ -535,6 +550,7 @@ def _pg_block_element_stiffness(
             u_el_flat: jax.Array,
             phi_tr_el: jax.Array,
             dphi_tr_el: jax.Array,
+            phi_te_el: jax.Array,
             dphi_te_el: jax.Array,
             jxw_el: jax.Array,
             xq_el: jax.Array,
@@ -561,16 +577,17 @@ def _pg_block_element_stiffness(
             )
             r_el = jnp.einsum("qnd,qud,q->nu", dphi_te_el, grad_f[0], jxw_el)
             if val_f is not None:
-                r_el = r_el + jnp.einsum("qn,qu,q->nu", phi_te, val_f[0], jxw_el)
+                r_el = r_el + jnp.einsum("qn,qu,q->nu", phi_te_el, val_f[0], jxw_el)
             return r_el.ravel()
 
         return jax.vmap(
             jax.jacfwd(_single_pg_stateful, argnums=0),
-            in_axes=(0, phi_tr_axes, 0, 0, 0, 0, param_axes, state_axes),
+            in_axes=(0, phi_tr_axes, 0, phi_te_axes, 0, 0, 0, param_axes, state_axes),
         )(
             u_e_full_b.reshape(n_elem_b, n_edofs),
             phi_tr_b,
             dphi_dx_tr_b,
+            phi_te,
             dphi_dx_te_b,
             JxW_b,
             x_q_b,
@@ -582,6 +599,7 @@ def _pg_block_element_stiffness(
         u_el_flat: jax.Array,
         phi_tr_el: jax.Array,
         dphi_tr_el: jax.Array,
+        phi_te_el: jax.Array,
         dphi_te_el: jax.Array,
         jxw_el: jax.Array,
         xq_el: jax.Array,
@@ -601,16 +619,17 @@ def _pg_block_element_stiffness(
         )
         r_el = jnp.einsum("qnd,qud,q->nu", dphi_te_el, grad_f[0], jxw_el)
         if val_f is not None:
-            r_el = r_el + jnp.einsum("qn,qu,q->nu", phi_te, val_f[0], jxw_el)
+            r_el = r_el + jnp.einsum("qn,qu,q->nu", phi_te_el, val_f[0], jxw_el)
         return r_el.ravel()
 
     return jax.vmap(
         jax.jacfwd(_single_elem_res, argnums=0),
-        in_axes=(0, phi_tr_axes, 0, 0, 0, 0, param_axes),
+        in_axes=(0, phi_tr_axes, 0, phi_te_axes, 0, 0, 0, param_axes),
     )(
         u_e_full_b.reshape(n_elem_b, n_edofs),
         phi_tr_b,
         dphi_dx_tr_b,
+        phi_te,
         dphi_dx_te_b,
         JxW_b,
         x_q_b,
@@ -626,9 +645,15 @@ def _pg_full_element_stiffness(
     phi_tr: jax.Array,
     dphi_dx_tr: jax.Array,
     state: Any = None,
+    *,
+    geom: Any = None,
+    test_phi: jax.Array | None = None,
+    test_dphi_dx: jax.Array | None = None,
 ) -> jax.Array:
     """Assemble full ``(E, N_loc*U, N_loc*U)`` frozen-basis Petrov-Galerkin tangent."""
-    geom = space.geometry
+    geom = space.geometry if geom is None else geom
+    t_phi = space.test_phi if test_phi is None else test_phi
+    t_dphi = space.test_dphi_dx if test_dphi_dx is None else test_dphi_dx
     n_elem = space.n_elements
     n_loc = space.n_local_shape_functions
     u_comp = space.n_components
@@ -641,10 +666,11 @@ def _pg_full_element_stiffness(
         for b in physics.blocks:
             idx = b.elem_idx_jax
             phi_tr_b = phi_tr[idx] if phi_tr.ndim == 3 else phi_tr
+            phi_te_b = t_phi[idx] if t_phi.ndim == 3 else t_phi
             K_eb = _pg_block_element_stiffness(
                 b.physics,
-                space.test_phi,
-                space.test_dphi_dx[idx],
+                phi_te_b,
+                t_dphi[idx],
                 phi_tr_b,
                 dphi_dx_tr[idx],
                 geom.JxW[idx],
@@ -658,8 +684,8 @@ def _pg_full_element_stiffness(
 
     return _pg_block_element_stiffness(
         physics,
-        space.test_phi,
-        space.test_dphi_dx,
+        t_phi,
+        t_dphi,
         phi_tr,
         dphi_dx_tr,
         geom.JxW,
@@ -678,9 +704,15 @@ def _pg_full_element_residual(
     phi_tr: jax.Array,
     dphi_dx_tr: jax.Array,
     state: Any = None,
+    *,
+    geom: Any = None,
+    test_phi: jax.Array | None = None,
+    test_dphi_dx: jax.Array | None = None,
 ) -> jax.Array:
     """Compute full Petrov-Galerkin element internal residual ``(E, N_loc, U)``."""
-    geom = space.geometry
+    geom = space.geometry if geom is None else geom
+    t_phi = space.test_phi if test_phi is None else test_phi
+    t_dphi = space.test_dphi_dx if test_dphi_dx is None else test_dphi_dx
     u_q = _contract_phi_u(phi_tr, u_e_full)
     grad_u_q = jnp.einsum("eqnd,enu->equd", dphi_dx_tr, u_e_full)
 
@@ -696,9 +728,9 @@ def _pg_full_element_residual(
     else:
         value_flux, grad_flux = physics.residual_integrand(u_q, grad_u_q, geom.x_q, params)
 
-    r_e = jnp.einsum("eqnd,equd,eq->enu", space.test_dphi_dx, grad_flux, geom.JxW)
+    r_e = jnp.einsum("eqnd,equd,eq->enu", t_dphi, grad_flux, geom.JxW)
     if value_flux is not None:
-        r_e = r_e + _contract_test_value_flux(space.test_phi, value_flux, geom.JxW)
+        r_e = r_e + _contract_test_value_flux(t_phi, value_flux, geom.JxW)
     return r_e
 
 
@@ -711,6 +743,10 @@ def _solve_condensed_interior_dofs(
     dphi_dx_tr: jax.Array,
     f_b_elem: jax.Array,
     state: Any = None,
+    *,
+    geom: Any = None,
+    test_phi: jax.Array | None = None,
+    test_dphi_dx: jax.Array | None = None,
 ) -> tuple[jax.Array, jax.Array, jax.Array]:
     """Solve element-local interior bubble equilibrium ``r_b(u_n, u_b) = f_b`` via batched Schur solve."""
     n_elem = space.n_elements
@@ -723,7 +759,16 @@ def _solve_condensed_interior_dofs(
     if physics.is_linear and not physics.is_stateful:
         u_zeros_full = jnp.zeros((n_elem, n_nodal + m_int, u_comp), dtype=jnp.float64)
         K_full = _pg_full_element_stiffness(
-            space, physics, u_zeros_full, params, phi_tr, dphi_dx_tr, state=state
+            space,
+            physics,
+            u_zeros_full,
+            params,
+            phi_tr,
+            dphi_dx_tr,
+            state=state,
+            geom=geom,
+            test_phi=test_phi,
+            test_dphi_dx=test_dphi_dx,
         )
         K_nn = K_full[:, :n_n, :n_n]
         K_nb = K_full[:, :n_n, n_n:]
@@ -748,11 +793,29 @@ def _solve_condensed_interior_dofs(
     def _local_newton_step(_, u_b_cur):
         u_full = jnp.concatenate([u_e_nodal, u_b_cur], axis=1)
         r_full = _pg_full_element_residual(
-            space, physics, u_full, params, phi_tr, dphi_dx_tr, state=state
+            space,
+            physics,
+            u_full,
+            params,
+            phi_tr,
+            dphi_dx_tr,
+            state=state,
+            geom=geom,
+            test_phi=test_phi,
+            test_dphi_dx=test_dphi_dx,
         )
         r_b = r_full[:, n_nodal:, :].reshape(n_elem, n_b) - f_b_elem
         K_full = _pg_full_element_stiffness(
-            space, physics, u_full, params, phi_tr, dphi_dx_tr, state=state
+            space,
+            physics,
+            u_full,
+            params,
+            phi_tr,
+            dphi_dx_tr,
+            state=state,
+            geom=geom,
+            test_phi=test_phi,
+            test_dphi_dx=test_dphi_dx,
         )
         K_bb = K_full[:, n_n:, n_n:]
         du_b = solve_batched_direct(K_bb, -r_b)
@@ -761,10 +824,28 @@ def _solve_condensed_interior_dofs(
     u_b_star = jax.lax.fori_loop(0, 8, _local_newton_step, u_b_init)
     u_full_star = jnp.concatenate([u_e_nodal, u_b_star], axis=1)
     r_full_star = _pg_full_element_residual(
-        space, physics, u_full_star, params, phi_tr, dphi_dx_tr, state=state
+        space,
+        physics,
+        u_full_star,
+        params,
+        phi_tr,
+        dphi_dx_tr,
+        state=state,
+        geom=geom,
+        test_phi=test_phi,
+        test_dphi_dx=test_dphi_dx,
     )
     K_full_star = _pg_full_element_stiffness(
-        space, physics, u_full_star, params, phi_tr, dphi_dx_tr, state=state
+        space,
+        physics,
+        u_full_star,
+        params,
+        phi_tr,
+        dphi_dx_tr,
+        state=state,
+        geom=geom,
+        test_phi=test_phi,
+        test_dphi_dx=test_dphi_dx,
     )
     K_nn = K_full_star[:, :n_n, :n_n]
     K_nb = K_full_star[:, :n_n, n_n:]
@@ -782,6 +863,7 @@ def recover_condensed_interior_dofs(
     params: Any,
     *,
     basis_params: Any = None,
+    quad_params: Any = None,
     body_force: Any = None,
     interior_body_load: jax.Array | None = None,
     state: Any = None,
@@ -789,15 +871,28 @@ def recover_condensed_interior_dofs(
     """Recover converged local interior bubble DOFs ``(E, M_int, U)`` when ``condense_interior=True``."""
     if not space.has_condensed_interior:
         return None
-    phi_tr, dphi_dx_tr = space.evaluate_trial_basis(basis_params=basis_params, u_flat=u_flat)
+    geom, q_pts, test_phi, test_dphi_dx = space.evaluate_geometry(quad_params=quad_params)
+    phi_tr, dphi_dx_tr = space.evaluate_trial_basis(
+        basis_params=basis_params, u_flat=u_flat, geom=geom, quad_points=q_pts
+    )
     u_e_nodal = space.extract_nodal_element_dofs(u_flat)
     f_b = (
-        assemble_interior_body_load(space, body_force)
+        assemble_interior_body_load(space, body_force, quad_params=quad_params)
         if interior_body_load is None
         else interior_body_load
     )
     u_e_b, _, _ = _solve_condensed_interior_dofs(
-        space, physics, u_e_nodal, params, phi_tr, dphi_dx_tr, f_b, state=state
+        space,
+        physics,
+        u_e_nodal,
+        params,
+        phi_tr,
+        dphi_dx_tr,
+        f_b,
+        state=state,
+        geom=geom,
+        test_phi=test_phi,
+        test_dphi_dx=test_dphi_dx,
     )
     return u_e_b
 
@@ -814,11 +909,12 @@ def _assemble_bulk_internal_residual(
     *,
     state: Any = None,
     basis_params: Any = None,
+    quad_params: Any = None,
     interior_body_load: jax.Array | None = None,
 ) -> jax.Array:
     """Assemble bulk internal weak-form residual ``(n_dofs,)`` without auxiliary contributions."""
+    geom, q_pts, test_phi, test_dphi_dx = space.evaluate_geometry(quad_params=quad_params)
     if not space.is_petrov_galerkin:
-        geom = space.geometry
         u_nodes = u_flat.reshape(space.n_nodes, space.n_components)
         u_e = u_nodes[space.cells]  # (E, N, U)
         x_e = space.cell_coords if physics.uses_element_kernel else None
@@ -833,10 +929,11 @@ def _assemble_bulk_internal_residual(
             r_e = jnp.zeros_like(u_e)
             for b in physics.blocks:
                 idx = b.elem_idx_jax
+                phi_b = geom.phi[idx] if geom.phi.ndim == 3 else geom.phi
                 x_eb = space.cell_coords[idx] if b.physics.uses_element_kernel else None
                 r_eb = _block_element_residual(
                     b.physics,
-                    geom.phi,
+                    phi_b,
                     geom.dphi_dx[idx],
                     geom.JxW[idx],
                     geom.x_q[idx],
@@ -866,7 +963,9 @@ def _assemble_bulk_internal_residual(
             .ravel()
         )
 
-    phi_tr, dphi_dx_tr = space.evaluate_trial_basis(basis_params=basis_params, u_flat=u_flat)
+    phi_tr, dphi_dx_tr = space.evaluate_trial_basis(
+        basis_params=basis_params, u_flat=u_flat, geom=geom, quad_points=q_pts
+    )
     if space.has_condensed_interior:
         u_e_nodal = space.extract_nodal_element_dofs(u_flat)
         f_b = (
@@ -875,13 +974,32 @@ def _assemble_bulk_internal_residual(
             else interior_body_load
         )
         _, r_e_n, _ = _solve_condensed_interior_dofs(
-            space, physics, u_e_nodal, params, phi_tr, dphi_dx_tr, f_b, state=state
+            space,
+            physics,
+            u_e_nodal,
+            params,
+            phi_tr,
+            dphi_dx_tr,
+            f_b,
+            state=state,
+            geom=geom,
+            test_phi=test_phi,
+            test_dphi_dx=test_dphi_dx,
         )
         return space.scatter_element_vector(r_e_n)
 
     u_e_full = space.extract_element_dofs(u_flat)
     r_e_full = _pg_full_element_residual(
-        space, physics, u_e_full, params, phi_tr, dphi_dx_tr, state=state
+        space,
+        physics,
+        u_e_full,
+        params,
+        phi_tr,
+        dphi_dx_tr,
+        state=state,
+        geom=geom,
+        test_phi=test_phi,
+        test_dphi_dx=test_dphi_dx,
     )
     return space.scatter_element_vector(r_e_full)
 
@@ -894,6 +1012,7 @@ def assemble_internal_residual(
     *,
     state: Any = None,
     basis_params: Any = None,
+    quad_params: Any = None,
     interior_body_load: jax.Array | None = None,
     contributions: Sequence[ElementContribution] = (),
     contrib_params: Sequence[Any] = (),
@@ -907,6 +1026,7 @@ def assemble_internal_residual(
         params,
         state=state,
         basis_params=basis_params,
+        quad_params=quad_params,
         interior_body_load=interior_body_load,
     )
     if contributions:
@@ -925,13 +1045,14 @@ def update_quadrature_state(
     params: Any,
     *,
     basis_params: Any = None,
+    quad_params: Any = None,
     interior_body_load: jax.Array | None = None,
 ) -> Any:
     """Advance quadrature-point internal state variables at converged displacement ``u_flat``."""
     if not physics.is_stateful:
         return None
 
-    geom = space.geometry
+    geom, q_pts, _, _ = space.evaluate_geometry(quad_params=quad_params)
     if not space.is_petrov_galerkin:
         u_nodes = u_flat.reshape(space.n_nodes, space.n_components)
         u_e = u_nodes[space.cells]  # (E, N, U)
@@ -961,7 +1082,8 @@ def update_quadrature_state(
                         u_eb, space.cell_coords[idx], p_map[b.key], s_map[b.key]
                     )
                 else:
-                    u_qb = jnp.einsum("qn,enu->equ", geom.phi, u_eb)
+                    phi_b = geom.phi[idx] if geom.phi.ndim == 3 else geom.phi
+                    u_qb = _contract_phi_u(phi_b, u_eb)
                     grad_u_qb = jnp.einsum("eqnd,enu->equd", geom.dphi_dx[idx], u_eb)
                     _, _, st_b = b.physics.constitutive_update(
                         u_qb, grad_u_qb, geom.x_q[idx], s_map[b.key], p_map[b.key]
@@ -974,13 +1096,15 @@ def update_quadrature_state(
             if state_old is None
             else state_old
         )
-        u_q = jnp.einsum("qn,enu->equ", geom.phi, u_e)
+        u_q = _contract_phi_u(geom.phi, u_e)
         grad_u_q = jnp.einsum("eqnd,enu->equd", geom.dphi_dx, u_e)
         _, _, st_new = physics.constitutive_update(u_q, grad_u_q, geom.x_q, st_in, params)
         return st_new
 
     # Petrov-Galerkin stateful update
-    phi_tr, dphi_dx_tr = space.evaluate_trial_basis(basis_params=basis_params, u_flat=u_flat)
+    phi_tr, dphi_dx_tr = space.evaluate_trial_basis(
+        basis_params=basis_params, u_flat=u_flat, geom=geom, quad_points=q_pts
+    )
     if space.has_condensed_interior:
         u_int = recover_condensed_interior_dofs(
             space,
@@ -988,6 +1112,7 @@ def update_quadrature_state(
             u_flat,
             params,
             basis_params=basis_params,
+            quad_params=quad_params,
             interior_body_load=interior_body_load,
             state=state_old,
         )
@@ -1017,6 +1142,7 @@ def assemble_residual(
     external_load: jax.Array | None = None,
     state: Any = None,
     basis_params: Any = None,
+    quad_params: Any = None,
     interior_body_load: jax.Array | None = None,
     contributions: Sequence[ElementContribution] = (),
     contrib_params: Sequence[Any] = (),
@@ -1024,7 +1150,7 @@ def assemble_residual(
 ) -> jax.Array:
     """Assemble full weak-form residual ``R(u) = R_int(u) - f_ext`` of shape ``(n_dofs,)``."""
     f_b = (
-        assemble_interior_body_load(space, body_force)
+        assemble_interior_body_load(space, body_force, quad_params=quad_params)
         if (interior_body_load is None and space.has_condensed_interior and body_force is not None)
         else interior_body_load
     )
@@ -1035,6 +1161,7 @@ def assemble_residual(
         params,
         state=state,
         basis_params=basis_params,
+        quad_params=quad_params,
         interior_body_load=f_b,
         contributions=contributions,
         contrib_params=contrib_params,
@@ -1044,12 +1171,12 @@ def assemble_residual(
         return r - external_load
 
     if body_force is not None:
-        r = r - assemble_external_load(space, body_force=body_force)
+        r = r - assemble_external_load(space, body_force=body_force, quad_params=quad_params)
     if neumann_load is not None:
         if isinstance(neumann_load, (jax.Array, np.ndarray)):
             r = r - jnp.asarray(neumann_load, dtype=jnp.float64)
         else:
-            r = r - assemble_external_load(space, neumann_bcs=neumann_load)
+            r = r - assemble_external_load(space, neumann_bcs=neumann_load, quad_params=quad_params)
     return r
 
 
@@ -1061,6 +1188,7 @@ def assemble_element_stiffness(
     *,
     state: Any = None,
     basis_params: Any = None,
+    quad_params: Any = None,
     interior_body_load: jax.Array | None = None,
 ) -> jax.Array:
     """Assemble batched element tangent stiffness matrices of shape ``(E, N_asm * U, N_asm * U)``.
@@ -1073,11 +1201,14 @@ def assemble_element_stiffness(
       formulation for Picard iteration) and contracts fixed test ``V_h`` against frozen
       trial ``U_h``, applying local Schur static condensation when ``condense_interior=True``.
     """
+    geom, q_pts, test_phi, test_dphi_dx = space.evaluate_geometry(quad_params=quad_params)
     if space.is_petrov_galerkin:
         u_vec = space.zeros() if u_flat is None else u_flat
         phi_tr, dphi_dx_tr = space.evaluate_trial_basis(
             basis_params=basis_params,
             u_flat=jax.lax.stop_gradient(u_vec) if space.has_solution_dependent_basis else u_vec,
+            geom=geom,
+            quad_points=q_pts,
         )
         if space.has_condensed_interior:
             u_e_nodal = space.extract_nodal_element_dofs(u_vec)
@@ -1087,15 +1218,33 @@ def assemble_element_stiffness(
                 else interior_body_load
             )
             _, _, K_cond = _solve_condensed_interior_dofs(
-                space, physics, u_e_nodal, params, phi_tr, dphi_dx_tr, f_b, state=state
+                space,
+                physics,
+                u_e_nodal,
+                params,
+                phi_tr,
+                dphi_dx_tr,
+                f_b,
+                state=state,
+                geom=geom,
+                test_phi=test_phi,
+                test_dphi_dx=test_dphi_dx,
             )
             return K_cond
         u_e_full = space.extract_element_dofs(u_vec)
         return _pg_full_element_stiffness(
-            space, physics, u_e_full, params, phi_tr, dphi_dx_tr, state=state
+            space,
+            physics,
+            u_e_full,
+            params,
+            phi_tr,
+            dphi_dx_tr,
+            state=state,
+            geom=geom,
+            test_phi=test_phi,
+            test_dphi_dx=test_dphi_dx,
         )
 
-    geom = space.geometry
     n_elem = space.n_elements
     n_loc = space.element.n_nodes
     u_comp = space.n_components
@@ -1113,10 +1262,11 @@ def assemble_element_stiffness(
         K_e = jnp.zeros((n_elem, n_edofs, n_edofs), dtype=jnp.float64)
         for b in physics.blocks:
             idx = b.elem_idx_jax
+            phi_b = geom.phi[idx] if geom.phi.ndim == 3 else geom.phi
             x_eb = space.cell_coords[idx] if b.physics.uses_element_kernel else None
             K_eb = _assemble_block_stiffness(
                 b.physics,
-                geom.phi,
+                phi_b,
                 geom.dphi_dx[idx],
                 geom.JxW[idx],
                 geom.x_q[idx],
@@ -1150,6 +1300,7 @@ def assemble_tangent_csr(
     *,
     state: Any = None,
     basis_params: Any = None,
+    quad_params: Any = None,
     interior_body_load: jax.Array | None = None,
     contributions: Sequence[ElementContribution] = (),
     contrib_params: Sequence[Any] = (),
@@ -1164,6 +1315,7 @@ def assemble_tangent_csr(
         params,
         state=state,
         basis_params=basis_params,
+        quad_params=quad_params,
         interior_body_load=interior_body_load,
     )
     if not contributions:
@@ -1260,7 +1412,7 @@ def _block_material_tangent_nodal_diag(
     if C is None:
         return None
     M = physics_b.reaction_tangent(x_q_b, params_b)
-    n_loc = int(phi.shape[1])
+    n_loc = int(phi.shape[-1])
 
     if C.ndim == 4:
         G_diag = jnp.einsum("eqaj,eqal,eq->eajl", dphi_dx_b, dphi_dx_b, JxW_b)
@@ -1280,12 +1432,18 @@ def _block_material_tangent_nodal_diag(
         )
 
     if M is not None:
+        phi_sq = phi * phi
         if M.ndim == 2:
-            m_diag = jnp.einsum("qa,qa,eq->ea", phi, phi, JxW_b)
+            if phi.ndim == 2:
+                m_diag = jnp.einsum("qa,eq->ea", phi_sq, JxW_b)
+            else:
+                m_diag = jnp.einsum("eqa,eq->ea", phi_sq, JxW_b)
             diag_e = diag_e + m_diag[:, :, None, None] * M[None, None, :, :]
         elif M.ndim == 4:
-            phi_sq = phi * phi
-            diag_e = diag_e + jnp.einsum("qa,eqik,eq->eaik", phi_sq, M, JxW_b)
+            if phi.ndim == 2:
+                diag_e = diag_e + jnp.einsum("qa,eqik,eq->eaik", phi_sq, M, JxW_b)
+            else:
+                diag_e = diag_e + jnp.einsum("eqa,eqik,eq->eaik", phi_sq, M, JxW_b)
         else:
             raise ValueError(
                 f"reaction_tangent must have shape (U, U) or (E, Q, U, U), got {M.shape}."
@@ -1352,6 +1510,7 @@ def assemble_nodal_diagonal_blocks(
     constrained_mask: jax.Array | None = None,
     state: Any = None,
     basis_params: Any = None,
+    quad_params: Any = None,
     interior_body_load: jax.Array | None = None,
     contributions: Sequence[ElementContribution] = (),
     contrib_params: Sequence[Any] = (),
@@ -1360,7 +1519,7 @@ def assemble_nodal_diagonal_blocks(
     """Assemble ``(V, U, U)`` nodal diagonal blocks without materializing ``(E, N*U, N*U)`` when linear/tangent."""
     n_nodes = space.n_nodes
     u_comp = space.n_components
-    geom = space.geometry
+    geom, _, _, _ = space.evaluate_geometry(quad_params=quad_params)
 
     if space.is_petrov_galerkin:
         K_e = assemble_element_stiffness(
@@ -1370,6 +1529,7 @@ def assemble_nodal_diagonal_blocks(
             params,
             state=state,
             basis_params=basis_params,
+            quad_params=quad_params,
             interior_body_load=interior_body_load,
         )
         n_elem = space.n_elements
@@ -1393,9 +1553,10 @@ def assemble_nodal_diagonal_blocks(
         blocks = jnp.zeros((n_nodes, u_comp, u_comp), dtype=jnp.float64)
         for b in physics.blocks:
             idx = b.elem_idx_jax
+            phi_b = geom.phi[idx] if geom.phi.ndim == 3 else geom.phi
             diag_eb = _block_material_tangent_nodal_diag(
                 b.physics,
-                geom.phi,
+                phi_b,
                 geom.dphi_dx[idx],
                 geom.JxW[idx],
                 geom.x_q[idx],
@@ -1405,7 +1566,7 @@ def assemble_nodal_diagonal_blocks(
                 x_eb = space.cell_coords[idx] if b.physics.uses_element_kernel else None
                 K_eb = _assemble_block_stiffness(
                     b.physics,
-                    geom.phi,
+                    phi_b,
                     geom.dphi_dx[idx],
                     geom.JxW[idx],
                     geom.x_q[idx],
@@ -1430,7 +1591,7 @@ def assemble_nodal_diagonal_blocks(
             )
         else:
             K_e = assemble_element_stiffness(
-                space, physics, u_flat, params, state=state
+                space, physics, u_flat, params, state=state, quad_params=quad_params
             )
             blocks = extract_nodal_diagonal_blocks(
                 K_e, space.cells, n_nodes, u_comp, constrained_mask=None
@@ -1456,6 +1617,7 @@ def make_matrix_free_operator(
     *,
     state: Any = None,
     basis_params: Any = None,
+    quad_params: Any = None,
     interior_body_load: jax.Array | None = None,
     contributions: Sequence[ElementContribution] = (),
     contrib_params: Sequence[Any] = (),
@@ -1478,6 +1640,7 @@ def make_matrix_free_operator(
             params,
             state=state,
             basis_params=basis_params,
+            quad_params=quad_params,
             interior_body_load=interior_body_load,
         )
         elem_dofs = space.elem_dofs
@@ -1487,7 +1650,7 @@ def make_matrix_free_operator(
             y_e = jnp.einsum("eij,ej->ei", K_e, v_e)
             return jnp.zeros((space.n_dofs,), dtype=v_free.dtype).at[elem_dofs].add(y_e)
     else:
-        geom = space.geometry
+        geom, _, _, _ = space.evaluate_geometry(quad_params=quad_params)
         cells = space.cells
         n_nodes = space.n_nodes
         u_comp = space.n_components
@@ -1513,12 +1676,12 @@ def make_matrix_free_operator(
                     flux = jnp.einsum("eqijkl,eqkl->eqij", C, grad_v)
                 y_e = jnp.einsum("eqnd,equd->enu", w_dphi, flux)
                 if M is not None:
-                    v_q = jnp.einsum("qn,enu->equ", geom.phi, v_e)
+                    v_q = _contract_phi_u(geom.phi, v_e)
                     if M.ndim == 2:
                         r_q = jnp.einsum("ik,eqk->eqi", M, v_q)
                     else:
                         r_q = jnp.einsum("eqik,eqk->eqi", M, v_q)
-                    y_e = y_e + jnp.einsum("qn,equ,eq->enu", geom.phi, r_q, geom.JxW)
+                    y_e = y_e + _contract_test_value_flux(geom.phi, r_q, geom.JxW)
                 return (
                     jnp.zeros((n_nodes, u_comp), dtype=v_free.dtype)
                     .at[cells]
@@ -1529,7 +1692,7 @@ def make_matrix_free_operator(
             def _bulk_apply(v_free: jax.Array) -> jax.Array:
                 _, y = jax.jvp(
                     lambda u_: _assemble_bulk_internal_residual(
-                        space, physics, u_, params, state=state
+                        space, physics, u_, params, state=state, quad_params=quad_params
                     ),
                     (u_base,),
                     (v_free,),

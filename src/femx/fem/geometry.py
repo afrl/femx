@@ -8,8 +8,8 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 
-from ..reference.basis import TrialBasis
-from ..reference.elements import ReferenceElement
+from ..reference.basis import TrialBasis, lagrange_phi_point_jax
+from ..reference.elements import CellType, ReferenceElement
 from ..reference.quadrature import QuadratureRule
 
 
@@ -166,6 +166,127 @@ def _closed_form_det_and_inv(J: jax.Array) -> tuple[jax.Array, jax.Array]:
     raise ValueError(f"Unsupported spatial dimension D={dim}; expected 1, 2, or 3.")
 
 
+def _tabulate_lagrange_jax(
+    cell_type: CellType,
+    degree: int,
+    points: jax.Array,
+) -> tuple[jax.Array, jax.Array]:
+    """Pure-JAX Lagrange shape functions & parametric gradients for ``(Q, P)`` or ``(E, Q, P)``."""
+    pts = jnp.asarray(points, dtype=jnp.float64)
+    p_dim = cell_type.topological_dim
+    if pts.ndim == 1 and p_dim == 1:
+        pts = pts[:, None]
+
+    def _one_pt(pt: jax.Array) -> tuple[jax.Array, jax.Array]:
+        val = lagrange_phi_point_jax(cell_type, degree, pt)
+        grad = jax.jacfwd(lambda x: lagrange_phi_point_jax(cell_type, degree, x))(pt)
+        return val, grad
+
+    if pts.ndim == 2:
+        return jax.vmap(_one_pt)(pts)
+    if pts.ndim == 3:
+        return jax.vmap(jax.vmap(_one_pt))(pts)
+    raise ValueError(f"Expected quadrature points of shape (Q, P) or (E, Q, P), got {pts.shape}.")
+
+
+def compute_element_geometry_jax(
+    vertices: np.ndarray | jax.Array,
+    cells: np.ndarray | jax.Array,
+    ref_element: ReferenceElement,
+    points: np.ndarray | jax.Array,
+    weights: np.ndarray | jax.Array,
+) -> ElementGeometry:
+    """100% pure-JAX differentiable element geometry for shared or per-element quadrature.
+
+    Supports both:
+    - Shared reference quadrature: ``points`` of shape ``(Q, P)`` and ``weights`` of shape ``(Q,)``
+    - Per-element adaptive quadrature: ``points`` of shape ``(E, Q, P)`` and ``weights`` of shape ``(E, Q)``
+    """
+    verts = jnp.asarray(vertices, dtype=jnp.float64)
+    cell_idx = jnp.asarray(cells, dtype=jnp.int32)
+    if verts.ndim != 2:
+        raise ValueError(f"Expected vertices of shape (V, D), got {verts.shape}.")
+    dim = verts.shape[1]
+    p_dim = ref_element.parametric_dim
+    if dim < p_dim or dim > 3:
+        raise ValueError(
+            f"Spatial dimension D={dim} is incompatible with reference element "
+            f"parametric dimension P={p_dim} (expected {p_dim} <= D <= 3)."
+        )
+    if cell_idx.ndim != 2 or cell_idx.shape[1] != ref_element.n_nodes:
+        raise ValueError(
+            f"Expected cells of shape (E, {ref_element.n_nodes}), got {cell_idx.shape}."
+        )
+
+    pts = jnp.asarray(points, dtype=jnp.float64)
+    if pts.ndim == 1 and p_dim == 1:
+        pts = pts[:, None]
+    wts = jnp.asarray(weights, dtype=jnp.float64)
+
+    phi, dphi_dxi = _tabulate_lagrange_jax(ref_element.cell_type, ref_element.degree, pts)
+    cell_coords = verts[cell_idx]  # (E, N, D)
+
+    if pts.ndim == 2:
+        J = jnp.einsum("end,qnp->eqpd", cell_coords, dphi_dxi)
+    elif pts.ndim == 3:
+        if pts.shape[0] != cell_idx.shape[0]:
+            raise ValueError(
+                f"Per-element quadrature points have E={pts.shape[0]}, expected E={cell_idx.shape[0]}."
+            )
+        J = jnp.einsum("end,eqnp->eqpd", cell_coords, dphi_dxi)
+    else:
+        raise ValueError(f"Expected points of ndim 2 or 3, got shape {pts.shape}.")
+
+    if p_dim == dim:
+        det_J, inv_J = _closed_form_det_and_inv(J)
+    else:
+        G = jnp.einsum("eqpd,eqrd->eqpr", J, J)
+        det_G, inv_G = _closed_form_det_and_inv(G)
+        det_J = jnp.where(
+            jnp.isfinite(det_G),
+            jnp.sqrt(jnp.maximum(det_G, 0.0)),
+            jnp.nan,
+        )
+        inv_J = jnp.einsum("eqpd,eqpr->eqdr", J, inv_G)
+
+    if cell_idx.shape[0] > 0 and _is_concrete(det_J):
+        min_det = float(jnp.min(det_J))
+        if not np.isfinite(min_det) or min_det <= 0.0:
+            raise ValueError(
+                f"Inverted or degenerate element detected during geometry setup "
+                f"(min det(J) = {min_det:.6e})."
+            )
+
+    if pts.ndim == 2:
+        dphi_dx = jnp.einsum("qnp,eqdp->eqnd", dphi_dxi, inv_J)
+        JxW = det_J * wts[None, :]
+        x_q = jnp.einsum("qn,end->eqd", phi, cell_coords)
+    else:
+        if wts.ndim == 1:
+            wts_eff = wts[None, :]
+        elif wts.ndim == 2 and wts.shape == (cell_idx.shape[0], pts.shape[1]):
+            wts_eff = wts
+        else:
+            raise ValueError(
+                f"Per-element quadrature weights must have shape {(cell_idx.shape[0], pts.shape[1])}, "
+                f"got {wts.shape}."
+            )
+        dphi_dx = jnp.einsum("eqnp,eqdp->eqnd", dphi_dxi, inv_J)
+        JxW = det_J * wts_eff
+        x_q = jnp.einsum("eqn,end->eqd", phi, cell_coords)
+
+    element_volumes = jnp.sum(JxW, axis=1)
+    return ElementGeometry(
+        phi=phi,
+        dphi_dx=dphi_dx,
+        JxW=JxW,
+        det_J=det_J,
+        x_q=x_q,
+        element_volumes=element_volumes,
+        inv_J=inv_J,
+    )
+
+
 def compute_element_geometry(
     vertices: np.ndarray | jax.Array,
     cells: np.ndarray | jax.Array,
@@ -245,12 +366,15 @@ def compute_element_geometry(
 def evaluate_basis_physical(
     geom: ElementGeometry,
     basis: TrialBasis,
-    quadrature: QuadratureRule,
+    quadrature: QuadratureRule | jax.Array | np.ndarray,
     basis_params: Any = None,
     u_e: jax.Array | None = None,
     cell_features: jax.Array | None = None,
 ) -> tuple[jax.Array, jax.Array]:
-    """Evaluate a pure-JAX ``TrialBasis`` in physical coordinates using cached ``geom.inv_J``.
+    """Evaluate a pure-JAX ``TrialBasis`` in physical coordinates using ``geom.inv_J``.
+
+    ``quadrature`` may be a :class:`QuadratureRule` or a JAX/NumPy points array
+    of shape ``(Q, P)`` (shared) or ``(E, Q, P)`` (per-element).
 
     Returns
     -------
@@ -261,8 +385,9 @@ def evaluate_basis_physical(
     """
     if geom.inv_J is None:
         raise ValueError("ElementGeometry.inv_J is required to map trial/test basis gradients.")
+    pts = quadrature.points if isinstance(quadrature, QuadratureRule) else quadrature
     phi, dphi_dxi = basis.tabulate_jax(
-        quadrature.points,
+        pts,
         basis_params=basis_params,
         u_e=u_e,
         cell_features=cell_features,

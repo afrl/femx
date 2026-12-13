@@ -14,6 +14,22 @@ from .basis import (
     validate_learned_basis,
 )
 from .elements import CellType, ReferenceElement, get_reference_element
+from .learned_quadrature import (
+    AdaptiveMLPQuadrature,
+    CustomLearnedQuadrature,
+    LearnedQuadrature,
+    MockLearnedQuadrature,
+    ParameterizedQuadrature,
+    QuadratureValidationReport,
+    map_cell_to_unconstrained,
+    map_unconstrained_to_cell,
+    map_unconstrained_to_weights,
+    map_weights_to_unconstrained,
+    project_centroid_exact,
+    reference_cell_centroid,
+    reference_cell_volume,
+    validate_learned_quadrature,
+)
 from .quadrature import QuadratureRule, make_quadrature
 
 __all__ = [
@@ -22,6 +38,20 @@ __all__ = [
     "QuadratureRule",
     "get_reference_element",
     "make_quadrature",
+    "LearnedQuadrature",
+    "MockLearnedQuadrature",
+    "ParameterizedQuadrature",
+    "AdaptiveMLPQuadrature",
+    "CustomLearnedQuadrature",
+    "QuadratureValidationReport",
+    "validate_learned_quadrature",
+    "reference_cell_volume",
+    "reference_cell_centroid",
+    "map_unconstrained_to_cell",
+    "map_cell_to_unconstrained",
+    "map_unconstrained_to_weights",
+    "map_weights_to_unconstrained",
+    "project_centroid_exact",
     "TrialBasis",
     "LagrangeBasis",
     "HierarchicalTestBasis",
