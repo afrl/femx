@@ -694,3 +694,215 @@ def test_problem_update_bcs_linear_operator_cache_learned_quad_and_constraints()
     assert prob.constraint_system is None
     sol_unconstrained = prob.solve(fx.SolverConfig(method="direct"))
     assert sol_unconstrained.l2_error(lambda x: 3.0 + 8.0 * x[:, 0]) < 1e-11
+
+
+def test_periodic_bc_array_equality_and_update_bcs_linear_and_nonlinear() -> None:
+    """Regression test: multi-node & array-offset PeriodicBC equality and Problem.update_bcs on linear & nonlinear BVPs."""
+    # 1. Direct == / != array-safe equality checks across PeriodicBC, DirichletBC, NeumannBC, MultiPointConstraint
+    pbc_s1 = fx.PeriodicBC(
+        slave_nodes=np.array([4, 9, 14], dtype=np.int32),
+        master_nodes=np.array([0, 5, 10], dtype=np.int32),
+        components=(0,),
+        offset=0.01,
+    )
+    pbc_s1_dup = fx.PeriodicBC(
+        slave_nodes=np.array([4, 9, 14], dtype=np.int32),
+        master_nodes=np.array([0, 5, 10], dtype=np.int32),
+        components=(0,),
+        offset=np.asarray(0.01),
+    )
+    pbc_s2 = fx.PeriodicBC(
+        slave_nodes=np.array([4, 9, 14], dtype=np.int32),
+        master_nodes=np.array([0, 5, 10], dtype=np.int32),
+        components=(0,),
+        offset=0.02,
+    )
+    pbc_v1 = fx.PeriodicBC(
+        slave_nodes=np.array([4, 9, 14], dtype=np.int32),
+        master_nodes=np.array([0, 5, 10], dtype=np.int32),
+        components=(0, 1, 2),
+        offset=np.array([0.02, -0.01, 0.005], dtype=np.float64),
+    )
+    pbc_v1_list = fx.PeriodicBC(
+        slave_nodes=np.array([4, 9, 14], dtype=np.int32),
+        master_nodes=np.array([0, 5, 10], dtype=np.int32),
+        components=(0, 1, 2),
+        offset=[0.02, -0.01, 0.005],  # type: ignore[arg-type]
+    )
+    pbc_v2 = fx.PeriodicBC(
+        slave_nodes=np.array([4, 9, 14], dtype=np.int32),
+        master_nodes=np.array([0, 5, 10], dtype=np.int32),
+        components=(0, 1, 2),
+        offset=np.array([0.03, -0.01, 0.005], dtype=np.float64),
+    )
+    assert pbc_s1 == pbc_s1_dup
+    assert not (pbc_s1 != pbc_s1_dup)
+    assert pbc_s1 != pbc_s2
+    assert pbc_v1 == pbc_v1_list
+    assert pbc_v1 != pbc_v2
+    assert pbc_s1 != pbc_v1
+
+    dbc1 = fx.DirichletBC.on_nodes([0, 2, 4], np.array([0.1, -0.2]))
+    dbc2 = fx.DirichletBC.on_nodes([0, 2, 4], [0.1, -0.2])
+    dbc3 = fx.DirichletBC.on_nodes([0, 2, 4], [0.1, 0.2])
+    assert dbc1 == dbc2 and dbc1 != dbc3
+
+    nbc1 = fx.NeumannBC.nodal([1, 3], np.array([2.0, 4.0]), component=0)
+    nbc2 = fx.NeumannBC.nodal([1, 3], [2.0, 4.0], component=0)
+    nbc3 = fx.NeumannBC.nodal([1, 3], [2.0, 5.0], component=0)
+    assert nbc1 == nbc2 and nbc1 != nbc3
+
+    mpc1 = fx.MultiPointConstraint(3, np.array([0, 1]), np.array([0.5, 0.5]), offset=0.01)  # type: ignore[arg-type]
+    mpc2 = fx.MultiPointConstraint(3, (0, 1), (0.5, 0.5), offset=0.01)
+    assert mpc1 == mpc2 and pbc_s1 != mpc1
+
+    # 2. Linear 2D Problem.update_bcs with multi-node PeriodicBC (scalar & 2D vector array offsets)
+    mesh2 = fx.unit_square_quad(3, 3)
+    space2 = fx.FunctionSpace(mesh2, n_components=2)
+    phys2 = fx.LinearElasticity(E=1.0e4, nu=0.3, dim=2)
+    pin_origin = fx.DirichletBC.on_nodes([0], 0.0)
+    pin_bottom_y = fx.DirichletBC.on_nodes(
+        mesh2.locate_vertices(lambda x: np.isclose(x[:, 1], 0.0)), 0.0, component=1
+    )
+
+    def make_pbc_scalar(dx: float) -> fx.PeriodicBC:
+        return fx.PeriodicBC.from_matching_boundaries(
+            mesh2,
+            master_predicate=lambda x: np.isclose(x[:, 0], 0.0),
+            slave_predicate=lambda x: np.isclose(x[:, 0], 1.0),
+            shift=[1.0, 0.0],
+            components=(0,),
+            offset=dx,
+        )
+
+    def make_pbc_vec(off_2d: Sequence[float] | np.ndarray) -> fx.PeriodicBC:
+        return fx.PeriodicBC.from_matching_boundaries(
+            mesh2,
+            master_predicate=lambda x: np.isclose(x[:, 0], 0.0),
+            slave_predicate=lambda x: np.isclose(x[:, 0], 1.0),
+            shift=[1.0, 0.0],
+            components=(0, 1),
+            offset=np.asarray(off_2d, dtype=np.float64),
+        )
+
+    cfg_lin = fx.SolverConfig(method="direct")
+    prob_lin = fx.Problem(
+        space2,
+        phys2,
+        dirichlet_bcs=[pin_origin, pin_bottom_y],
+        constraints=[make_pbc_scalar(0.01)],
+    )
+    sol_l0 = prob_lin.solve(cfg_lin)
+    cs_0 = prob_lin.constraint_system
+    prob_lin._jit_cache[("sentinel_lin",)] = lambda: None
+
+    # Identical multi-node PeriodicBC: no ValueError, constraint_system & _jit_cache retained!
+    prob_lin.update_bcs(constraints=[make_pbc_scalar(0.01)])
+    assert prob_lin.constraint_system is cs_0
+    assert ("sentinel_lin",) in prob_lin._jit_cache
+
+    # Updated scalar offset 0.01 -> 0.02: matches fresh Problem
+    prob_lin.update_bcs(constraints=[make_pbc_scalar(0.02)])
+    assert prob_lin.constraint_system is not cs_0
+    assert ("sentinel_lin",) not in prob_lin._jit_cache
+    sol_l1 = prob_lin.solve(cfg_lin)
+    sol_l1_ref = fx.Problem(
+        space2,
+        phys2,
+        dirichlet_bcs=[pin_origin, pin_bottom_y],
+        constraints=[make_pbc_scalar(0.02)],
+    ).solve(cfg_lin)
+    assert not np.allclose(np.asarray(sol_l1.u_flat), np.asarray(sol_l0.u_flat))
+    np.testing.assert_allclose(np.asarray(sol_l1.u_flat), np.asarray(sol_l1_ref.u_flat), rtol=1e-12, atol=1e-13)
+
+    # Vector 2D array offset on non-pinned right-edge nodes (master left -> slave right, excluding y=0 corner)
+    prob_vec = fx.Problem(
+        space2,
+        phys2,
+        dirichlet_bcs=[fx.DirichletBC.from_predicate(mesh2, lambda x: np.isclose(x[:, 0], 0.0), 0.0)],
+        constraints=[make_pbc_vec([0.015, 0.004])],
+    )
+    _ = prob_vec.solve(cfg_lin)
+    cs_v0 = prob_vec.constraint_system
+    prob_vec._jit_cache[("sentinel_vec",)] = lambda: None
+    prob_vec.update_bcs(constraints=[make_pbc_vec([0.015, 0.004])])
+    assert prob_vec.constraint_system is cs_v0
+    assert ("sentinel_vec",) in prob_vec._jit_cache
+
+    prob_vec.update_bcs(constraints=[make_pbc_vec([0.030, -0.008])])
+    sol_lv = prob_vec.solve(cfg_lin)
+    sol_lv_ref = fx.Problem(
+        space2,
+        phys2,
+        dirichlet_bcs=[fx.DirichletBC.from_predicate(mesh2, lambda x: np.isclose(x[:, 0], 0.0), 0.0)],
+        constraints=[make_pbc_vec([0.030, -0.008])],
+    ).solve(cfg_lin)
+    np.testing.assert_allclose(np.asarray(sol_lv.u_flat), np.asarray(sol_lv_ref.u_flat), rtol=1e-12, atol=1e-13)
+
+    # 3. Nonlinear 3D TrussPhysics Problem.update_bcs with multi-node 3D vector-offset PeriodicBC
+    #    Build two parallel 4-element 3D bars: bar 0 on nodes 0..4, bar 1 on nodes 5..9.
+    m_f0 = _line_mesh(4, [0.0, 0.0, 0.0], [1.0, 0.0, 0.0])
+    m_f1 = _line_mesh(4, [0.0, 0.3, 0.0], [1.0, 0.3, 0.0])
+    verts_2f = np.vstack([m_f0.vertices, m_f1.vertices])
+    cells_2f = np.vstack([m_f0.cells, m_f1.cells + 5])
+    mesh_2f = fx.Mesh(vertices=verts_2f, cells=cells_2f, cell_type=fx.CellType.INTERVAL, degree=1)
+    space_2f = fx.FunctionSpace(mesh_2f, n_components=3)
+    phys_2f = TrussPhysics(E=1.0e5, A=0.01, dim=3, pre_strain=0.005, strain_measure="green_lagrange")
+
+    # Clamp starts [0, 5] and constrain transverse (y, z) on interior nodes [1..3, 6..8]
+    dir_2f = [
+        fx.DirichletBC.on_nodes([0, 5], [0.0, 0.0, 0.0]),
+        fx.DirichletBC.on_nodes([1, 2, 3, 6, 7, 8], 0.0, component=1),
+        fx.DirichletBC.on_nodes([1, 2, 3, 6, 7, 8], 0.0, component=2),
+    ]
+
+    def make_pbc_3d(off_3d: Sequence[float] | np.ndarray) -> fx.PeriodicBC:
+        return fx.PeriodicBC(
+            slave_nodes=np.array([4, 9], dtype=np.int32),
+            master_nodes=np.array([0, 5], dtype=np.int32),
+            components=(0, 1, 2),
+            offset=np.asarray(off_3d, dtype=np.float64),
+        )
+
+    cfg_nl = fx.SolverConfig(method="direct", nonlinear_rtol=1e-12, nonlinear_atol=1e-13)
+    prob_nl = fx.Problem(
+        space_2f,
+        phys_2f,
+        dirichlet_bcs=dir_2f,
+        constraints=[make_pbc_3d([0.04, 0.0, 0.0])],
+    )
+    sol_nl0 = prob_nl.solve(cfg_nl)
+    assert ("nl_constrained_res",) in prob_nl._jit_cache
+    assert ("nl_constrained_asm",) in prob_nl._jit_cache
+    res_jit_0 = prob_nl._jit_cache[("nl_constrained_res",)]
+    asm_jit_0 = prob_nl._jit_cache[("nl_constrained_asm",)]
+
+    # Pass freshly constructed identical PeriodicBC + updated axial midpoint Neumann load:
+    # _jit_cache MUST stay intact with zero recompilation and zero ValueError!
+    neu_mid = [fx.NeumannBC.nodal([2, 7], [5.0, 8.0], component=0)]
+    prob_nl.update_bcs(neumann_bcs=neu_mid, constraints=[make_pbc_3d([0.04, 0.0, 0.0])])
+    assert prob_nl._jit_cache[("nl_constrained_res",)] is res_jit_0
+    assert prob_nl._jit_cache[("nl_constrained_asm",)] is asm_jit_0
+
+    sol_nl1 = prob_nl.solve(cfg_nl, u0=sol_nl0.u_flat)
+    sol_nl1_ref = fx.Problem(
+        space_2f,
+        phys_2f,
+        dirichlet_bcs=dir_2f,
+        neumann_bcs=neu_mid,
+        constraints=[make_pbc_3d([0.04, 0.0, 0.0])],
+    ).solve(cfg_nl, u0=sol_nl0.u_flat)
+    np.testing.assert_allclose(np.asarray(sol_nl1.u_flat), np.asarray(sol_nl1_ref.u_flat), rtol=1e-11, atol=1e-12)
+
+    # Now update PeriodicBC 3D vector offset -> rebuilds constraint_system and matches fresh Problem!
+    prob_nl.update_bcs(neumann_bcs=neu_mid, constraints=[make_pbc_3d([0.09, 0.02, -0.01])])
+    sol_nl2 = prob_nl.solve(cfg_nl, u0=sol_nl1.u_flat)
+    sol_nl2_ref = fx.Problem(
+        space_2f,
+        phys_2f,
+        dirichlet_bcs=dir_2f,
+        neumann_bcs=neu_mid,
+        constraints=[make_pbc_3d([0.09, 0.02, -0.01])],
+    ).solve(cfg_nl, u0=sol_nl1.u_flat)
+    np.testing.assert_allclose(np.asarray(sol_nl2.u_flat), np.asarray(sol_nl2_ref.u_flat), rtol=1e-11, atol=1e-12)
+

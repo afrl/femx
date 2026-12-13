@@ -21,6 +21,26 @@ from .space import FunctionSpace
 SpatialValue = float | int | Sequence[float] | np.ndarray | jax.Array | Callable[[np.ndarray], Any]
 
 
+def _spatial_values_equal(a: SpatialValue, b: SpatialValue) -> bool:
+    """Array- and callable-safe equality check for BC values and offsets."""
+    if a is b:
+        return True
+    if callable(a) or callable(b):
+        return False
+    try:
+        arr_a = np.asarray(a, dtype=np.float64)
+        arr_b = np.asarray(b, dtype=np.float64)
+    except (TypeError, ValueError):
+        return False
+    return bool(np.array_equal(arr_a, arr_b))
+
+
+def _optional_int_arrays_equal(a: np.ndarray | None, b: np.ndarray | None) -> bool:
+    if a is None or b is None:
+        return (a is None) and (b is None)
+    return bool(np.array_equal(a, b))
+
+
 def _evaluate_bc_values(
     value: SpatialValue,
     coords: np.ndarray,
@@ -85,6 +105,17 @@ class DirichletBC:
     def __post_init__(self) -> None:
         nodes = np.unique(np.atleast_1d(np.asarray(self.nodes, dtype=np.int32)).ravel())
         object.__setattr__(self, "nodes", nodes)
+
+    def __eq__(self, other: object) -> bool:
+        if self is other:
+            return True
+        if not isinstance(other, DirichletBC):
+            return NotImplemented
+        return (
+            self.component == other.component
+            and bool(np.array_equal(self.nodes, other.nodes))
+            and _spatial_values_equal(self.value, other.value)
+        )
 
     @classmethod
     def from_predicate(
@@ -193,6 +224,19 @@ class NeumannBC:
     component: int | None = None
     facets: np.ndarray | None = None
     nodes: np.ndarray | None = None
+
+    def __eq__(self, other: object) -> bool:
+        if self is other:
+            return True
+        if not isinstance(other, NeumannBC):
+            return NotImplemented
+        return (
+            self.kind == other.kind
+            and self.component == other.component
+            and _optional_int_arrays_equal(self.facets, other.facets)
+            and _optional_int_arrays_equal(self.nodes, other.nodes)
+            and _spatial_values_equal(self.value, other.value)
+        )
 
     @classmethod
     def on_boundary(
@@ -463,6 +507,18 @@ class PeriodicBC:
             object.__setattr__(
                 self, "components", tuple(int(c) for c in self.components)
             )
+
+    def __eq__(self, other: object) -> bool:
+        if self is other:
+            return True
+        if not isinstance(other, PeriodicBC):
+            return NotImplemented
+        return (
+            self.components == other.components
+            and bool(np.array_equal(self.slave_nodes, other.slave_nodes))
+            and bool(np.array_equal(self.master_nodes, other.master_nodes))
+            and _spatial_values_equal(self.offset, other.offset)
+        )
 
     @classmethod
     def from_matching_boundaries(

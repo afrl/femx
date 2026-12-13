@@ -70,6 +70,50 @@ from .reference.learned_quadrature import validate_learned_quadrature
 _UNSET = object()
 
 
+def _constraint_item_equal(
+    c1: MultiPointConstraint | PeriodicBC,
+    c2: MultiPointConstraint | PeriodicBC,
+) -> bool:
+    """Array-safe equality comparison between two linear constraint objects."""
+    if c1 is c2:
+        return True
+    if type(c1) is not type(c2):
+        return False
+    if isinstance(c1, PeriodicBC) and isinstance(c2, PeriodicBC):
+        return (
+            c1.components == c2.components
+            and bool(np.array_equal(c1.slave_nodes, c2.slave_nodes))
+            and bool(np.array_equal(c1.master_nodes, c2.master_nodes))
+            and bool(
+                np.array_equal(
+                    np.asarray(c1.offset, dtype=np.float64),
+                    np.asarray(c2.offset, dtype=np.float64),
+                )
+            )
+        )
+    if isinstance(c1, MultiPointConstraint) and isinstance(c2, MultiPointConstraint):
+        return (
+            c1.dependent_dof == c2.dependent_dof
+            and c1.independent_dofs == c2.independent_dofs
+            and c1.weights == c2.weights
+            and c1.offset == c2.offset
+        )
+    eq_res = c1 == c2
+    if isinstance(eq_res, (np.ndarray, jax.Array)):
+        return bool(np.all(np.asarray(eq_res)))
+    return bool(eq_res)
+
+
+def _constraints_equal(
+    a: Sequence[MultiPointConstraint | PeriodicBC],
+    b: Sequence[MultiPointConstraint | PeriodicBC],
+) -> bool:
+    """Compare two constraint sequences without numpy array truth-value ambiguity."""
+    if len(a) != len(b):
+        return False
+    return all(_constraint_item_equal(x, y) for x, y in zip(a, b))
+
+
 @dataclass(frozen=True)
 class SolverConfig:
     """Unified user-facing configuration for linear and nonlinear GPU solves."""
@@ -792,7 +836,7 @@ class Problem:
         constraints_changed = False
         if constraints is not None:
             new_constraints = tuple(constraints)
-            if new_constraints != self.constraints:
+            if not _constraints_equal(new_constraints, self.constraints):
                 self.constraints = new_constraints
                 constraints_changed = True
 
