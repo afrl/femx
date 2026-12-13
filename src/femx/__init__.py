@@ -10,9 +10,20 @@ __version__ = "0.2.0"
 
 from jetsci.jax_linear import CSRMatrix
 
+from .cohesive import (
+    BilinearCohesiveLaw,
+    CohesiveInterface,
+    ExponentialCohesiveLaw,
+    MLTractionSeparationLaw,
+    MockMLTractionSeparationLaw,
+    TractionSeparationLaw,
+    TrapezoidalCohesiveLaw,
+    insert_cohesive_interface,
+)
 from .fem import (
     ConstraintSystem,
     DirichletBC,
+    ElementContribution,
     ElementGeometry,
     FacetGeometry,
     FieldOutput,
@@ -21,6 +32,22 @@ from .fem import (
     NeumannBC,
     PeriodicBC,
     SparsityPattern,
+)
+from .fiber import (
+    Beam3DPhysics,
+    BeamDof,
+    BeamSection,
+    ContactCapacityError,
+    FiberBundleMesh,
+    JaxHashContactContribution,
+    TrussPhysics,
+    create_crossed_fibers,
+    create_fiber_bundle,
+    create_straight_fiber,
+    hex_pack,
+    jax_hash_contact_batch,
+    jax_hash_search,
+    solve_fiber_contact_bvp,
 )
 from .mesh import (
     Mesh,
@@ -36,33 +63,68 @@ from .mesh import (
     unit_square_tri,
     write_vtu,
 )
+from .ml import (
+    MLConstitutiveModel,
+    MLSolverInitializer,
+    MockMLConstitutiveModel,
+    MockMLSolverInitializer,
+    SolverInitializer,
+    init_strain_energy_mlp,
+)
 from .physics import (
+    ChennieMatrixDamage,
+    CompositeContinuumDamage,
     DerivedQuantitySpec,
     HeatDiffusion,
+    HeterogeneousPhysics,
     Hyperelasticity,
+    IsotropicContinuumDamage,
     LinearElasticity,
     OrthotropicPlasticity,
     PhysicsModel,
     RegionBlock,
     RegionPhysics,
+    SunChenCompositePlasticity,
+    TsaiWuPlasticity,
+    evaluate_spatial_field,
+    halpin_tsai_orthotropic,
+    simp_penalized_modulus,
 )
 from .problem import Problem, Solution, SolverConfig
 from .reference import (
+    BasisValidationReport,
+    BubbleMLPBasis,
     CellType,
+    CustomTrialBasis,
+    HierarchicalTestBasis,
+    LagrangeBasis,
+    MockLearnedBasis,
+    PartitionOfUnityMLPBasis,
     QuadratureRule,
     ReferenceElement,
+    TrialBasis,
     get_reference_element,
     make_quadrature,
+    validate_learned_basis,
 )
 
 __all__ = [
     "__version__",
-    # Reference
+    # Reference & Learned Bases
     "CellType",
     "ReferenceElement",
     "QuadratureRule",
     "get_reference_element",
     "make_quadrature",
+    "TrialBasis",
+    "LagrangeBasis",
+    "HierarchicalTestBasis",
+    "BubbleMLPBasis",
+    "PartitionOfUnityMLPBasis",
+    "CustomTrialBasis",
+    "MockLearnedBasis",
+    "BasisValidationReport",
+    "validate_learned_basis",
     # Mesh
     "Mesh",
     "unit_interval",
@@ -76,10 +138,11 @@ __all__ = [
     "unit_cube_hex",
     "write_vtu",
     "read_mesh",
-    # Core FEM
+    # Core FEM & Coupling
     "FunctionSpace",
     "ElementGeometry",
     "FacetGeometry",
+    "ElementContribution",
     "DirichletBC",
     "NeumannBC",
     "PeriodicBC",
@@ -88,7 +151,7 @@ __all__ = [
     "FieldOutput",
     "SparsityPattern",
     "CSRMatrix",
-    # Physics
+    # Physics, Heterogeneous Materials, Composite Plasticity, & Continuum Damage
     "PhysicsModel",
     "DerivedQuantitySpec",
     "LinearElasticity",
@@ -97,6 +160,46 @@ __all__ = [
     "OrthotropicPlasticity",
     "RegionPhysics",
     "RegionBlock",
+    "evaluate_spatial_field",
+    "simp_penalized_modulus",
+    "halpin_tsai_orthotropic",
+    "HeterogeneousPhysics",
+    "SunChenCompositePlasticity",
+    "TsaiWuPlasticity",
+    "ChennieMatrixDamage",
+    "CompositeContinuumDamage",
+    "IsotropicContinuumDamage",
+    # Machine-Learned Constitutive Models & Solver Initializers
+    "MLConstitutiveModel",
+    "MockMLConstitutiveModel",
+    "init_strain_energy_mlp",
+    "SolverInitializer",
+    "MLSolverInitializer",
+    "MockMLSolverInitializer",
+    # Cohesive Zone Elements & Traction-Separation Laws
+    "TractionSeparationLaw",
+    "BilinearCohesiveLaw",
+    "ExponentialCohesiveLaw",
+    "TrapezoidalCohesiveLaw",
+    "MLTractionSeparationLaw",
+    "MockMLTractionSeparationLaw",
+    "CohesiveInterface",
+    "insert_cohesive_interface",
+    # Fiber Mechanics: Trusses, Beams, & Spatial-Hash Contact
+    "TrussPhysics",
+    "BeamDof",
+    "BeamSection",
+    "Beam3DPhysics",
+    "ContactCapacityError",
+    "jax_hash_contact_batch",
+    "jax_hash_search",
+    "JaxHashContactContribution",
+    "solve_fiber_contact_bvp",
+    "FiberBundleMesh",
+    "create_straight_fiber",
+    "create_fiber_bundle",
+    "create_crossed_fibers",
+    "hex_pack",
     # Problem
     "SolverConfig",
     "Problem",

@@ -1,6 +1,6 @@
 # `femx` Examples Gallery
 
-A curated suite of seven self-contained, quantitatively verified multi-physics finite element demonstrations powered by `femx` (`0.2.0`) and `jetsci` (`float64`, CPU and CUDA GPU). Every example includes a problem schematic, publication-quality solution and derived-field figures, analytical or finite-difference verification, and a reproducible single-file script.
+A curated suite of ten self-contained, quantitatively verified multi-physics finite element gallery demonstrations plus an isolated-process large-mesh GPU scaling benchmark suite (`11_large_mesh_gpu_scaling`) powered by `femx` (`0.2.0`) and `jetsci` (`float64`, CPU and CUDA GPU). Every gallery example includes publication-quality solution and derived-field figures, analytical or finite-difference verification, and a reproducible single-file script.
 
 ---
 
@@ -15,6 +15,10 @@ A curated suite of seven self-contained, quantitatively verified multi-physics f
 | **05** | [Anisotropic & Nonlinear Heat Diffusion](05_heat_anisotropic/README.md) ([`run.py`](05_heat_anisotropic/run.py)) | 2D Rotated Orthotropic $\mathbf{K}(\theta)$ & Temperature-Dependent $k(T)$ Heat Conduction | $24 \times 24$ structured `Q2` quads (576 cells, 2,401 DOFs) | Linear CSR solve (Part A) & Newton–Raphson (Part B, 4 iters) | `temperature_gradient`, `heat_flux` ($\mathbf{q} = -\mathbf{K}\nabla T$), `heat_flux_magnitude`, misalignment $\angle(-\nabla T, \mathbf{q})$ | Anisotropic misalignment max $54.90^\circ$ (exact bound $54.903^\circ$) vs iso $4.39\times 10^{-15\,\circ}$; 1D Kirchhoff $L^2(T)$ err $5.74\times 10^{-4\,^\circ}\mathrm{C}$; weak energy err $2.39\times 10^{-15}$ |
 | **06** | [Custom `PhysicsModel` + End-to-End AD](06_custom_physics_ad/README.md) ([`run.py`](06_custom_physics_ad/run.py)) | Custom `ScreenedPoisson(PhysicsModel)` + Reverse-Mode AD Optimization | $28 \times 28$ `Q1` quads (784 cells, 841 DOFs) | CSR Jacobi-PCG via `Problem.differentiable_solve()` + `jax.grad` | Custom `diffusive_flux`, `reaction_rate`, `flux_magnitude`, exact $\partial J/\partial \kappa_e$ | Reverse-mode AD vs central FD (16 elems): max rel. err $1.385\times 10^{-8}$; 15-step PGD reduces tracking objective $J$ by **99.54%** ($219.5\times$, $\bar{u}_{\mathrm{obs}}: 0.273 \to 0.646$) |
 | **07** | [Composite Plate with Elastoplastic Inclusion](07_composite_elastoplastic_inclusion/README.md) ([`run.py`](07_composite_elastoplastic_inclusion/run.py)) | Multi-Region `RegionPhysics` (`LinearElasticity` matrix + Hill 1948 `OrthotropicPlasticity` inclusion, $\theta=30^\circ$) | Conforming 5-block O-grid `Q1` quarter-plate (352 cells, 774 DOFs) | Direct CSR Newton–Raphson (14 load/unload steps, $\le 5$ iters/step) + `differentiable_solve()` AD | Discontinuous `stress` (`by_region=True`, `element_nodal_values`), `von_mises`, `equivalent_plastic_strain`, residual stress | Continuous $\sigma_{xx}$ ($192.1$ vs $192.8\ \mathrm{MPa}$) & $4.1\times$ $\sigma_{yy}$ jump ($-25.1$ vs $-102.1\ \mathrm{MPa}$); residual $\sigma_{\mathrm{vM}}^{\mathrm{res}} = 118.6\ \mathrm{MPa}$; AD vs FD max rel. err $2.83\times 10^{-9}$ |
+| **08** | [Heterogeneous Materials, ML Mechanics, & Learned Bases](08_heterogeneous_ml_mechanics/README.md) ([`run.py`](08_heterogeneous_ml_mechanics/run.py)) | Halpin–Tsai steered FGM (`HeterogeneousPhysics`), `MLConstitutiveModel` (ICNN & `MockML`), `MLSolverInitializer`, & Petrov–Galerkin `MockLearnedBasis` / `BubbleMLPBasis` | $16 \times 8$ & $12 \times 4$ `Q1` quads + 1D condensed/PG spaces | PCG, Newton–Raphson + `MockMLSolverInitializer` / `MLSolverInitializer`, & `differentiable_solve(wrt="basis")` | `material_E_x`, `material_angle_deg`, `von_mises`, `strain_energy_density` | FGM AD vs FD err $1.47\times 10^{-9}$; `MockML` vs `Hyperelasticity` err $2.44\times 10^{-15}$; Newton iters `24 -> 12 (MLP) -> 4 (Surrogate)`; condensed `MockLearnedBasis` matches exact $P_2$ to $1.66\times 10^{-16}$ |
+| **09** | [Composite Plasticity, Damage, & Cohesive Delamination](09_composite_damage_cohesive/README.md) ([`run.py`](09_composite_damage_cohesive/run.py)) | `ChennieMatrixDamage` (event-resolved AD), `SunChenCompositePlasticity`, `CompositeContinuumDamage`, & `CohesiveInterface` (`Bilinear`, `Exponential`, `Trapezoidal`, `MockML`) | Off-axis waisted `Q1` coupon + split bi-material & DCB meshes (`insert_cohesive_interface`) | `jax.lax.scan` AD rollout + `Problem.solve_load_steps` coupled bulk/cohesive Newton | `damage`, `matrix_damage`, `shear_damage`, `equivalent_plastic_strain`, cohesive `delta_local` & `traction_local` | Chennie event-resolved AD vs FD err $1.11\times 10^{-8}$ (vs `1.00` unsmoothed); `MockML` vs `Exponential` TSL err $3.61\times 10^{-17}$; exact Bilinear $G_{Ic} = 0.4000\ \mathrm{N/mm}$ |
+| **10** | [3D Fiber Mechanics: Beams, Trusses, & JaxHash Contact](10_fiber_beam_contact/README.md) ([`run.py`](10_fiber_beam_contact/run.py)) | 3D Variational Corotational `Beam3DPhysics`, Green–Lagrange `TrussPhysics`, & `jax_hash_contact_batch` (`solve_fiber_contact_bvp`) | 24-elem cantilever, 3D crossed cable net, 19-fiber `hex_pack` tow, & $75^\circ$ crossed 4-fiber ribbons | Undamped/damped Newton–Raphson + dynamic `rebuild_sparsity()` contact coupling | `bending_moment_z`, `axial_force`, `axial_strain`, contact `active_count`, `min_gap`, `max_contact_force` | $150^\circ$ elastica roll-up tip pos err $5.44\times 10^{-8}$; `jax_hash_contact_batch` 100% pair match (`546` pairs); 29 active crossed-tow contacts (`max_pen = 0.0040 mm`) |
+| **11** | [Isolated-Process Large-Mesh GPU Scaling](11_large_mesh_gpu_scaling/README.md) ([`run_scaling.py`](11_large_mesh_gpu_scaling/run_scaling.py)) | 3D Halpin–Tsai `Hex8` Composite (CSR vs Matrix-Free), 3D ML-Initialized Finite-Strain Hyperelasticity, & 3D Multi-Tow Beam Contact | Up to $64^3$ `Hex8` (`823,875` DOFs) & 721-fiber `Beam3D` tow (`177,366` DOFs) | Isolated subprocesses (`MEM_FRACTION=0.92`), Block-Jacobi PCG & Matrix-Free Newton–PCG | Throughput, Krylov/Newton iterations, `jax_peak_vram_mib`, `nvidia_smi_used_mib`, `host_rss_mib` | `64^3` `Hex8` (`823,875` DOFs) in `3,209 MiB` VRAM (`74.7s`); `36^3` ML-init Newton `6 -> 4` iters (`86.4s -> 64.7s`); `177,366`-DOF 721-fiber `jax_hash` search in `21.7 ms` (`84,264` active contacts) |
 
 ---
 
@@ -83,6 +87,40 @@ Composes isotropic `LinearElasticity` (matrix) and rotated Hill 1948 `Orthotropi
 
 ---
 
+### 08 — Heterogeneous Materials, Machine-Learned Mechanics, & Learned Bases
+Maps curvilinear steered carbon/epoxy fibers via `halpin_tsai_orthotropic` and `HeterogeneousPhysics` (reverse-mode AD vs central FD error $1.47\times 10^{-9}$), compares `MockMLConstitutiveModel` ($2.44\times 10^{-15}$ error) and zero-reference-stress ICNN `init_strain_energy_mlp` while cutting finite-strain Newton iterations from `24` down to `12` (`MLSolverInitializer`) and `4` (`MockMLSolverInitializer`), and recovers exact $P_2$ accuracy ($1.66\times 10^{-16}$ match) on a coarse $P_1$ mesh via statically condensed `MockLearnedBasis`. See [08_heterogeneous_ml_mechanics/README.md](08_heterogeneous_ml_mechanics/README.md) and [`run.py`](08_heterogeneous_ml_mechanics/run.py).
+
+| Halpin–Tsai Steered-Fiber Composite Plate | ML Constitutive Models & Solver Initializers |
+| :---: | :---: |
+| ![08 Halpin-Tsai FGM](08_heterogeneous_ml_mechanics/figures/halpin_tsai_fgm_plate.png) | ![08 ML Constitutive & Initializer](08_heterogeneous_ml_mechanics/figures/ml_constitutive_and_initializer.png) |
+
+---
+
+### 09 — Composite Plasticity, Continuum Damage, & Cohesive Zone Delamination
+Demonstrates `ChennieMatrixDamage` quadratic crossing-time event resolution (restoring multi-step `jax.lax.scan` AD accuracy to $1.11\times 10^{-8}$ where unsmoothed onset switching yields zero sensitivity), compares $35^\circ$ off-axis `SunChenCompositePlasticity` and Hashin/MLT `CompositeContinuumDamage`, and benchmarks `BilinearCohesiveLaw` ($G_{Ic} = 0.4000\ \mathrm{N/mm}$), `ExponentialCohesiveLaw`, `TrapezoidalCohesiveLaw`, and `MockMLTractionSeparationLaw` ($3.61\times 10^{-17}$ match) alongside DCB delamination. See [09_composite_damage_cohesive/README.md](09_composite_damage_cohesive/README.md) and [`run.py`](09_composite_damage_cohesive/run.py).
+
+| Chennie Event-Resolved Continuum Damage AD | Cohesive Zone Delamination & DCB Peeling |
+| :---: | :---: |
+| ![09 Chennie AD](09_composite_damage_cohesive/figures/chennie_event_resolved_ad.png) | ![09 Cohesive Delamination](09_composite_damage_cohesive/figures/cohesive_zone_delamination.png) |
+
+---
+
+### 10 — 3D Fiber Mechanics: Corotational Beams, Nonlinear Trusses, & Spatial-Hash Contact
+Bends a 3D variational corotational cantilever beam (`Beam3DPhysics`) into a $150^\circ$ circular elastica arc ($5.44\times 10^{-8}$ tip position error), demonstrates pre-strain geometric stiffening in a 3D Green–Lagrange `TrussPhysics` cable net, verifies 100% pair-set agreement (`546` pairs) of `jax_hash_contact_batch` on a 19-fiber `hex_pack` bundle, and compacts two $75^\circ$ crossed 4-fiber tows via `solve_fiber_contact_bvp`. See [10_fiber_beam_contact/README.md](10_fiber_beam_contact/README.md) and [`run.py`](10_fiber_beam_contact/run.py).
+
+| $150^\circ$ Corotational Cantilever Elastica | 3D Crossed-Tow Compaction & Nonlinear Truss Net |
+| :---: | :---: |
+| ![10 Elastica](10_fiber_beam_contact/figures/corotational_elastica_rollup.png) | ![10 Crossed Tow Contact](10_fiber_beam_contact/figures/crossed_tow_and_truss_contact.png) |
+
+---
+
+### 11 — Isolated-Process Large-Mesh Single-GPU Scaling Suite
+Executes 15 sequential isolated-subprocess scaling benchmarks (`XLA_PYTHON_CLIENT_MEM_FRACTION=0.92`, releasing 100% of GPU VRAM between runs) across 3D Halpin–Tsai `Hex8` elasticity (`operator="csr"` up to $40^3$ / `206,763` DOFs vs memory-lean `operator="matrix_free"` up to $64^3$ / `823,875` DOFs at `3,209 MiB` VRAM), 3D ML-initialized finite-strain hyperelasticity up to $36^3$ (`151,959` DOFs, `6 -> 4` Newton iterations), and 3D hex-packed 721-fiber beam contact up to `177,366` DOFs (`21.67 ms` GPU spatial-hash search across `84,264` active contact pairs). See [11_large_mesh_gpu_scaling/README.md](11_large_mesh_gpu_scaling/README.md) and [`run_scaling.py`](11_large_mesh_gpu_scaling/run_scaling.py).
+
+![11 Large-Mesh GPU Scaling Summary](11_large_mesh_gpu_scaling/figures/scaling_summary.png)
+
+---
+
 ## 3. Running the Examples (CPU & CUDA GPU)
 
 All commands below are run from the repository root using the project virtual environment (`.venv/bin/python`) with headless Matplotlib (`MPLBACKEND=Agg`).
@@ -96,6 +134,10 @@ JAX_PLATFORMS=cpu MPLBACKEND=Agg .venv/bin/python examples/04_hyperelastic_cook/
 JAX_PLATFORMS=cpu MPLBACKEND=Agg .venv/bin/python examples/05_heat_anisotropic/run.py
 JAX_PLATFORMS=cpu MPLBACKEND=Agg .venv/bin/python examples/06_custom_physics_ad/run.py
 JAX_PLATFORMS=cpu MPLBACKEND=Agg .venv/bin/python examples/07_composite_elastoplastic_inclusion/run.py
+JAX_PLATFORMS=cpu MPLBACKEND=Agg .venv/bin/python examples/08_heterogeneous_ml_mechanics/run.py
+JAX_PLATFORMS=cpu MPLBACKEND=Agg .venv/bin/python examples/09_composite_damage_cohesive/run.py
+JAX_PLATFORMS=cpu MPLBACKEND=Agg .venv/bin/python examples/10_fiber_beam_contact/run.py
+JAX_PLATFORMS=cpu MPLBACKEND=Agg .venv/bin/python examples/11_large_mesh_gpu_scaling/run_scaling.py --quick
 ```
 
 ### CUDA GPU Execution (Shared-GPU VRAM Hygiene)
@@ -118,3 +160,6 @@ All six scripts execute cleanly end-to-end (solve + verification + all 4 figures
 | `05_heat_anisotropic` | 16.4 s | 21.4 s | 2,272 MiB |
 | `06_custom_physics_ad` | 7.7 s | 25.0 s | 2,308 MiB |
 | `07_composite_elastoplastic_inclusion` | 17.1 s | 31.5 s | < 2,400 MiB |
+| `08_heterogeneous_ml_mechanics` | — | 60.0 s | <= 45% VRAM cap |
+| `09_composite_damage_cohesive` | — | 88.7 s | <= 45% VRAM cap |
+| `10_fiber_beam_contact` | — | 137.7 s | <= 45% VRAM cap |

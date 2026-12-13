@@ -1,0 +1,340 @@
+"""Isolated-Process Large-Mesh GPU Scaling Orchestrator (Example 11).
+
+Spawns each scaling benchmark and mesh resolution in a fresh, strictly sequential
+isolated Python subprocess with ``XLA_PYTHON_CLIENT_PREALLOCATE=false`` and
+``XLA_PYTHON_CLIENT_MEM_FRACTION=0.92`` (explicitly overriding any inherited 45%
+cap so each isolated child process can utilize full GPU VRAM on the 6,144 MiB
+RTX A3000 and releases 100% of device memory upon process exit).
+
+Outputs:
+  - ``examples/11_large_mesh_gpu_scaling/scaling_results.json``
+  - ``examples/11_large_mesh_gpu_scaling/figures/scaling_summary.png``
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
+import time
+
+os.environ.setdefault("MPLBACKEND", "Agg")
+import matplotlib.pyplot as plt
+import numpy as np
+
+HERE = Path(__file__).resolve().parent
+FIG_DIR = HERE / "figures"
+RESULTS_PATH = HERE / "scaling_results.json"
+
+
+def run_isolated_case(
+    script_name: str,
+    cli_args: list[str],
+    *,
+    mem_fraction: str = "0.92",
+) -> dict[str, object]:
+    script_path = HERE / script_name
+    env = os.environ.copy()
+    env["XLA_PYTHON_CLIENT_PREALLOCATE"] = "false"
+    env["XLA_PYTHON_CLIENT_MEM_FRACTION"] = mem_fraction
+    env["MPLBACKEND"] = "Agg"
+
+    with tempfile.NamedTemporaryFile(
+        prefix="femx_scale_", suffix=".json", delete=False
+    ) as tmp:
+        json_tmp = Path(tmp.name)
+
+    try:
+        cmd = [sys.executable, str(script_path), *cli_args, "--json-out", str(json_tmp)]
+        proc = subprocess.run(cmd, env=env, check=True, text=True, capture_output=True)
+        if proc.stdout.strip():
+            print(proc.stdout.strip(), flush=True)
+        data = json.loads(json_tmp.read_text(encoding="utf-8"))
+        return data
+    except subprocess.CalledProcessError as exc:
+        print(f"Subprocess FAILED: {' '.join(exc.cmd)}", file=sys.stderr)
+        if exc.stdout:
+            print(exc.stdout, file=sys.stderr)
+        if exc.stderr:
+            print(exc.stderr, file=sys.stderr)
+        raise
+    finally:
+        if json_tmp.exists():
+            json_tmp.unlink()
+
+
+def plot_scaling_summary(results: dict[str, list[dict[str, object]]], out_path: Path) -> None:
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    fig, axes = plt.subplots(2, 2, figsize=(13.5, 9.2), constrained_layout=True)
+
+    comp = results["composite_3d"]
+    csr_rows = [r for r in comp if r["operator"] == "csr"]
+    mf_rows = [r for r in comp if r["operator"] == "matrix_free"]
+
+    # Panel (a): 3D Composite Peak GPU VRAM (CSR vs Matrix-Free)
+    ax = axes[0, 0]
+    ax.plot(
+        [int(r["n_dofs"]) * 1e-3 for r in csr_rows],
+        [float(r["jax_peak_vram_mib"]) for r in csr_rows],
+        "o-",
+        lw=2.3,
+        ms=6,
+        color="#d62728",
+        label="Assembled CSR (ELLPACK PCG)",
+    )
+    ax.plot(
+        [int(r["n_dofs"]) * 1e-3 for r in mf_rows],
+        [float(r["jax_peak_vram_mib"]) for r in mf_rows],
+        "s-",
+        lw=2.3,
+        ms=6,
+        color="#1f77b4",
+        label="Matrix-Free (Lean Block-Jacobi PCG)",
+    )
+    ax.set_title("(a) 3D Halpin-Tsai Composite: Peak JAX GPU VRAM")
+    ax.set_xlabel("Degrees of Freedom [$\\times 10^3$]")
+    ax.set_ylabel("Peak JAX GPU Memory [MiB]")
+    ax.grid(True, alpha=0.3)
+    ax.legend(fontsize=9)
+
+    # Panel (b): 3D Composite Steady-State Solve Wall Time
+    ax = axes[0, 1]
+    ax.loglog(
+        [int(r["n_dofs"]) for r in csr_rows],
+        [float(r["solve_time_s"]) for r in csr_rows],
+        "o-",
+        lw=2.3,
+        ms=6,
+        color="#d62728",
+        label="Assembled CSR PCG",
+    )
+    ax.loglog(
+        [int(r["n_dofs"]) for r in mf_rows],
+        [float(r["solve_time_s"]) for r in mf_rows],
+        "s-",
+        lw=2.3,
+        ms=6,
+        color="#1f77b4",
+        label="Matrix-Free PCG (up to 823k DOFs)",
+    )
+    ax.set_title("(b) 3D Halpin-Tsai Composite: Steady-State GPU Solve Time")
+    ax.set_xlabel("Degrees of Freedom (log scale)")
+    ax.set_ylabel("Steady-State Solve Time [s]")
+    ax.grid(True, which="both", alpha=0.3)
+    ax.legend(fontsize=9)
+
+    # Panel (c): 3D Nonlinear ML Hyperelastic Newton Iterations & Solve Time
+    nl_rows = results["nonlinear_ml_hyperelastic"]
+    ax = axes[1, 0]
+    x_pos = np.arange(len(nl_rows))
+    w = 0.35
+    ax.bar(
+        x_pos - 0.5 * w,
+        [int(r["iterations_zero_init"]) for r in nl_rows],
+        width=w,
+        color="#7f7f7f",
+        label="Zero Initial Guess",
+    )
+    ax.bar(
+        x_pos + 0.5 * w,
+        [int(r["iterations"]) for r in nl_rows],
+        width=w,
+        color="#2ca02c",
+        label="ML Linear-Surrogate Initializer",
+    )
+    ax.set_xticks(x_pos)
+    ax.set_xticklabels(
+        [f"{r['mesh_shape']}\n({int(r['n_dofs'])//1000}k DOFs)" for r in nl_rows],
+        fontsize=8.5,
+    )
+    ax.set_ylabel("Newton-Raphson Iterations")
+    ax.set_title("(c) 3D Finite-Strain ML Hyperelastic: Newton Iteration Savings")
+    ax.grid(True, axis="y", alpha=0.3)
+    ax.legend(fontsize=9)
+
+    # Panel (d): 3D Multi-Tow Fiber Network + JaxHash Contact Scaling
+    fib_rows = results["fiber_network_contact"]
+    ax = axes[1, 1]
+    dofs_f = [int(r["n_dofs"]) * 1e-3 for r in fib_rows]
+    ax.plot(
+        dofs_f,
+        [float(r["solve_time_s"]) for r in fib_rows],
+        "o-",
+        lw=2.3,
+        ms=6,
+        color="#9467bd",
+        label="Nonlinear Beam+Contact Solve [s]",
+    )
+    ax_r = ax.twinx()
+    ax_r.plot(
+        dofs_f,
+        [1e3 * float(r["hash_search_time_s"]) for r in fib_rows],
+        "^--",
+        lw=2.0,
+        ms=6,
+        color="#ff7f0e",
+        label="JaxHash Broad+Narrow Search [ms]",
+    )
+    ax.set_title("(d) 3D Hex-Packed Fiber Tow Contact Scaling")
+    ax.set_xlabel("Degrees of Freedom [$\\times 10^3$]")
+    ax.set_ylabel("Nonlinear Newton-PCG Solve Time [s]", color="#9467bd")
+    ax_r.set_ylabel("JaxHash Contact Search Time [ms]", color="#ff7f0e")
+    ax.grid(True, alpha=0.3)
+
+    fig.savefig(out_path, dpi=200)
+    plt.close(fig)
+
+
+def print_markdown_tables(results: dict[str, list[dict[str, object]]]) -> None:
+    print("\n" + "=" * 88)
+    print("SUMMARY TABLE 1: 3D Halpin-Tsai Composite Elasticity (CSR vs Matrix-Free)")
+    print("=" * 88)
+    print(
+        f"{'Operator':12s} | {'Mesh':9s} | {'DOFs':>9s} | {'Iters':>5s} | "
+        f"{'Solve [s]':>9s} | {'JAX VRAM [MiB]':>14s} | {'Host RSS [MiB]':>14s}"
+    )
+    print("-" * 88)
+    for r in results["composite_3d"]:
+        print(
+            f"{str(r['operator']):12s} | {str(r['mesh_shape']):9s} | {int(r['n_dofs']):9,d} | "
+            f"{int(r['iterations']):5d} | {float(r['solve_time_s']):9.4f} | "
+            f"{float(r['jax_peak_vram_mib']):14.2f} | {float(r['host_rss_mib']):14.2f}"
+        )
+
+    print("\n" + "=" * 88)
+    print("SUMMARY TABLE 2: 3D Finite-Strain ML Hyperelasticity + MLSolverInitializer")
+    print("=" * 88)
+    print(
+        f"{'Mesh':9s} | {'DOFs':>9s} | {'Zero Iters':>10s} | {'ML Iters':>8s} | "
+        f"{'Zero [s]':>8s} | {'ML [s]':>8s} | {'JAX VRAM [MiB]':>14s}"
+    )
+    print("-" * 88)
+    for r in results["nonlinear_ml_hyperelastic"]:
+        print(
+            f"{str(r['mesh_shape']):9s} | {int(r['n_dofs']):9,d} | "
+            f"{int(r['iterations_zero_init']):10d} | {int(r['iterations']):8d} | "
+            f"{float(r['solve_time_zero_init_s']):8.4f} | {float(r['solve_time_s']):8.4f} | "
+            f"{float(r['jax_peak_vram_mib']):14.2f}"
+        )
+
+    print("\n" + "=" * 88)
+    print("SUMMARY TABLE 3: 3D Hex-Packed Fiber Network + JaxHash Contact")
+    print("=" * 88)
+    print(
+        f"{'Tow Size':18s} | {'DOFs':>9s} | {'Hash [ms]':>9s} | {'Active Pairs':>12s} | "
+        f"{'Iters':>5s} | {'Solve [s]':>9s} | {'JAX VRAM [MiB]':>14s}"
+    )
+    print("-" * 88)
+    for r in results["fiber_network_contact"]:
+        print(
+            f"{str(r['mesh_shape']):18s} | {int(r['n_dofs']):9,d} | "
+            f"{1e3*float(r['hash_search_time_s']):9.2f} | {int(r['active_contacts']):12,d} | "
+            f"{int(r['iterations']):5d} | {float(r['solve_time_s']):9.4f} | "
+            f"{float(r['jax_peak_vram_mib']):14.2f}"
+        )
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument(
+        "--quick",
+        action="store_true",
+        help="Run compact smoke-check mesh levels for fast CI verification.",
+    )
+    args = parser.parse_args()
+
+    if args.quick:
+        comp_csr_sizes = (8, 12)
+        comp_mf_sizes = (8, 14)
+        nl_sizes = (6, 10)
+        fiber_levels = ((1, 16), (2, 24))
+    else:
+        comp_csr_sizes = (16, 28, 40)
+        comp_mf_sizes = (20, 36, 52, 64)
+        nl_sizes = (12, 20, 28, 36)
+        fiber_levels = ((3, 28), (6, 32), (10, 36), (14, 40))
+
+    t0 = time.perf_counter()
+    print("=" * 88)
+    print(
+        f"Example 11: Isolated-Process Large-Mesh GPU Scaling Suite (mode={'quick' if args.quick else 'full'})"
+    )
+    print("Each case executes sequentially in a fresh subprocess (XLA_PYTHON_CLIENT_MEM_FRACTION=0.92)")
+    print("=" * 88, flush=True)
+
+    comp_results: list[dict[str, object]] = []
+    for n in comp_csr_sizes:
+        comp_results.append(
+            run_isolated_case(
+                "scale_3d_heterogeneous_composite.py",
+                ["--n", str(n), "--operator", "csr"],
+            )
+        )
+    for n in comp_mf_sizes:
+        comp_results.append(
+            run_isolated_case(
+                "scale_3d_heterogeneous_composite.py",
+                ["--n", str(n), "--operator", "matrix_free"],
+            )
+        )
+
+    nl_results: list[dict[str, object]] = []
+    for n in nl_sizes:
+        nl_results.append(
+            run_isolated_case(
+                "scale_nonlinear_ml_initialized_hyperelastic.py",
+                ["--n", str(n)],
+            )
+        )
+
+    fiber_results: list[dict[str, object]] = []
+    for rings, elems in fiber_levels:
+        fiber_results.append(
+            run_isolated_case(
+                "scale_fiber_network_contact.py",
+                ["--hex-rings", str(rings), "--elems-per-fiber", str(elems)],
+            )
+        )
+
+    elapsed = time.perf_counter() - t0
+    payload = {
+        "suite": "femx_11_large_mesh_gpu_scaling",
+        "mode": "quick" if args.quick else "full",
+        "total_wall_time_s": round(elapsed, 3),
+        "isolated_subprocess_env": {
+            "XLA_PYTHON_CLIENT_PREALLOCATE": "false",
+            "XLA_PYTHON_CLIENT_MEM_FRACTION": "0.92",
+        },
+        "composite_3d": comp_results,
+        "nonlinear_ml_hyperelastic": nl_results,
+        "fiber_network_contact": fiber_results,
+    }
+
+    RESULTS_PATH.write_text(json.dumps(payload, indent=2), encoding="utf-8")
+    fig_path = FIG_DIR / "scaling_summary.png"
+    plot_scaling_summary(
+        {
+            "composite_3d": comp_results,
+            "nonlinear_ml_hyperelastic": nl_results,
+            "fiber_network_contact": fiber_results,
+        },
+        fig_path,
+    )
+    print_markdown_tables(
+        {
+            "composite_3d": comp_results,
+            "nonlinear_ml_hyperelastic": nl_results,
+            "fiber_network_contact": fiber_results,
+        }
+    )
+    print(f"\nSaved JSON metrics to {RESULTS_PATH}")
+    print(f"Saved scaling summary figure to {fig_path}")
+    print(f"Total suite wall time: {elapsed:.2f} s")
+
+
+if __name__ == "__main__":
+    main()

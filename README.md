@@ -10,18 +10,28 @@
   - Analytical-tangent single-`einsum` linear element stiffness evaluation with automatic `vmap(jacfwd)` fallback for nonlinear/custom physics.
   - $O(\text{nnz})$ symmetric Dirichlet elimination preserving exact SPD structure.
   - All linear/nonlinear solvers and GPU-native preconditioners are provided by `jetsci` (`jetsci.jax_linear` and `jetsci.jax_newton_raph`), including `JacobiPreconditioner`, `BlockJacobiPreconditioner` (with exact roller-BC block masking), `ChebyshevPreconditioner` (100% on-device & AD-safe), `SmoothedAggregationAMG` (vectorized setup + GPU symmetric V-cycle), pure-JAX GPU `solve_cg`, right-preconditioned restarted `solve_gmres`, `solve_direct`, and damped `newton_solve` with Armijo backtracking and IEEE-754 `NaN` guards.
-- **End-to-End Automatic Differentiation**: Forward (`jax.jacfwd`) and reverse (`jax.grad`) sensitivities via `Problem.differentiable_solve()` delegating to `jetsci`'s `jax.lax.custom_linear_solve` and Implicit Function Theorem `@jax.custom_jvp` nonlinear solver.
-- **Multi-Physics & Derived Quantities**: Linear elasticity (isotropic & orthotropic, 1D / 2D plane strain & plane stress / 3D), finite-strain hyperelasticity (compressible Neo-Hookean & St. Venant-Kirchhoff), and linear/anisotropic/nonlinear heat diffusion share the exact same discretization, assembly, solver, and post-processing infrastructure.
+- **End-to-End Automatic Differentiation**: Forward (`jax.jacfwd`) and reverse (`jax.grad`) sensitivities via `Problem.differentiable_solve(wrt="physics" | "basis" | "both" | "contributions" | "all")` and `Problem.differentiable_step()` delegating to `jetsci`'s `jax.lax.custom_linear_solve` and Implicit Function Theorem `@jax.custom_jvp` Newton & Picard solvers.
+- **Heterogeneous Materials & Machine-Learned Mechanics**:
+  - Differentiable spatial fields (`evaluate_spatial_field`), SIMP topology density (`simp_penalized_modulus`), Halpin–Tsai steered-fiber micromechanics (`halpin_tsai_orthotropic`), and compositional `HeterogeneousPhysics` + multi-subdomain `RegionPhysics`.
+  - Pure-JAX neural & analytical learned trial bases (`BubbleMLPBasis`, `PartitionOfUnityMLPBasis`, `CustomTrialBasis`, `MockLearnedBasis`) with Petrov–Galerkin test spaces (`HierarchicalTestBasis`), batched Schur static condensation, and $C^2$ Hessian validation (`validate_learned_basis`).
+  - Machine-learned constitutive models (`MLConstitutiveModel`, `init_strain_energy_mlp`, `MockMLConstitutiveModel`) and physics-informed / surrogate solver initializers (`MLSolverInitializer`, `MockMLSolverInitializer`).
+- **Composite Plasticity, Continuum Damage, Cohesive Zones, & Fiber Mechanics**:
+  - Unidirectional PMC plasticity (`SunChenCompositePlasticity`), tension–compression asymmetric `TsaiWuPlasticity`, Hill 1948 `OrthotropicPlasticity`, Chennie's event-resolved epoxy continuum damage (`ChennieMatrixDamage`), intralaminar Hashin/MLT ply damage (`CompositeContinuumDamage`), and Simo–Ju `IsotropicContinuumDamage`.
+  - 2D/3D zero-thickness cohesive zone interface elements (`CohesiveInterface`, `insert_cohesive_interface`) with `BilinearCohesiveLaw` (Benzeggagh–Kenane mixed-mode), `ExponentialCohesiveLaw`, `TrapezoidalCohesiveLaw`, and `MLTractionSeparationLaw` / `MockMLTractionSeparationLaw`.
+  - Embedded 1D/2D/3D nonlinear trusses (`TrussPhysics`), 3D linear/Bhamidipati/variational-corotational beams (`Beam3DPhysics`, `BeamSection`, `BeamDof`), tow/hex-packing generators, and pure-JAX GPU/CPU spatial-hash contact (`jax_hash_contact_batch`, `JaxHashContactContribution`, `solve_fiber_contact_bvp`).
 
 ## Package Structure
 
 ```text
 src/femx/
-├── reference/   # CellType, ReferenceElement (deg 1 & 2), QuadratureRule
-├── mesh/        # Mesh, boundary queries, refinement, quadratic elevation, generators, optional VTU I/O
-├── fem/         # ElementGeometry, FacetGeometry, FunctionSpace, BCs/Constraints, Assembly, sparse.py (SparsityPattern), FieldOutput
-├── physics/     # PhysicsModel, DerivedQuantitySpec, LinearElasticity, Hyperelasticity, HeatDiffusion
-├── problem.py   # SolverConfig, Problem, Solution (delegates all solves to jetsci)
+├── reference/   # CellType, ReferenceElement (deg 1 & 2), QuadratureRule, TrialBasis & Learned Bases
+├── mesh/        # Mesh, region/boundary tags, refinement, degree elevation, generators, Gmsh/Exodus/VTU I/O
+├── fem/         # Manifold ElementGeometry, FunctionSpace, ElementContribution, BCs/Constraints, Assembly, FieldOutput
+├── physics/     # PhysicsModel, Elasticity, Heat, HeterogeneousPhysics, Composite Plasticity, Continuum Damage
+├── ml/          # MLConstitutiveModel, MockMLConstitutiveModel, MLSolverInitializer, MockMLSolverInitializer
+├── cohesive/    # CohesiveInterface, insert_cohesive_interface, Standard & ML TractionSeparationLaws
+├── fiber/       # TrussPhysics, Beam3DPhysics, jax_hash_contact_batch, JaxHashContactContribution, Tow Generators
+├── problem.py   # SolverConfig, Problem, Solution (solve, solve_load_steps, differentiable_solve/step via jetsci)
 └── __init__.py  # Authoritative top-level public API
 ```
 
@@ -140,9 +150,9 @@ solve_u = problem.differentiable_solve()
 grad_params = jax.grad(lambda p: jnp.sum(solve_u(p) ** 2))(physics.default_params())
 ```
 
-## Examples Gallery
+## Examples Gallery & Large-Mesh GPU Scaling
 
-See [examples/README.md](examples/README.md) for a visual gallery of six verified, self-contained multi-physics demonstrations with problem schematics, derived stress/strain/flux/sensitivity fields, and analytical/FD benchmarks:
+See [examples/README.md](examples/README.md) for a visual gallery of eleven verified, self-contained multi-physics demonstrations and isolated-process GPU scaling benchmarks:
 
 - [`01_cantilever_2d`](examples/01_cantilever_2d/README.md) — 2D Timoshenko cantilever beam (plane-stress Q2 quads, $O(h^3)$/$O(h^2)$ convergence)
 - [`02_plate_hole_orthotropic`](examples/02_plate_hole_orthotropic/README.md) — Plate with circular hole: isotropic Kirsch vs orthotropic composite Lekhnitskii stress concentration
@@ -150,6 +160,11 @@ See [examples/README.md](examples/README.md) for a visual gallery of six verifie
 - [`04_hyperelastic_cook`](examples/04_hyperelastic_cook/README.md) — 2D finite-strain Neo-Hookean Cook's membrane (Newton–Raphson + Armijo vs linear elasticity)
 - [`05_heat_anisotropic`](examples/05_heat_anisotropic/README.md) — 2D rotated orthotropic $\mathbf{K}(\theta)$ and nonlinear temperature-dependent $k(T)$ heat diffusion
 - [`06_custom_physics_ad`](examples/06_custom_physics_ad/README.md) — Custom `ScreenedPoisson(PhysicsModel)` with end-to-end reverse-mode AD PDE-constrained optimization
+- [`07_composite_elastoplastic_inclusion`](examples/07_composite_elastoplastic_inclusion/README.md) — Multi-region composite plate (`RegionPhysics`, Hill 1948 `OrthotropicPlasticity`, discontinuous stress projection, & cross-region AD)
+- [`08_heterogeneous_ml_mechanics`](examples/08_heterogeneous_ml_mechanics/README.md) — Halpin–Tsai steered-fiber composite plate, `MLConstitutiveModel`, `MLSolverInitializer`, & Petrov–Galerkin `MockLearnedBasis` / `BubbleMLPBasis`
+- [`09_composite_damage_cohesive`](examples/09_composite_damage_cohesive/README.md) — `ChennieMatrixDamage` event-resolved AD, `SunChenCompositePlasticity`, `CompositeContinuumDamage`, & cohesive zone delamination (`Bilinear`, `Exponential`, `Trapezoidal`, `MockML`)
+- [`10_fiber_beam_contact`](examples/10_fiber_beam_contact/README.md) — 3D corotational beam $240^\circ$ elastica roll-up, nonlinear pre-tensioned truss net, & crossed-tow `jax_hash_contact_batch` compaction
+- [`11_large_mesh_gpu_scaling`](examples/11_large_mesh_gpu_scaling/README.md) — Isolated-process single-GPU scaling up to $64^3$ `Hex8` (`823,875` `float64` DOFs), 3D ML-initialized hyperelasticity (`151,959` DOFs), and `177,366`-DOF 3D multi-tow fiber contact
 
 ## Running Tests
 
@@ -157,9 +172,10 @@ See [examples/README.md](examples/README.md) for a visual gallery of six verifie
 XLA_PYTHON_CLIENT_PREALLOCATE=false XLA_PYTHON_CLIENT_MEM_FRACTION=0.45 pytest tests -v
 ```
 
-## Theory and Implementation
+## Architecture, Theory, & Implementation
 
-See [docs/theory.md](docs/theory.md) for mathematical conventions, weak-form formulations, boundary condition elimination, derived-quantity projection, and implicit differentiation details.
+- [docs/ARCHITECTURE_AND_ASSESSMENT.md](docs/ARCHITECTURE_AND_ASSESSMENT.md) — Comprehensive library assessment, branch audit, production API guide, and single-GPU scaling recommendations.
+- [docs/theory.md](docs/theory.md) — Mathematical conventions, weak-form formulations, boundary condition elimination, derived-quantity projection, and implicit differentiation details.
 
 ## Public Release Information
 
