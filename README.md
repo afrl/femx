@@ -18,7 +18,7 @@
 - **Composite Plasticity, Continuum Damage, Cohesive Zones, & 1D Structural Mechanics**:
   - Unidirectional PMC plasticity (`SunChenCompositePlasticity`), tension–compression asymmetric `TsaiWuPlasticity`, Hill 1948 `OrthotropicPlasticity`, Chennie's event-resolved epoxy continuum damage (`ChennieMatrixDamage`), intralaminar Hashin/MLT ply damage (`CompositeContinuumDamage`), and Simo–Ju `IsotropicContinuumDamage`.
   - 2D/3D zero-thickness cohesive zone interface elements (`CohesiveInterface`, `insert_cohesive_interface`) with `BilinearCohesiveLaw` (Benzeggagh–Kenane mixed-mode), `ExponentialCohesiveLaw`, `TrapezoidalCohesiveLaw`, and `MLTractionSeparationLaw` / `MockMLTractionSeparationLaw`.
-  - Embedded 1D/2D/3D nonlinear structural trusses (`TrussPhysics`, `TrussStrainMeasure`) and 3D linear, Bhamidipati frozen-frame, and variational geodesic corotational structural beams (`Beam3DPhysics`, `BeamSection`, `BeamDof`, `BeamFormulation`) in `femx.physics` (with textile/tow mechanics and filament contact layered in the companion `texmechx` package).
+  - Embedded 1D/2D/3D nonlinear structural trusses (`TrussPhysics`, `TrussStrainMeasure`) and 3D linear, Bhamidipati frozen-frame, and variational geodesic corotational structural beams (`Beam3DPhysics`, `BeamSection`, `BeamDof`, `BeamFormulation`) in `femx.physics` (with textile/tow mechanics and filament contact layered in the companion [`texmechx`](https://github.com/afrl/texmechx) package).
 
 ## Package Structure
 
