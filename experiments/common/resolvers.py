@@ -74,14 +74,22 @@ def resolve_strain_measure(strain_input: Union[StrainMeasure, str]) -> Tuple[Str
     return strain_measure, strain_name
 
 
-def resolve_solver(solver_input: Union[LinearSolverType, str]) -> Tuple[LinearSolverType, str]:
-    """Resolve a linear solver type from string or enum."""
+def resolve_solver(
+    solver_input: Union[LinearSolverType, str, Tuple[LinearSolverType, float]]
+) -> Tuple[Tuple[LinearSolverType, float], str]:
+    """Resolve a linear solver type and damping coefficient from string, enum, or tuple."""
     if isinstance(solver_input, LinearSolverType):
-        return solver_input, solver_input.name.lower()
+        return (solver_input, 0.0), solver_input.name.lower()
+
+    if isinstance(solver_input, tuple) and len(solver_input) == 2:
+        return solver_input, solver_input[0].name.lower()
+
     key = solver_input.lower().strip()
     if key in SOLVERS:
         return SOLVERS[key], key
+
     for member in LinearSolverType:
         if member.name.lower() == key:
-            return member, key
+            return (member, 0.0), key
+
     raise ValueError(f"Unknown solver '{solver_input}'. Available choices: {list(SOLVERS.keys())}")
