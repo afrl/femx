@@ -332,7 +332,8 @@ def build_warp_rod_contact_context(
     # model = builder.finalize()
     model = builder.finalize(skip_all_validations=True)
     model.shape_contact_pairs = wp.zeros(0, dtype=wp.vec2i, device=model.device)
-    model.shape_contact_pair_count = 0
+    if hasattr(model, "_shape_contact_pair_count"):
+        model._shape_contact_pair_count = 0
     state = model.state()
 
     n_points = len(fabric.points)

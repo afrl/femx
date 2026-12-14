@@ -85,8 +85,11 @@ def compute_dynamic_batch_params(
 
     # Estimate transient candidate evaluation bytes per node
     # Each node checks 14 * C_max candidate pairs
+    # In XLA, candidate evaluation is fused: the live buffers per candidate pair are
+    # candidates_batch (int32, 4B) and is_valid_batch (bool, 1B), plus temporary compaction
+    # index buffers (~1-3B). Total realistic transient footprint is ~8 bytes per candidate.
     candidates_per_node = 14 * C_max
-    bytes_per_candidate = 4 * 6  # ~24 bytes for u_flat, v_flat, valid_flat, n0, n1, dist_sq, thresholds
+    bytes_per_candidate = 8
     bytes_per_node = max(1, candidates_per_node * bytes_per_candidate)
 
     # Query device memory stats from JAX
@@ -540,7 +543,6 @@ def jax_hash_contact_batch(
     else:
         num_batches = int((N + n_batch - 1) // n_batch)
 
-    jax.debug.print("n_batch = {nb}\n num_batches = {num_b}",nb=n_batch,num_b=num_batches)
     if rigid_contact_max is None:
         prelim_count = int(
             _jax_hash_contact_count_scanned_kernel(
@@ -560,7 +562,6 @@ def jax_hash_contact_batch(
             )
         )
         rigid_contact_max = max(16, int(np.ceil(prelim_count * rigid_contact_factor)))
-        jax.debug.print("rigid_contact_max = {rgm}",rgm=rigid_contact_max)
 
     return _jax_hash_contact_scanned_kernel(
         points=points_f32,

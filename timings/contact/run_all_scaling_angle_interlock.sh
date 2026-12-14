@@ -1,9 +1,9 @@
 #!/bin/bash
 
 # Configuration
-# METHODS=("JAX_HASH" "JZTREE")
-METHODS=("JAX_HASH" "JZTREE" "WARP_NODE_CLOUD" "WARP_ROD" "SCIPY_KDTREE" "CUPY_KDTREE")
-TOWS=("1" "1_2" "2_3_2")
+# METHODS=("JAX_HASH" "JZTREE" "WARP_NODE_CLOUD" "WARP_ROD" "SCIPY_KDTREE" "CUPY_KDTREE")
+METHODS=("JAX_HASH" "JZTREE" "WARP_NODE_CLOUD" "WARP_ROD" "CUPY_KDTREE")
+TOWS=("1" "1_2" "2_3_2" "3_4_5_4_3")
 DX_LEVELS=(0 1 2 3)
 DATE_STR=$(date +%Y%b%d)
 JSON_OUT="ContactScaling/${DATE_STR}_angle_interlock_scaling_results.json"

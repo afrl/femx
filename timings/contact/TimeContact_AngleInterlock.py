@@ -18,7 +18,10 @@ try:
 except ImportError:
     HAS_CUPY = False
 
-fabric = read_fabric("experiments/initial_single_fiber/initial_single_fiber.fab")
+fab_path = "experiments/benchmarks/data/angle_interlock/initial_single_fiber.fab"
+if not os.path.exists(fab_path):
+    fab_path = "experiments/initial_single_fiber/initial_single_fiber.fab"
+fabric = read_fabric(fab_path)
 fabric = refine_fabric(fabric, dX=0.25)
 
 class AllContactSearch:

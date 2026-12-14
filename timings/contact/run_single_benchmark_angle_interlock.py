@@ -113,6 +113,7 @@ class SingleContactSearch:
             points=self.points,
             query_radius=query_radius,
             pad_size=pad_size,
+            cell_capacity_buffer = 1.05,
         )
         self.n_batch, self.num_batches, _ = jhc.compute_dynamic_batch_params(self.points.shape[0], int(self.C_max))
         print(f"n_batch = {self.n_batch}")
@@ -153,6 +154,7 @@ class SingleContactSearch:
             total_cells=self.total_cells,
             C_max=self.C_max,
             dummy_pair=self.dummy_pair,
+            n_batch=self.n_batch,
         )
 
     def scipy_contact(self):
@@ -301,7 +303,10 @@ def update_results_file(json_path, entry):
 
 
 def main():
-    base_fab = read_fabric("experiments/initial_single_fiber/initial_single_fiber.fab")
+    fab_path = "experiments/benchmarks/data/angle_interlock/initial_single_fiber.fab"
+    if not os.path.exists(fab_path):
+        fab_path = "experiments/initial_single_fiber/initial_single_fiber.fab"
+    base_fab = read_fabric(fab_path)
 
     # Step 1: Tow Refinement
     if args.tow == "1":

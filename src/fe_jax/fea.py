@@ -815,6 +815,9 @@ def __extract_first_element(func, u_f):
     """Executes the function and extracts the first element of the returned tuple."""
     return func(u_f=u_f)[0]
 
+def phi_outer(u,residual_func):
+    return 0.5*jnp.sum(residual_func(u)**2)
+
 def line_search(
     u_f: jnp.ndarray,
     delta_u: jnp.ndarray,
@@ -822,23 +825,63 @@ def line_search(
     residual_func: Callable[[jnp.ndarray], jnp.ndarray],
     max_backtracks: int,
     fallback_alpha: float,
-    R_max_history: float | jnp.ndarray,
+    phi_max_history: float | jnp.ndarray,
     growth_scale: float,
     c1: float,
 ) -> tuple[jnp.ndarray, jnp.ndarray, jnp.ndarray]:
-    norm_R0 = jnp.linalg.norm(R_f)
+    # norm_R0 = 1/2*jnp.linalg.norm(R_f)**2
+    def phi(alpha):
+        return phi_outer(u_f+alpha*delta_u,residual_func)
+    phi_prime_0 = jax.grad(phi)(0.0)
+    phi_0 = phi(0.0)
 
+    def alpha_quad(alpha_curr):
+        denom = 2*(phi(alpha_curr) - alpha_curr*phi_prime_0 - phi_0)
+        denom_safe = jnp.where(jnp.abs(denom) < 1e-12, 1.0, denom)
+        return jnp.where(                                                                                                                                                                                          
+            jnp.abs(denom) < 1e-12,                                                                                                                                                                                
+            0.5 * alpha_curr,                                                                                                                                                                                      
+            -(alpha_curr**2 * phi_prime_0) / denom_safe,
+        )
+    
+    def alpha_cubic(alpha_prev, alpha_curr):
+        d_phi_prev = phi(alpha_prev) - (alpha_prev*phi_prime_0+phi_0)
+        d_phi_curr = phi(alpha_curr) - (alpha_curr*phi_prime_0+phi_0)
+
+        denom = alpha_prev**2*alpha_curr**2*(alpha_prev-alpha_curr)
+        # Prevent 0/0 when alpha_prev == alpha_curr (at n=0)
+        denom_safe = jnp.where(denom == 0.0, 1.0, denom)
+        a = (alpha_curr**2*d_phi_prev - alpha_prev**2*d_phi_curr)/denom_safe
+        b = (alpha_prev**3*d_phi_curr - alpha_curr**3*d_phi_prev)/denom_safe
+        c = phi_prime_0
+
+        discrim = b**2-3*a*c
+        a_safe = jnp.where(jnp.abs(a) < 1e-12, 1.0, a)
+        return jnp.where(
+            (discrim < 0.0) | (jnp.abs(a) < 1e-12), 
+            0.5 * alpha_curr, 
+            (-b + jnp.sqrt(jnp.maximum(0.0, discrim))) / (3.0 * a_safe) 
+        ) 
+        
     def cond_fun(state):
-        alpha, u_trial, R_trial, n, accepted = state
+        alpha_prev, alpha_curr, n, accepted = state
         return jnp.logical_and(n < max_backtracks, jnp.logical_not(accepted))
 
     def body_fun(state):
-        alpha, _, _, n, _ = state
-        alpha = alpha*0.5
-        u_trial = u_f + alpha*delta_u
-        R_trial = residual_func(u_trial)
-        norm_trial = jnp.linalg.norm(R_trial)                                                                                                                                                                              
-        accepted = norm_trial <= growth_scale*R_max_history - c1*alpha*norm_R0
+        alpha_prev, alpha_curr, n, _ = state
+        alpha_next = jnp.where(
+            n==0,
+            alpha_quad(alpha_curr),
+            alpha_cubic(alpha_prev,alpha_curr)
+        )
+        alpha_next = jnp.clip(alpha_next, 0.1*alpha_curr, 0.5*alpha_curr)
+        # alpha_prev = alpha_curr
+        # alpha_curr = jnp.clip(alpha_new,0.1*alpha_curr,0.5*alpha_curr)
+        # alpha = alpha*0.5
+        # u_trial = u_f + alpha*delta_u
+        # R_trial = residual_func(u_trial)
+        # norm_trial = jnp.linalg.norm(R_trial)                                                                                                                                                                              
+        accepted = phi(alpha_next) <= growth_scale*phi_max_history + c1*alpha_next*phi_prime_0
         # accepted = jnp.linalg.norm(R_trial) <= growth_scale*norm_R0
         # jax.debug.print(
         #     'n = {n}, alpha = {a}, ||R_trial|| = {Rt}, ||R_f|| = {Rf}, ||delta_u|| = {du}',
@@ -848,18 +891,20 @@ def line_search(
         #     Rf = norm_R0,
         #     du = jnp.max(jnp.linalg.norm(delta_u.reshape((-1, 3)), axis=1)),
         # )
-        return alpha, u_trial, R_trial, n+1, accepted
+        return alpha_curr, alpha_next, n+1, accepted
 
     # alpha = jnp.minimum(jnp.array(1.0), jnp.array(2.0)*initial_alpha)
-    alpha = 1.0
-    u_trial = u_f + alpha*delta_u
-    R_trial = residual_func(u_trial)
-    norm_trial = jnp.linalg.norm(R_trial)                                                                                                                                                                              
-    accepted = norm_trial <= growth_scale*R_max_history - c1*alpha*norm_R0
+    alpha_0 = 1.0
+    alpha_1 = 1.0
+    # norm_trial = jnp.linalg.norm(R_trial)                                                                                                                                                                              
+    accepted = phi(alpha_1) <= growth_scale*phi_max_history + c1*alpha_1*phi_prime_0
+    # accepted = norm_trial <= growth_scale*R_max_history - c1*alpha*norm_R0
     # accepted = jnp.linalg.norm(R_trial) <= growth_scale*norm_R0
 
-    init = (alpha, u_trial, R_trial, jnp.array(0, dtype=jnp.int32), accepted)
-    alpha, u_trial, R_trial, _, accepted = jax.lax.while_loop(cond_fun, body_fun, init)
+    init = (alpha_0, alpha_1, jnp.array(0, dtype=jnp.int32), accepted)
+    _, alpha, _, accepted = jax.lax.while_loop(cond_fun, body_fun, init)
+    u_trial = u_f + alpha*delta_u
+    R_trial = residual_func(u_trial)
     def accept_branch(args):
         u_trial, R_trial, alpha = args
         return u_trial, R_trial, alpha
@@ -884,7 +929,7 @@ def line_search(
             n=max_backtracks,
             a=alpha,
             Rt=jnp.linalg.norm(R_trial),
-            R0=norm_R0,
+            R0=jnp.linalg.norm(residual_func(u_f)),
         )
 
         return u_trial, R_trial, alpha
@@ -995,16 +1040,16 @@ def solve_nonlinear_step(
     R_f, new_internal_state_beqi = residual_isv_func_w_constraints(u_f=u_0_g)
     initial_R_f_norm = jnp.linalg.norm(R_f)
 
-    residual_history = jnp.full(
+    phi_history = jnp.full(
         (solver_options.line_search_memory_window,),
-        initial_R_f_norm
+        phi_outer(u_0_g,residual_func_w_constraints)
     )
 
     if element_diagnostic_outputs is not None:
         element_diagnostic_outputs()
 
     def while_cond(args) -> bool:
-        nl_iteration, u_f, R_f, new_internal_state_beqi, info, residual_history = args
+        nl_iteration, u_f, R_f, new_internal_state_beqi, info, phi_history = args
         absolute_error = jnp.linalg.norm(R_f)
         relative_error = absolute_error / initial_R_f_norm
         jax.debug.print(
@@ -1035,7 +1080,7 @@ def solve_nonlinear_step(
     def while_body(
         args: tuple[int, jnp.ndarray, jnp.ndarray, jnp.ndarray, SolverResultInfo, jnp.ndarray],
     ) -> tuple[int, jnp.ndarray, jnp.ndarray, jnp.ndarray, SolverResultInfo, jnp.ndarray]:
-        nl_iteration, u_f, R_f, new_internal_state_beqi, info, residual_history = args
+        nl_iteration, u_f, R_f, new_internal_state_beqi, info, phi_history = args
 
         debug_info.begin_stage(
             time_step=time_step,
@@ -1086,7 +1131,7 @@ def solve_nonlinear_step(
         # backtracking line search
         # jax.debug.print('||delta_u = {du}',du = jnp.max(jnp.linalg.norm(delta_u.reshape((-1, D)), axis=1)))
         M = solver_options.line_search_memory_window
-        R_max_history = jnp.max(residual_history)
+        phi_max_history = jnp.max(phi_history)
 
         u_f_old = u_f
         u_f, R_f, alpha = line_search(
@@ -1098,12 +1143,12 @@ def solve_nonlinear_step(
             fallback_alpha=solver_options.line_search_fallback_alpha,
             growth_scale=solver_options.line_search_residual_growth_scale,
             # R_max_history=solver_options.line_search_memory_window,
-            R_max_history=R_max_history,
+            phi_max_history=phi_max_history,
             c1=solver_options.line_search_c1,
         )
         R_f, new_internal_state_beqi = residual_isv_func_w_constraints(u_f)
 
-        residual_history = jnp.roll(residual_history, 1).at[0].set(jnp.linalg.norm(R_f))
+        phi_history = jnp.roll(phi_history, 1).at[0].set(phi_outer(u_f,residual_func_w_constraints))
 
         if debug_info.contains(DebugOutputQuantities.NODE_SOLUTION):
             debug_info.output(DebugOutputQuantities.NODE_SOLUTION, "u", u_f.reshape(-1,D))
@@ -1131,7 +1176,7 @@ def solve_nonlinear_step(
             R_f,
             new_internal_state_beqi,
             info.increment_nl_iteration(),
-            residual_history,
+            phi_history,
         )
 
     _, u_f, R_f, new_internal_state_beqi, info, _ = jax.lax.while_loop(
@@ -1143,7 +1188,7 @@ def solve_nonlinear_step(
             R_f,
             new_internal_state_beqi,
             init_solver_info(solver_options),
-            residual_history,
+            phi_history,
         ),
     )
 

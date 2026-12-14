@@ -90,7 +90,8 @@ def build_warp_contact_context(
     # builds candidate pairs from AABB overlap at collide time, so the explicit pair
     # array is not needed. Drop the reference here to avoid carrying that memory.
     model.shape_contact_pairs = wp.zeros(0, dtype=wp.vec2i, device=model.device)
-    model.shape_contact_pair_count = 0
+    if hasattr(model, "_shape_contact_pair_count"):
+        model._shape_contact_pair_count = 0
 
     n_points = len(points)
     pipe=newton.CollisionPipeline(
