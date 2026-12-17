@@ -103,7 +103,7 @@ def _element_tangent_ad_vs_fd(
     K_fd = np.asarray(K_fd_jax)
 
     K_dense = np.zeros((n_dofs, n_dofs), dtype=np.float64)
-    edofs = space._elem_dofs_np
+    edofs = np.asarray(space.elem_dofs)
     for e in range(space.n_elements):
         idx = edofs[e]
         K_dense[np.ix_(idx, idx)] += K_e[e]

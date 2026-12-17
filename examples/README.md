@@ -1,6 +1,6 @@
 # `femx` Examples Gallery
 
-A curated suite of eleven self-contained, quantitatively verified multi-physics finite element gallery demonstrations plus an isolated-process large-mesh GPU scaling benchmark suite (`11_large_mesh_gpu_scaling`) powered by `femx` (`0.2.0`) and `jetsci` (`float64`, CPU and CUDA GPU). Every gallery example includes publication-quality solution and derived-field figures, analytical or finite-difference verification, and a reproducible single-file script.
+A curated suite of twelve self-contained, quantitatively verified multi-physics finite element gallery demonstrations plus an isolated-process large-mesh GPU scaling benchmark suite (`11_large_mesh_gpu_scaling`) powered by `femx` (`0.2.0`) and `jetsci` (`float64`, CPU and CUDA GPU). Every gallery example includes publication-quality solution and derived-field figures, analytical or finite-difference verification, and a reproducible single-file script.
 
 ---
 
@@ -20,6 +20,7 @@ A curated suite of eleven self-contained, quantitatively verified multi-physics 
 | **10** | [1D-in-3D Structural Beams & Trusses](10_structural_beams_and_trusses/README.md) ([`run.py`](10_structural_beams_and_trusses/run.py)) | 3D Variational Corotational `Beam3DPhysics`, Green–Lagrange `TrussPhysics`, & `Problem.update_bcs` | 24-elem 3D cantilever, 3D crossed cable net, & 3D shallow Von Mises arch | Undamped/damped Newton–Raphson + $O(1)$-compiled `Problem.update_bcs` schedule | `bending_moment_z`, `axial_force`, `axial_strain`, `strain_energy` | $150^\circ$ elastica roll-up tip pos err $< 0.2\%$; pre-strain cable stiffening; exact Crisfield arch snap-through ($< 10^{-11}$ rel. err) |
 | **11** | [Isolated-Process Large-Mesh GPU Scaling](11_large_mesh_gpu_scaling/README.md) ([`run_scaling.py`](11_large_mesh_gpu_scaling/run_scaling.py)) | 3D Halpin–Tsai `Hex8` Composite (CSR vs Matrix-Free) & 3D ML-Initialized Finite-Strain Hyperelasticity | Up to $64^3$ `Hex8` (`823,875` DOFs) & $36^3$ ML hyperelasticity (`151,959` DOFs) | Isolated subprocesses (`--mem-fraction` / env VRAM cap), Block-Jacobi PCG & Matrix-Free Newton–PCG | Throughput, Krylov/Newton iterations, `jax_peak_vram_mib`, `nvidia_smi_used_mib`, `host_rss_mib` | `64^3` `Hex8` (`823,875` DOFs) in `3,209 MiB` VRAM (`74.7s`); `36^3` ML-init Newton `6 -> 4` iters (`86.4s -> 64.7s`) |
 | **12** | [Differentiable & Machine-Learned Quadrature](12_ml_learned_quadrature/README.md) ([`run.py`](12_ml_learned_quadrature/run.py)) | `MockLearnedQuadrature`, `ParameterizedQuadrature`, & per-element `AdaptiveMLPQuadrature` with exact centroid projection (`HeterogeneousPhysics` + `LinearElasticity` patch test) | $6 \times 6$ `Q1` quads with localized high-$k$ inclusion | Direct CSR + `Problem.differentiable_solve(wrt="quadrature")` + Adam | Learned `(xi_q, w_q)` reference/physical maps, nodal error vs 16-pt Gauss | `MockLearnedQuadrature` vs Gauss err $8.88\times 10^{-16}$; AD vs FD err $4.45\times 10^{-8}$; Q1 patch test $3.32\times 10^{-18}$; `AdaptiveMLPQuadrature` beats 2×2 Gauss by `2.52x` (`1.04e-09` vs `2.63e-09`) at 4 pts/cell |
+| **13** | [Bulk Mixed Grids & Top-Level JAX JIT](13_mixed_grids_and_top_level_jit/README.md) ([`run.py`](13_mixed_grids_and_top_level_jit/run.py)) | Multi-block `Mesh` (`CellBlock`/`FacetBlock`, lossless VTU I/O), `RegionPhysics`, dynamic `vertices`/BCs under `@jax.jit(Problem.solve)`, `solve_load_steps` `lax.scan`, sparse `PeriodicBC`+MPC, & JIT AMG | 2D mixed `Q2+P2` & `Q1+P1` (`QUAD+TRI`), 3D mixed `Hex8+Tet4` (`FunctionSpace.batches`) | Top-level `@jax.jit` CG + Symbolic-Numeric `amg` & `block_jacobi` | `stress` ($\sigma_{yy}$ jump), `von_mises`, shape/BC `jax.grad` | Exact `6.000000x` $\sigma_{yy}$ jump (`6.28e-13`); 3D mixed patch err `8.05e-16`; dynamic sweep `traces=1` (`1.45e-13`); shape/BC AD err $\le 6.98\times 10^{-8}$; 8-step Neo-Hookean JIT AMG scan `111.7 ms` (`7.34e-17`) |
 
 ---
 
@@ -131,6 +132,15 @@ Wraps known Gauss–Legendre rules in `MockLearnedQuadrature` (`max |u_mock - u_
 
 ---
 
+### 13 — Bulk Mixed-Element Grids & End-to-End Top-Level JAX JIT Compilation
+Demonstrates bulk 2D (`Q2 Quad + P2 Tri`) and 3D (`Hex8 + Tet4`) mixed-element meshes with same-shape `ElementBatch` compilation and lossless multi-block VTU round-trip (exact `6.000000x` bi-material $\sigma_{yy}$ jump to `6.28e-13`; 3D mixed patch $L^2$ error `8.05e-16`), direct `@jax.jit(Problem.solve)` over dynamic traced `vertices`, `dirichlet_values`, and `neumann_values` (`traces=1`, shape/BC reverse-mode AD error $\le 6.98\times 10^{-8}$), single-trace `jax.lax.scan` `Problem.solve_load_steps()` for 8-step finite-strain Neo-Hookean continuation with Symbolic-Numeric JIT AMG (`111.7 ms` steady GPU scan), and pure-JAX sparse `PeriodicBC + MultiPointConstraint` constrained RVE solves. See [13_mixed_grids_and_top_level_jit/README.md](13_mixed_grids_and_top_level_jit/README.md) and [`run.py`](13_mixed_grids_and_top_level_jit/run.py).
+
+| 2D (`Q2+P2`) & 3D (`Hex8+Tet4`) Mixed-Grid Fields & Batching | Top-Level JIT Dynamic Sweep, Shape AD, Load-Step Scan, & Constrained RVE |
+| :---: | :---: |
+| ![13 Mixed-Grid 2D and 3D Fields](13_mixed_grids_and_top_level_jit/figures/mixed_grid_2d_3d_fields.png) | ![13 Top-Level JIT Workflows](13_mixed_grids_and_top_level_jit/figures/top_level_jit_workflows.png) |
+
+---
+
 ## 3. Running the Examples (CPU & CUDA GPU)
 
 All commands below are run from the repository root using the project virtual environment (`.venv/bin/python`) with headless Matplotlib (`MPLBACKEND=Agg`).
@@ -149,6 +159,7 @@ JAX_PLATFORMS=cpu MPLBACKEND=Agg .venv/bin/python examples/09_composite_damage_c
 JAX_PLATFORMS=cpu MPLBACKEND=Agg .venv/bin/python examples/10_structural_beams_and_trusses/run.py
 JAX_PLATFORMS=cpu MPLBACKEND=Agg .venv/bin/python examples/11_large_mesh_gpu_scaling/run_scaling.py --quick
 JAX_PLATFORMS=cpu MPLBACKEND=Agg .venv/bin/python examples/12_ml_learned_quadrature/run.py
+JAX_PLATFORMS=cpu MPLBACKEND=Agg .venv/bin/python examples/13_mixed_grids_and_top_level_jit/run.py
 ```
 
 ### CUDA GPU Execution (Shared-GPU VRAM Hygiene)

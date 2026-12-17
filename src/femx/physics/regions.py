@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import Any, Mapping
+from typing import TYPE_CHECKING, Any, Mapping
 
 import jax
 import jax.numpy as jnp
@@ -11,6 +11,9 @@ import numpy as np
 
 from ..mesh.mesh import Mesh
 from .base import DerivedQuantitySpec, PhysicsModel
+
+if TYPE_CHECKING:
+    from ..fem.space import FunctionSpace
 
 
 @dataclass(frozen=True)
@@ -22,6 +25,7 @@ class RegionBlock:
     physics: PhysicsModel
     elem_idx_np: np.ndarray
     elem_idx_jax: jax.Array
+    batch_slices: tuple[tuple[int, np.ndarray, jax.Array], ...] = ()
 
     @property
     def n_elements(self) -> int:
@@ -99,13 +103,27 @@ class RegionPhysics(PhysicsModel):
                     f"Region {key!r} (tag={tag}) matches 0 cells in mesh."
                 )
             covered[idx_np] += 1
+
+            local_slices: list[tuple[int, np.ndarray, jax.Array]] = []
+            with jax.ensure_compile_time_eval():
+                idx_jax = jnp.asarray(idx_np, dtype=jnp.int32)
+                for b_idx, cblk in enumerate(mesh.cell_blocks):
+                    if cblk.cell_tags is None:
+                        continue
+                    loc_np = np.flatnonzero(cblk.cell_tags == tag).astype(np.int32)
+                    if loc_np.size > 0:
+                        local_slices.append(
+                            (b_idx, loc_np, jnp.asarray(loc_np, dtype=jnp.int32))
+                        )
+
             blocks.append(
                 RegionBlock(
                     key=key,
                     tag=tag,
                     physics=model,
                     elem_idx_np=idx_np,
-                    elem_idx_jax=jnp.asarray(idx_np, dtype=jnp.int32),
+                    elem_idx_jax=idx_jax,
+                    batch_slices=tuple(local_slices),
                 )
             )
 
@@ -130,6 +148,22 @@ class RegionPhysics(PhysicsModel):
         self._n_components = int(ref_n_comp)
         self._block_by_key: dict[str | int, RegionBlock] = {b.key: b for b in self.blocks}
         self._block_by_tag: dict[int, RegionBlock] = {b.tag: b for b in self.blocks}
+
+        per_batch: list[list[tuple[RegionBlock, np.ndarray, jax.Array]]] = [
+            [] for _ in range(len(mesh.cell_blocks))
+        ]
+        for rb in self.blocks:
+            for b_idx, loc_np, loc_jax in rb.batch_slices:
+                per_batch[b_idx].append((rb, loc_np, loc_jax))
+        self._blocks_by_batch: tuple[
+            tuple[tuple[RegionBlock, np.ndarray, jax.Array], ...], ...
+        ] = tuple(tuple(items) for items in per_batch)
+
+    def blocks_for_batch(
+        self, batch_idx: int
+    ) -> tuple[tuple[RegionBlock, np.ndarray, jax.Array], ...]:
+        """Return ``((region_block, local_idx_np, local_idx_jax), ...)`` active on ``batch_idx``."""
+        return self._blocks_by_batch[int(batch_idx)]
 
     @property
     def dim(self) -> int:
@@ -175,6 +209,64 @@ class RegionPhysics(PhysicsModel):
             b.key: b.physics.init_state(b.n_elements, n_quad)
             for b in self.blocks
         }
+
+    def init_state_for_space(self, space: FunctionSpace) -> dict[str | int, Any]:
+        """Allocate per-region quadrature state for a single-shape or mixed ``FunctionSpace``.
+
+        For single-shape spaces, preserves ``{b.key: b.physics.init_state(b.n_elements, Q)}``.
+        For mixed spaces, stores ``{b.key: {batch_idx: b.physics.init_state(E_{r,b}, Q_b)}}``
+        for stateful regions and ``None`` for stateless regions.
+        """
+        if not space.is_mixed:
+            return self.init_state(space.n_elements, space.batches[0].n_quad_points)
+        out: dict[str | int, Any] = {}
+        for b in self.blocks:
+            if not b.physics.is_stateful:
+                out[b.key] = None
+            else:
+                out[b.key] = {
+                    b_idx: b.physics.init_state(
+                        int(loc_np.shape[0]), space.batches[b_idx].n_quad_points
+                    )
+                    for b_idx, loc_np, _ in b.batch_slices
+                }
+        return out
+
+    def _unpack_batch_block_state(
+        self,
+        state: Any,
+        space: FunctionSpace,
+        batch_idx: int,
+        region_block: RegionBlock,
+        n_local_elem: int,
+        n_quad: int,
+    ) -> Any:
+        """Extract state for ``(region_block, batch_idx)`` across single-shape or mixed spaces."""
+        if not region_block.physics.is_stateful:
+            return None
+        if state is None:
+            return region_block.physics.init_state(n_local_elem, n_quad)
+        if not isinstance(state, Mapping):
+            raise TypeError(
+                f"RegionPhysics state must be a mapping keyed by region {self.region_keys}, "
+                f"got {type(state).__name__}."
+            )
+        reg_st = state[region_block.key]
+        if reg_st is None:
+            return region_block.physics.init_state(n_local_elem, n_quad)
+        if not space.is_mixed:
+            return reg_st
+        if isinstance(reg_st, Mapping) and batch_idx in reg_st:
+            st_b = reg_st[batch_idx]
+            return (
+                region_block.physics.init_state(n_local_elem, n_quad)
+                if st_b is None
+                else st_b
+            )
+        raise KeyError(
+            f"Mixed-space RegionPhysics state for region {region_block.key!r} is missing "
+            f"batch index {batch_idx}."
+        )
 
     def _unpack_block_params(self, params: Any) -> dict[str | int, Any]:
         if params is None:

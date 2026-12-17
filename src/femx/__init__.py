@@ -21,8 +21,10 @@ from .cohesive import (
     insert_cohesive_interface,
 )
 from .fem import (
+    ConstraintReductionPlan,
     ConstraintSystem,
     DirichletBC,
+    ElementBatch,
     ElementContribution,
     ElementGeometry,
     FacetGeometry,
@@ -34,10 +36,14 @@ from .fem import (
     SparsityPattern,
 )
 from .mesh import (
+    CellBlock,
+    FacetBlock,
     Mesh,
     box_hex,
+    box_mixed_tet_hex,
     box_tet,
     read_mesh,
+    rectangle_mixed_tri_quad,
     rectangle_quad,
     rectangle_tri,
     unit_cube_hex,
@@ -82,7 +88,7 @@ from .physics import (
     halpin_tsai_orthotropic,
     simp_penalized_modulus,
 )
-from .problem import Problem, Solution, SolverConfig
+from .problem import LoadStepSolutions, Problem, Solution, SolverConfig
 from .reference import (
     AdaptiveMLPQuadrature,
     BasisValidationReport,
@@ -146,19 +152,24 @@ __all__ = [
     "BasisValidationReport",
     "validate_learned_basis",
     # Mesh
+    "CellBlock",
+    "FacetBlock",
     "Mesh",
     "unit_interval",
     "rectangle_tri",
     "unit_square_tri",
     "rectangle_quad",
     "unit_square_quad",
+    "rectangle_mixed_tri_quad",
     "box_tet",
     "unit_cube_tet",
     "box_hex",
     "unit_cube_hex",
+    "box_mixed_tet_hex",
     "write_vtu",
     "read_mesh",
     # Core FEM & Coupling
+    "ElementBatch",
     "FunctionSpace",
     "ElementGeometry",
     "FacetGeometry",
@@ -167,6 +178,7 @@ __all__ = [
     "NeumannBC",
     "PeriodicBC",
     "MultiPointConstraint",
+    "ConstraintReductionPlan",
     "ConstraintSystem",
     "FieldOutput",
     "SparsityPattern",
@@ -218,4 +230,5 @@ __all__ = [
     "SolverConfig",
     "Problem",
     "Solution",
+    "LoadStepSolutions",
 ]

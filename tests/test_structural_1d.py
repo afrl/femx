@@ -607,7 +607,7 @@ def test_problem_update_bcs_nonlinear_retains_fused_jit_and_matches_fresh_proble
     prob = fx.Problem(space, phys, dirichlet_bcs=dir_0, neumann_bcs=neu_0)
     sol_0 = prob.solve(cfg)
 
-    nl_keys = [k for k in prob._jit_cache if isinstance(k, tuple) and k and k[0] == "nl_std_fused"]
+    nl_keys = [k for k in prob._jit_cache if isinstance(k, tuple) and k and k[0] == "solve_core"]
     assert len(nl_keys) == 1
     fused_fn_0 = prob._jit_cache[nl_keys[0]]
 
@@ -872,17 +872,15 @@ def test_periodic_bc_array_equality_and_update_bcs_linear_and_nonlinear() -> Non
         constraints=[make_pbc_3d([0.04, 0.0, 0.0])],
     )
     sol_nl0 = prob_nl.solve(cfg_nl)
-    assert ("nl_constrained_res",) in prob_nl._jit_cache
-    assert ("nl_constrained_asm",) in prob_nl._jit_cache
-    res_jit_0 = prob_nl._jit_cache[("nl_constrained_res",)]
-    asm_jit_0 = prob_nl._jit_cache[("nl_constrained_asm",)]
+    nl_c_keys = [k for k in prob_nl._jit_cache if isinstance(k, tuple) and k and k[0] == "solve_core"]
+    assert len(nl_c_keys) == 1
+    solve_jit_0 = prob_nl._jit_cache[nl_c_keys[0]]
 
     # Pass freshly constructed identical PeriodicBC + updated axial midpoint Neumann load:
     # _jit_cache MUST stay intact with zero recompilation and zero ValueError!
     neu_mid = [fx.NeumannBC.nodal([2, 7], [5.0, 8.0], component=0)]
     prob_nl.update_bcs(neumann_bcs=neu_mid, constraints=[make_pbc_3d([0.04, 0.0, 0.0])])
-    assert prob_nl._jit_cache[("nl_constrained_res",)] is res_jit_0
-    assert prob_nl._jit_cache[("nl_constrained_asm",)] is asm_jit_0
+    assert prob_nl._jit_cache[nl_c_keys[0]] is solve_jit_0
 
     sol_nl1 = prob_nl.solve(cfg_nl, u0=sol_nl0.u_flat)
     sol_nl1_ref = fx.Problem(

@@ -206,6 +206,8 @@ def _resolve_sub_xq_for_space(
     explicit_x_q: jax.Array | None,
 ) -> jax.Array | None:
     """Return active subdomain/single-element ``x_q`` if ``0 < E_sub < space.n_elements``, else ``None``."""
+    if space.is_mixed:
+        return None
     cand = explicit_x_q if explicit_x_q is not None else _ACTIVE_SUB_XQ_CTX.get(None)
     if cand is None:
         return None
@@ -493,13 +495,14 @@ class HeterogeneousPhysics(PhysicsModel):
         else:
             self._use_native_batch = bool(vectorized_base)
 
+        self._disable_anchor_index: bool = bool(space is not None and space.is_mixed)
         self._anchor_index: _ElementAnchorIndex | None = (
             _get_space_anchor_index(space)
-            if (space is not None and space.n_elements > 0)
+            if (space is not None and not space.is_mixed and space.n_elements > 0)
             else None
         )
         self._total_elements: int | None = (
-            space.n_elements if space is not None else None
+            space.n_elements if (space is not None and not space.is_mixed) else None
         )
 
         # Pre-resolve static non-callable property specs (including nodal (V, ...) -> (E, Q, ...)
@@ -526,6 +529,19 @@ class HeterogeneousPhysics(PhysicsModel):
             return arr_in, False
 
         if self.space is not None:
+            if self.space.is_mixed:
+                if (
+                    isinstance(self.base_physics, HeatDiffusion)
+                    and arr_in.shape == (self.dim, self.dim)
+                    and self.base_physics._mode == "anisotropic_tensor"
+                ):
+                    return arr_in, False
+                raise ValueError(
+                    f"Ambiguous single-block spatial array of shape {arr_in.shape} passed to "
+                    f"HeterogeneousPhysics on a mixed FunctionSpace ({len(self.space.batches)} "
+                    f"element batches). Pass a spatial callable property_map(x_q[, params]) or "
+                    f"scalar property value instead."
+                )
             resolved = evaluate_spatial_field(self.space, arr_in)
             return resolved, True
 
@@ -569,7 +585,7 @@ class HeterogeneousPhysics(PhysicsModel):
             return ("property",)
 
         if self.space is not None and self.space.n_elements > 0:
-            xq_probe = self.space.geometry.x_q
+            xq_probe = self.space.batches[0].geometry.x_q
         else:
             xq_probe = jnp.zeros((1, 1, self.dim), dtype=jnp.float64)
         try:
@@ -619,8 +635,22 @@ class HeterogeneousPhysics(PhysicsModel):
         return super().param_element_axes(params, n_elements, n_quad)
 
     def _maybe_ensure_anchor_index(self, x_q: jax.Array) -> _ElementAnchorIndex | None:
-        """Lazily build ``_ElementAnchorIndex`` on concrete full-mesh ``x_q`` when ``space=None``."""
+        """Lazily build ``_ElementAnchorIndex`` on concrete full-mesh ``x_q`` when ``space=None``.
+
+        Automatically disabled on mixed spaces or when heterogeneous ``(E_b, Q_b)`` batch
+        shapes are observed.
+        """
+        if self._disable_anchor_index:
+            return None
         if self._anchor_index is not None:
+            if x_q.ndim == 3 and (
+                int(x_q.shape[1]) != self._anchor_index.n_quad
+                or int(x_q.shape[0]) > self._anchor_index.n_elements
+            ):
+                self._disable_anchor_index = True
+                self._anchor_index = None
+                self._total_elements = None
+                return None
             return self._anchor_index
         if (
             _is_concrete(x_q)

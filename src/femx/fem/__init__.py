@@ -5,6 +5,7 @@ from jetsci.jax_linear import CSRMatrix
 from .assembly import (
     ElementContribution,
     assemble_element_stiffness,
+    assemble_element_stiffness_blocks,
     assemble_external_load,
     assemble_interior_body_load,
     assemble_internal_residual,
@@ -18,12 +19,15 @@ from .assembly import (
 )
 from .bcs import (
     CompiledDirichletBC,
+    ConstraintReductionPlan,
     ConstraintSystem,
     DirichletBC,
     MultiPointConstraint,
     NeumannBC,
     PeriodicBC,
     compile_dirichlet_bcs,
+    compile_dirichlet_values_jax,
+    integrate_neumann_bc,
     integrate_neumann_bc_dofs,
 )
 from .fields import FieldOutput
@@ -31,10 +35,12 @@ from .geometry import (
     ElementGeometry,
     FacetGeometry,
     compute_element_geometry,
+    compute_element_geometry_from_tabulated,
     compute_facet_geometry,
+    compute_facet_geometry_from_tabulated,
     evaluate_basis_physical,
 )
-from .space import FunctionSpace
+from .space import ElementBatch, FunctionSpace
 from .sparse import (
     SparsityPattern,
     apply_dirichlet_csr,
@@ -53,16 +59,22 @@ __all__ = [
     "ElementGeometry",
     "FacetGeometry",
     "compute_element_geometry",
+    "compute_element_geometry_from_tabulated",
     "compute_facet_geometry",
+    "compute_facet_geometry_from_tabulated",
     "evaluate_basis_physical",
+    "ElementBatch",
     "FunctionSpace",
     "DirichletBC",
     "CompiledDirichletBC",
     "NeumannBC",
     "MultiPointConstraint",
     "PeriodicBC",
+    "ConstraintReductionPlan",
     "ConstraintSystem",
     "compile_dirichlet_bcs",
+    "compile_dirichlet_values_jax",
+    "integrate_neumann_bc",
     "integrate_neumann_bc_dofs",
     "ElementContribution",
     "assemble_external_load",
@@ -70,6 +82,7 @@ __all__ = [
     "assemble_internal_residual",
     "assemble_residual",
     "assemble_element_stiffness",
+    "assemble_element_stiffness_blocks",
     "assemble_tangent_csr",
     "assemble_nodal_diagonal_blocks",
     "extract_nodal_diagonal_blocks",

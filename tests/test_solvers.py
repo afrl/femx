@@ -770,7 +770,7 @@ def test_solve_linear_auto_policy_and_ad_safety():
         5000, cfg, is_csr=True, symmetric=True, block_size=2,
         has_diag=True, has_nodal_blocks=False, reuse_operator=True, traced=False,
     ) == ("cg", "amg")
-    # Inside JAX trace -> AD-safe on-device preconditioner (never host AMG!)
+    # Inside JAX trace -> auto picks Chebyshev, while explicit AMG stays AMG (no silent downgrade)
     assert resolve_solver_choices(
         120000, cfg, is_csr=True, symmetric=True, block_size=1,
         has_diag=True, has_nodal_blocks=False, reuse_operator=True, traced=True,
@@ -779,7 +779,7 @@ def test_solve_linear_auto_policy_and_ad_safety():
         120000, LinearSolverConfig(method="cg", preconditioner="amg"),
         is_csr=True, symmetric=True, block_size=2,
         has_diag=True, has_nodal_blocks=False, reuse_operator=True, traced=True,
-    ) == ("cg", "block_jacobi")
+    ) == ("cg", "amg")
 
     # End-to-end AD through solve_linear on CSRMatrix with auto preconditioner
     K, b, pattern, mask, _ = _build_2d_poisson_q1(24, 24)  # 625 DOFs -> CG + Chebyshev

@@ -33,6 +33,7 @@ from ..fem.space import FunctionSpace
 from ..physics.base import PhysicsModel
 from ..physics.elasticity import Hyperelasticity, _det_and_inv_T
 from ..physics.heterogeneous import HeterogeneousPhysics
+from ..physics.regions import RegionPhysics
 from ..problem import Problem, SolverConfig
 from .constitutive import MLConstitutiveModel
 
@@ -94,39 +95,52 @@ def _coerce_raw_prediction_to_dofs(space: FunctionSpace, raw: jax.Array) -> jax.
 def _quadrature_fields_for_u(
     problem: Problem,
     u_flat: jax.Array,
-) -> tuple[jax.Array, jax.Array]:
-    """Evaluate ``(u_q, grad_u_q)`` at quadrature points for ``u_flat``."""
+) -> list[tuple[Any, jax.Array, jax.Array]]:
+    """Evaluate ``(geom_b, u_q_b, grad_u_q_b)`` at quadrature points for each batch in ``space``."""
     space = problem.space
+    results: list[tuple[Any, jax.Array, jax.Array]] = []
     if not space.is_petrov_galerkin:
-        geom = space.geometry
-        u_e = u_flat.reshape(space.n_nodes, space.n_components)[space.cells]
-        u_q = jnp.einsum("qn,enu->equ", geom.phi, u_e)
-        grad_u_q = jnp.einsum("eqnd,enu->equd", geom.dphi_dx, u_e)
-        return u_q, grad_u_q
+        u_nodes = u_flat.reshape(space.n_nodes, space.n_components)
+        for batch in space.batches:
+            geom = batch.geometry
+            u_e = u_nodes[batch.cells]
+            u_q = (
+                jnp.einsum("qn,enu->equ", geom.phi, u_e)
+                if geom.phi.ndim == 2
+                else jnp.einsum("eqn,enu->equ", geom.phi, u_e)
+            )
+            grad_u_q = jnp.einsum("eqnd,enu->equd", geom.dphi_dx, u_e)
+            results.append((geom, u_q, grad_u_q))
+        return results
 
-    bp = (
-        space.trial_basis.default_params()
-        if space.trial_basis is not None
-        else None
-    )
-    phi_tr, dphi_dx_tr = space.evaluate_trial_basis(basis_params=bp, u_flat=u_flat)
-    if space.has_condensed_interior:
-        u_e_nodal = space.extract_nodal_element_dofs(u_flat)
-        zeros_b = jnp.zeros(
-            (space.n_elements, space.n_interior_bubbles, space.n_components),
-            dtype=jnp.float64,
+    for batch in space.batches:
+        geom = batch.geometry
+        bp = (
+            batch.trial_basis.default_params()
+            if batch.trial_basis is not None
+            else None
         )
-        u_e_full = jnp.concatenate([u_e_nodal, zeros_b], axis=1)
-    else:
-        u_e_full = space.extract_element_dofs(u_flat)
+        phi_tr, dphi_dx_tr = space.evaluate_batch_trial_basis(
+            batch, basis_params=bp, u_flat=u_flat
+        )
+        if batch.has_condensed_interior:
+            u_e_nodal = space.extract_batch_nodal_dofs(batch, u_flat)
+            zeros_b = jnp.zeros(
+                (batch.n_elements, batch.n_interior_bubbles, space.n_components),
+                dtype=jnp.float64,
+            )
+            u_e_full = jnp.concatenate([u_e_nodal, zeros_b], axis=1)
+        else:
+            u_e_full = space.extract_batch_dofs(batch, u_flat)
 
-    u_q = (
-        jnp.einsum("qn,enu->equ", phi_tr, u_e_full)
-        if phi_tr.ndim == 2
-        else jnp.einsum("eqn,enu->equ", phi_tr, u_e_full)
-    )
-    grad_u_q = jnp.einsum("eqnd,enu->equd", dphi_dx_tr, u_e_full)
-    return u_q, grad_u_q
+        u_q = (
+            jnp.einsum("qn,enu->equ", phi_tr, u_e_full)
+            if phi_tr.ndim == 2
+            else jnp.einsum("eqn,enu->equ", phi_tr, u_e_full)
+        )
+        grad_u_q = jnp.einsum("eqnd,enu->equd", dphi_dx_tr, u_e_full)
+        results.append((geom, u_q, grad_u_q))
+    return results
 
 
 def _hyperelastic_energy_density(
@@ -153,6 +167,45 @@ def _hyperelastic_energy_density(
     return 0.5 * lam * (tr_E * tr_E) + mu * jnp.sum(E_gl * E_gl, axis=(-2, -1))
 
 
+def _evaluate_single_physics_energy_density(
+    phys: PhysicsModel,
+    u_q: jax.Array,
+    grad_u_q: jax.Array,
+    x_q: jax.Array,
+    p: Any,
+    st_b: Any,
+) -> jax.Array:
+    """Evaluate quadrature-point energy density ``psi(u, grad u)`` for a single physics model."""
+    if isinstance(phys, MLConstitutiveModel) and phys._mode == "potential":
+        return phys.evaluate_energy_density(grad_u_q, x_q, p)
+    if isinstance(phys, Hyperelasticity):
+        return _hyperelastic_energy_density(phys, grad_u_q, x_q, p)
+    if isinstance(phys, HeterogeneousPhysics) and isinstance(
+        phys.base_physics, Hyperelasticity
+    ):
+        base_p, _, _ = phys._resolve_base_params_and_spatial_flags(x_q, p)
+        return _hyperelastic_energy_density(phys.base_physics, grad_u_q, x_q, base_p)
+    if (
+        phys.is_linear
+        and phys.is_symmetric
+        and not phys.is_stateful
+        and not phys.uses_element_kernel
+    ):
+        val_f, grad_f = phys.residual_integrand(u_q, grad_u_q, x_q, p)
+        psi_q = 0.5 * jnp.sum(grad_f * grad_u_q, axis=(-2, -1))
+        if val_f is not None:
+            psi_q = psi_q + 0.5 * jnp.sum(val_f * u_q, axis=-1)
+        return psi_q
+    if "strain_energy_density" in phys.derived_quantities() and not phys.is_stateful:
+        return phys.derived_quantities()["strain_energy_density"].evaluate(
+            u_q, grad_u_q, x_q, p, st_b
+        )
+    raise ValueError(
+        f"Automatic potential-energy objective is not available for non-potential physics "
+        f"{type(phys).__name__}; pass an explicit energy_fn or use objective='residual'."
+    )
+
+
 def _evaluate_potential_energy(
     problem: Problem,
     u_flat: jax.Array,
@@ -161,35 +214,46 @@ def _evaluate_potential_energy(
     state: Any = None,
 ) -> jax.Array:
     """Compute total potential energy ``Pi(u) = int_Omega psi(u, grad u) dOmega - f_ext . u``."""
-    space = problem.space
     phys = problem.physics
-    geom = space.geometry
     p = phys.default_params() if params is None else params
-    u_q, grad_u_q = _quadrature_fields_for_u(problem, u_flat)
+    batch_fields = _quadrature_fields_for_u(problem, u_flat)
 
-    if isinstance(phys, MLConstitutiveModel) and phys._mode == "potential":
-        psi_q = phys.evaluate_energy_density(grad_u_q, geom.x_q, p)
-    elif isinstance(phys, Hyperelasticity):
-        psi_q = _hyperelastic_energy_density(phys, grad_u_q, geom.x_q, p)
-    elif isinstance(phys, HeterogeneousPhysics) and isinstance(phys.base_physics, Hyperelasticity):
-        base_p, _, _ = phys._resolve_base_params_and_spatial_flags(geom.x_q, p)
-        psi_q = _hyperelastic_energy_density(phys.base_physics, grad_u_q, geom.x_q, base_p)
-    elif phys.is_linear and phys.is_symmetric and not phys.is_stateful and not phys.uses_element_kernel:
-        val_f, grad_f = phys.residual_integrand(u_q, grad_u_q, geom.x_q, p)
-        psi_q = 0.5 * jnp.sum(grad_f * grad_u_q, axis=(-2, -1))
-        if val_f is not None:
-            psi_q = psi_q + 0.5 * jnp.sum(val_f * u_q, axis=-1)
-    elif "strain_energy_density" in phys.derived_quantities() and not phys.is_stateful:
-        psi_q = phys.derived_quantities()["strain_energy_density"].evaluate(
-            u_q, grad_u_q, geom.x_q, p, state
-        )
+    internal_energy = jnp.asarray(0.0, dtype=jnp.float64)
+    if isinstance(phys, RegionPhysics):
+        p_map = phys._unpack_block_params(p)
+        for b_idx, (geom, u_q, grad_u_q) in enumerate(batch_fields):
+            n_quad = int(geom.JxW.shape[1])
+            for rb, loc_np, loc_jax in phys.blocks_for_batch(b_idx):
+                st_rb = phys._unpack_batch_block_state(
+                    state,
+                    problem.space,
+                    b_idx,
+                    rb,
+                    int(loc_np.shape[0]),
+                    n_quad,
+                )
+                psi_rb = _evaluate_single_physics_energy_density(
+                    rb.physics,
+                    u_q[loc_jax],
+                    grad_u_q[loc_jax],
+                    geom.x_q[loc_jax],
+                    p_map[rb.key],
+                    st_rb,
+                )
+                internal_energy = internal_energy + jnp.sum(psi_rb * geom.JxW[loc_jax])
     else:
-        raise ValueError(
-            f"Automatic potential-energy objective is not available for non-potential physics "
-            f"{type(phys).__name__}; pass an explicit energy_fn or use objective='residual'."
-        )
+        for b_idx, (geom, u_q, grad_u_q) in enumerate(batch_fields):
+            st_b = (
+                state[b_idx]
+                if (problem.space.is_mixed and isinstance(state, (tuple, list)))
+                else state
+            )
+            psi_q = _evaluate_single_physics_energy_density(
+                phys, u_q, grad_u_q, geom.x_q, p, st_b
+            )
+            internal_energy = internal_energy + jnp.sum(psi_q * geom.JxW)
 
-    return jnp.sum(psi_q * geom.JxW) - jnp.dot(ext_load, u_flat)
+    return internal_energy - jnp.dot(ext_load, u_flat)
 
 
 class SolverInitializer(ABC):
@@ -417,7 +481,7 @@ class MLSolverInitializer(SolverInitializer):
             bp = problem._resolve_basis_params(None)
             cp = problem.default_contrib_params()
             cst = problem.init_contrib_states()
-            f_b = problem._interior_body_load * scale_arr
+            f_b = jax.tree_util.tree_map(lambda x: x * scale_arr, problem._interior_body_load)
             st_eff = problem.init_state() if (problem.physics.is_stateful and state is None) else state
 
             r_full = assemble_residual(
@@ -623,14 +687,15 @@ class MockMLSolverInitializer(MLSolverInitializer):
             cached = surrogate_cache.get(target_prob)
             if cached is not None:
                 return cached
-            surr = Problem(
-                target_prob.space,
-                linear_physics,
-                dirichlet_bcs=target_prob.dirichlet_bcs,
-                neumann_bcs=target_prob.neumann_bcs,
-                body_force=target_prob.body_force,
-                constraints=target_prob.constraints,
-            )
+            with jax.ensure_compile_time_eval():
+                surr = Problem(
+                    target_prob.space,
+                    linear_physics,
+                    dirichlet_bcs=target_prob.dirichlet_bcs,
+                    neumann_bcs=target_prob.neumann_bcs,
+                    body_force=target_prob.body_force,
+                    constraints=target_prob.constraints,
+                )
             surrogate_cache[target_prob] = surr
             return surr
 
@@ -643,7 +708,7 @@ class MockMLSolverInitializer(MLSolverInitializer):
             problem: Problem,
             params: Any = None,
             *,
-            load_scale: float = 1.0,
+            load_scale: float | jax.Array = 1.0,
             state: Any = None,
             init_params: Any = None,
         ) -> jax.Array:
@@ -652,7 +717,7 @@ class MockMLSolverInitializer(MLSolverInitializer):
             surr_prob = _get_surrogate_problem(problem)
             sol_lin = surr_prob.solve(
                 solver,
-                load_scale=float(load_scale),
+                load_scale=load_scale,
                 reuse_operator=True,
             )
             scale = (

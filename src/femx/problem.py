@@ -1,17 +1,18 @@
-"""High-level multi-physics Problem, SolverConfig, and Solution abstractions."""
+"""High-level multi-physics Problem, SolverConfig, Solution, and LoadStepSolutions abstractions."""
 
 from __future__ import annotations
 
-from collections.abc import Mapping
-from dataclasses import dataclass, replace
+from collections.abc import Mapping, Sequence as ABCSequence
+from dataclasses import dataclass
 import inspect
 from pathlib import Path
-from typing import Any, Callable, Literal, Sequence
+from typing import Any, Callable, Iterator, Literal, Sequence, overload
 
 import jax
 import jax.numpy as jnp
 import numpy as np
 from jetsci.jax_linear import (
+    AMGSymbolicHierarchy,
     BlockJacobiPreconditioner,
     CSRMatrix,
     LinearMethod,
@@ -37,7 +38,7 @@ from jetsci.jax_newton_raph import (
 
 from .fem.assembly import (
     ElementContribution,
-    assemble_element_stiffness,
+    assemble_element_stiffness_blocks,
     assemble_external_load,
     assemble_interior_body_load,
     assemble_internal_residual,
@@ -50,24 +51,136 @@ from .fem.assembly import (
 )
 from .fem.bcs import (
     CompiledDirichletBC,
+    ConstraintReductionPlan,
     ConstraintSystem,
     DirichletBC,
     MultiPointConstraint,
     NeumannBC,
     PeriodicBC,
     compile_dirichlet_bcs,
+    compile_dirichlet_values_jax,
 )
 from .fem.fields import FieldOutput
-from .fem.space import FunctionSpace
+from .fem.space import ElementBatch, FunctionSpace
 from .fem.sparse import SparsityPattern, apply_dirichlet_csr, build_coupled_sparsity_pattern
 from .mesh.io import write_vtu
-from .mesh.mesh import Mesh
+from .mesh.mesh import CellBlock, Mesh
 from .physics.base import PhysicsModel
 from .physics.regions import RegionPhysics
 from .reference.basis import validate_learned_basis
 from .reference.learned_quadrature import validate_learned_quadrature
 
 _UNSET = object()
+
+
+def _in_jax_trace() -> bool:
+    """Return ``True`` when executing inside any ambient JAX tracing context."""
+    return isinstance(jnp.zeros((), dtype=jnp.float32), jax.core.Tracer)
+
+
+def _is_traced(*objs: Any) -> bool:
+    """Return ``True`` if ambiently tracing or any leaf in ``objs`` is a JAX Tracer."""
+    if _in_jax_trace():
+        return True
+    for obj in objs:
+        if obj is None:
+            continue
+        if isinstance(obj, jax.core.Tracer):
+            return True
+        if isinstance(obj, (jax.Array, np.ndarray, int, float, bool, str, bytes)):
+            continue
+        for leaf in jax.tree_util.tree_leaves(obj):
+            if isinstance(leaf, jax.core.Tracer):
+                return True
+    return False
+
+
+def _contains_callable(obj: Any) -> bool:
+    """Return ``True`` if ``obj`` or any nested container item is a Python callable."""
+    if obj is None:
+        return False
+    if callable(obj):
+        return True
+    if isinstance(obj, Mapping):
+        return any(_contains_callable(v) for v in obj.values())
+    if isinstance(obj, (tuple, list)):
+        return any(_contains_callable(v) for v in obj)
+    return False
+
+
+def _resolve_batch_pytree(
+    obj: Any,
+    batch: ElementBatch,
+    b_idx: int,
+    n_batches: int,
+    *,
+    is_mixed: bool,
+) -> Any:
+    """Resolve optional per-batch pytree (``basis_params``, ``quad_params``, ``u_interior``)."""
+    if obj is None or not is_mixed:
+        return obj
+    if isinstance(obj, Mapping):
+        key_pair = (batch.cell_type, batch.degree)
+        if key_pair in obj:
+            return obj[key_pair]
+        if batch.cell_type in obj:
+            return obj[batch.cell_type]
+        if b_idx in obj:
+            return obj[b_idx]
+        return obj
+    if isinstance(obj, (tuple, list)) and len(obj) == n_batches:
+        return obj[b_idx]
+    return obj
+
+
+def _resolve_batch_state(
+    state: Any,
+    b_idx: int,
+    n_batches: int,
+    *,
+    is_mixed: bool,
+) -> Any:
+    """Resolve homogeneous quadrature state for batch ``b_idx``."""
+    if state is None or not is_mixed:
+        return state
+    if isinstance(state, (tuple, list)) and len(state) == n_batches:
+        return state[b_idx]
+    raise ValueError(
+        f"Mixed-space quadrature state must be a tuple/list of length {n_batches} "
+        f"(one per ElementBatch), got {type(state).__name__}."
+    )
+
+
+def _scale_interior_load(f_b: jax.Array | tuple[jax.Array, ...], scale: jax.Array) -> jax.Array | tuple[jax.Array, ...]:
+    if isinstance(f_b, tuple):
+        return tuple(x * scale for x in f_b)
+    return f_b * scale
+
+
+def _slice_pytree(tree: Any, idx: int) -> Any:
+    if tree is None:
+        return None
+    return jax.tree_util.tree_map(lambda x: x[idx], tree)
+
+
+class _StaticRef:
+    """Identity-hashed static PyTree aux_data wrapper for ``(space, physics)``."""
+
+    __slots__ = ("space", "physics")
+
+    def __init__(self, space: FunctionSpace, physics: PhysicsModel) -> None:
+        self.space = space
+        self.physics = physics
+
+    def __eq__(self, other: object) -> bool:
+        return (
+            isinstance(other, _StaticRef)
+            and self.space is other.space
+            and self.physics is other.physics
+        )
+
+    def __hash__(self) -> int:
+        return hash((id(self.space), id(self.physics)))
 
 
 def _constraint_item_equal(
@@ -170,22 +283,75 @@ class SolverConfig:
         )
 
 
+@jax.tree_util.register_pytree_node_class
 @dataclass(frozen=True)
 class Solution:
-    """Solved finite element primary field with derived-quantity evaluation and error norms."""
+    """Solved finite element primary field with derived-quantity evaluation and error norms.
+
+    Registered as a JAX PyTree so :meth:`Problem.solve` can be returned directly
+    from ``jax.jit``, ``jax.vmap``, and ``jax.lax.scan``.
+    """
 
     u_flat: jax.Array
     space: FunctionSpace
     physics: PhysicsModel
     params: Any
-    residual_norm: float
+    residual_norm: jax.Array | float
     solver_info: LinearSolveInfo | NonlinearSolveInfo
     state: Any = None
     basis_params: Any = None
     quad_params: Any = None
-    u_interior: jax.Array | None = None
+    u_interior: jax.Array | tuple[jax.Array, ...] | None = None
     contrib_params: tuple[Any, ...] = ()
     contrib_states: tuple[Any, ...] = ()
+    vertices: jax.Array | None = None
+
+    def tree_flatten(self) -> tuple[tuple[Any, ...], _StaticRef]:
+        children = (
+            self.u_flat,
+            self.params,
+            self.residual_norm,
+            self.solver_info,
+            self.state,
+            self.basis_params,
+            self.quad_params,
+            self.u_interior,
+            self.contrib_params,
+            self.contrib_states,
+            self.vertices,
+        )
+        return children, _StaticRef(self.space, self.physics)
+
+    @classmethod
+    def tree_unflatten(cls, aux_data: _StaticRef, children: Sequence[Any]) -> Solution:
+        (
+            u_flat,
+            params,
+            residual_norm,
+            solver_info,
+            state,
+            basis_params,
+            quad_params,
+            u_interior,
+            contrib_params,
+            contrib_states,
+            vertices,
+        ) = children
+        return cls(
+            u_flat=u_flat,
+            space=aux_data.space,
+            physics=aux_data.physics,
+            params=params,
+            residual_norm=residual_norm,
+            solver_info=solver_info,
+            state=state,
+            basis_params=basis_params,
+            quad_params=quad_params,
+            u_interior=u_interior,
+            contrib_params=contrib_params,
+            contrib_states=contrib_states,
+            vertices=vertices,
+        )
 
     @property
     def u(self) -> jax.Array:
@@ -197,59 +363,108 @@ class Solution:
         """Names of all derived quantities registered on ``self.physics``."""
         return tuple(self.physics.derived_quantities().keys())
 
+    def _effective_vertices(self) -> jax.Array:
+        if self.vertices is None:
+            return self.space.vertices
+        return jnp.asarray(self.vertices, dtype=jnp.float64)
+
     def _active_geometry(self):
-        geom, _, _, _ = self.space.evaluate_geometry(quad_params=self.quad_params)
+        geom, _, _, _ = self.space.evaluate_geometry(
+            quad_params=self.quad_params, vertices=self.vertices
+        )
         return geom
 
-    def _quadrature_primary_fields(self) -> tuple[jax.Array, jax.Array]:
-        geom, q_pts, _, _ = self.space.evaluate_geometry(quad_params=self.quad_params)
-        if not self.space.is_petrov_galerkin:
-            u_e = self.u[self.space.cells]  # (E, N, U)
-            u_q = (
-                jnp.einsum("qn,enu->equ", geom.phi, u_e)
-                if geom.phi.ndim == 2
-                else jnp.einsum("eqn,enu->equ", geom.phi, u_e)
+    def _quadrature_primary_fields_batches(
+        self,
+    ) -> tuple[tuple[jax.Array, jax.Array, Any], ...]:
+        """Return per-batch ``(u_q_b, grad_u_q_b, geom_b)`` across all ``space.batches``."""
+        batches = self.space.batches
+        n_batches = len(batches)
+        is_mixed = self.space.is_mixed
+        u_nodal = self.u
+        out: list[tuple[jax.Array, jax.Array, Any]] = []
+
+        for b_idx, batch in enumerate(batches):
+            qp_b = _resolve_batch_pytree(
+                self.quad_params, batch, b_idx, n_batches, is_mixed=is_mixed
             )
-            grad_u_q = jnp.einsum("eqnd,enu->equd", geom.dphi_dx, u_e)
-            return u_q, grad_u_q
-
-        phi_tr, dphi_dx_tr = self.space.evaluate_trial_basis(
-            basis_params=self.basis_params,
-            u_flat=self.u_flat,
-            geom=geom,
-            quad_points=q_pts,
-        )
-        if self.space.has_condensed_interior:
-            u_e_nodal = self.space.extract_nodal_element_dofs(self.u_flat)
-            if self.u_interior is not None:
-                u_e_full = jnp.concatenate([u_e_nodal, self.u_interior], axis=1)
-            else:
-                zeros_b = jnp.zeros(
-                    (
-                        self.space.n_elements,
-                        self.space.n_interior_bubbles,
-                        self.space.n_components,
-                    ),
-                    dtype=jnp.float64,
+            geom, q_pts, _, _ = self.space.evaluate_batch_geometry(
+                batch, vertices=self.vertices, quad_params=qp_b
+            )
+            if not self.space.is_petrov_galerkin:
+                u_e = u_nodal[batch.cells]
+                u_q = (
+                    jnp.einsum("qn,enu->equ", geom.phi, u_e)
+                    if geom.phi.ndim == 2
+                    else jnp.einsum("eqn,enu->equ", geom.phi, u_e)
                 )
-                u_e_full = jnp.concatenate([u_e_nodal, zeros_b], axis=1)
-        else:
-            u_e_full = self.space.extract_element_dofs(self.u_flat)
+                grad_u_q = jnp.einsum("eqnd,enu->equd", geom.dphi_dx, u_e)
+                out.append((u_q, grad_u_q, geom))
+                continue
 
-        u_q = (
-            jnp.einsum("qn,enu->equ", phi_tr, u_e_full)
-            if phi_tr.ndim == 2
-            else jnp.einsum("eqn,enu->equ", phi_tr, u_e_full)
-        )
-        grad_u_q = jnp.einsum("eqnd,enu->equd", dphi_dx_tr, u_e_full)
+            bp_b = _resolve_batch_pytree(
+                self.basis_params, batch, b_idx, n_batches, is_mixed=is_mixed
+            )
+            phi_tr, dphi_dx_tr = self.space.evaluate_batch_trial_basis(
+                batch,
+                basis_params=bp_b,
+                u_flat=self.u_flat,
+                geom=geom,
+                quad_points=q_pts,
+            )
+            if batch.has_condensed_interior:
+                u_e_nodal = self.space.extract_batch_nodal_dofs(batch, self.u_flat)
+                u_int_b = _resolve_batch_pytree(
+                    self.u_interior, batch, b_idx, n_batches, is_mixed=is_mixed
+                )
+                if u_int_b is not None:
+                    u_e_full = jnp.concatenate([u_e_nodal, u_int_b], axis=1)
+                else:
+                    zeros_b = jnp.zeros(
+                        (
+                            batch.n_elements,
+                            batch.n_interior_bubbles,
+                            self.space.n_components,
+                        ),
+                        dtype=jnp.float64,
+                    )
+                    u_e_full = jnp.concatenate([u_e_nodal, zeros_b], axis=1)
+            else:
+                u_e_full = self.space.extract_batch_dofs(batch, self.u_flat)
+
+            u_q = (
+                jnp.einsum("qn,enu->equ", phi_tr, u_e_full)
+                if phi_tr.ndim == 2
+                else jnp.einsum("eqn,enu->equ", phi_tr, u_e_full)
+            )
+            grad_u_q = jnp.einsum("eqnd,enu->equd", dphi_dx_tr, u_e_full)
+            out.append((u_q, grad_u_q, geom))
+
+        return tuple(out)
+
+    def _quadrature_primary_fields(self) -> tuple[jax.Array, jax.Array]:
+        """Single-shape convenience returning ``(u_q, grad_u_q)`` for batch 0."""
+        _ = self.space._single_batch("_quadrature_primary_fields")
+        u_q, grad_u_q, _ = self._quadrature_primary_fields_batches()[0]
         return u_q, grad_u_q
 
-    def _eval_element_kernel_derived(self, name: str) -> jax.Array:
+    def _eval_batch_element_kernel_derived(
+        self,
+        name: str,
+        batch: ElementBatch,
+        b_idx: int,
+        geom: Any,
+        u_q: jax.Array,
+        grad_u_q: jax.Array,
+    ) -> jax.Array:
         specs = self.physics.derived_quantities()
-        geom = self._active_geometry()
-        n_elem, n_quad = geom.JxW.shape
+        n_batches = len(self.space.batches)
+        is_mixed = self.space.is_mixed
+        st_b = _resolve_batch_state(self.state, b_idx, n_batches, is_mixed=is_mixed)
+        n_quad = int(geom.JxW.shape[1])
         has_elem_eval = (
-            type(self.physics).evaluate_element_derived is not PhysicsModel.evaluate_element_derived
+            type(self.physics).evaluate_element_derived
+            is not PhysicsModel.evaluate_element_derived
         )
         if not has_elem_eval:
             if name not in specs:
@@ -257,18 +472,252 @@ class Solution:
                     f"Unknown derived quantity {name!r} for {type(self.physics).__name__}. "
                     f"Available: {tuple(specs.keys())}."
                 )
-            u_q, grad_u_q = self._quadrature_primary_fields()
-            return specs[name].evaluate(u_q, grad_u_q, geom.x_q, self.params, self.state)
+            return specs[name].evaluate(u_q, grad_u_q, geom.x_q, self.params, st_b)
 
         if specs and name not in specs:
             raise KeyError(
                 f"Unknown derived quantity {name!r} for {type(self.physics).__name__}. "
                 f"Available: {tuple(specs.keys())}."
             )
-        u_e = self.u[self.space.cells]
-        x_e = self.space.cell_coords
+        verts_eff = self._effective_vertices()
+        u_e = self.u[batch.cells]
+        x_e = verts_eff[batch.cells]
         return _call_evaluate_element_derived(
-            self.physics, name, u_e, x_e, self.params, self.state, int(n_quad)
+            self.physics, name, u_e, x_e, self.params, st_b, n_quad
+        )
+
+    def _compute_derived_from_batches(
+        self,
+        name: str,
+        batch_fields: tuple[tuple[jax.Array, jax.Array, Any], ...],
+        *,
+        region: str | int | None = None,
+        fill_value: float = 0.0,
+    ) -> FieldOutput:
+        batches = self.space.batches
+        n_batches = len(batches)
+        is_mixed = self.space.is_mixed
+        verts_eff = self._effective_vertices()
+
+        if self.physics.uses_element_kernel:
+            b_vals_full = [
+                self._eval_batch_element_kernel_derived(name, batch, b_idx, geom, u_q, grad_u_q)
+                for b_idx, (batch, (u_q, grad_u_q, geom)) in enumerate(zip(batches, batch_fields))
+            ]
+            if region is not None:
+                reg_blocks = self.space.mesh.block_cells_in_region(region)
+                b_vals_r: list[jax.Array] = []
+                b_coords_r: list[jax.Array] = []
+                b_jxw_r: list[jax.Array] = []
+                for idx_np, vals_b, (_, _, geom) in zip(reg_blocks, b_vals_full, batch_fields):
+                    idx_j = jnp.asarray(idx_np, dtype=jnp.int32)
+                    b_vals_r.append(vals_b[idx_j])
+                    b_coords_r.append(geom.x_q[idx_j])
+                    b_jxw_r.append(geom.JxW[idx_j])
+                return FieldOutput(
+                    name=name,
+                    space=self.space,
+                    block_values=b_vals_r,
+                    block_coords=b_coords_r,
+                    block_JxW=b_jxw_r,
+                    block_element_indices=reg_blocks,
+                )
+            return FieldOutput(
+                name=name,
+                space=self.space,
+                block_values=b_vals_full,
+                block_coords=[g.x_q for _, _, g in batch_fields],
+                block_JxW=[g.JxW for _, _, g in batch_fields],
+            )
+
+        if isinstance(self.physics, RegionPhysics):
+            p_map = self.physics._unpack_block_params(self.params)
+            if region is not None:
+                block = self.physics.resolve_block(region)
+                b_specs = block.physics.derived_quantities()
+                if name not in b_specs:
+                    raise KeyError(
+                        f"Unknown derived quantity {name!r} for region {region!r} "
+                        f"({type(block.physics).__name__}). Available: {tuple(b_specs.keys())}."
+                    )
+                slice_map = {
+                    b_idx: (loc_np, loc_jax) for b_idx, loc_np, loc_jax in block.batch_slices
+                }
+                raw_vals: list[jax.Array | None] = [None] * n_batches
+                b_coords_r = []
+                b_jxw_r = []
+                b_elem_idx: list[np.ndarray] = []
+                val_shape: tuple[int, ...] | None = None
+                val_dtype = jnp.float64
+                use_ek = block.physics.uses_element_kernel and (
+                    type(block.physics).evaluate_element_derived
+                    is not PhysicsModel.evaluate_element_derived
+                )
+                for b_idx, (batch, (u_q, grad_u_q, geom)) in enumerate(zip(batches, batch_fields)):
+                    if b_idx not in slice_map or slice_map[b_idx][0].size == 0:
+                        empty_np = np.empty((0,), dtype=np.int32)
+                        empty_j = jnp.asarray(empty_np, dtype=jnp.int32)
+                        b_elem_idx.append(empty_np)
+                        b_coords_r.append(geom.x_q[empty_j])
+                        b_jxw_r.append(geom.JxW[empty_j])
+                        continue
+                    loc_np, loc_jax = slice_map[b_idx]
+                    n_quad = int(geom.JxW.shape[1])
+                    st_rb = self.physics._unpack_batch_block_state(
+                        self.state, self.space, b_idx, block, int(loc_np.shape[0]), n_quad
+                    )
+                    if use_ek:
+                        u_eb = self.u[batch.cells[loc_jax]]
+                        vals_b = _call_evaluate_element_derived(
+                            block.physics,
+                            name,
+                            u_eb,
+                            verts_eff[batch.cells[loc_jax]],
+                            p_map[block.key],
+                            st_rb,
+                            n_quad,
+                        )
+                    else:
+                        vals_b = b_specs[name].evaluate(
+                            u_q[loc_jax],
+                            grad_u_q[loc_jax],
+                            geom.x_q[loc_jax],
+                            p_map[block.key],
+                            st_rb,
+                        )
+                    raw_vals[b_idx] = vals_b
+                    val_shape = tuple(int(s) for s in vals_b.shape[2:])
+                    val_dtype = vals_b.dtype
+                    b_elem_idx.append(loc_np)
+                    b_coords_r.append(geom.x_q[loc_jax])
+                    b_jxw_r.append(geom.JxW[loc_jax])
+
+                assert val_shape is not None
+                b_vals_r = [
+                    jnp.zeros((0, int(batch_fields[i][2].JxW.shape[1])) + val_shape, dtype=val_dtype)
+                    if v is None
+                    else v
+                    for i, v in enumerate(raw_vals)
+                ]
+                return FieldOutput(
+                    name=name,
+                    space=self.space,
+                    block_values=b_vals_r,
+                    block_coords=b_coords_r,
+                    block_JxW=b_jxw_r,
+                    block_element_indices=b_elem_idx,
+                )
+
+            per_batch_entries: list[list[tuple[jax.Array, jax.Array]]] = [
+                [] for _ in range(n_batches)
+            ]
+            val_shape = None
+            val_dtype = jnp.float64
+            for b_idx, (batch, (u_q, grad_u_q, geom)) in enumerate(zip(batches, batch_fields)):
+                n_quad = int(geom.JxW.shape[1])
+                for rb, loc_np, loc_jax in self.physics.blocks_for_batch(b_idx):
+                    rb_specs = rb.physics.derived_quantities()
+                    if name not in rb_specs:
+                        continue
+                    st_rb = self.physics._unpack_batch_block_state(
+                        self.state, self.space, b_idx, rb, int(loc_np.shape[0]), n_quad
+                    )
+                    if rb.physics.uses_element_kernel and (
+                        type(rb.physics).evaluate_element_derived
+                        is not PhysicsModel.evaluate_element_derived
+                    ):
+                        vals_rb = _call_evaluate_element_derived(
+                            rb.physics,
+                            name,
+                            self.u[batch.cells[loc_jax]],
+                            verts_eff[batch.cells[loc_jax]],
+                            p_map[rb.key],
+                            st_rb,
+                            n_quad,
+                        )
+                    else:
+                        vals_rb = rb_specs[name].evaluate(
+                            u_q[loc_jax],
+                            grad_u_q[loc_jax],
+                            geom.x_q[loc_jax],
+                            p_map[rb.key],
+                            st_rb,
+                        )
+                    b_val_shape = tuple(int(s) for s in vals_rb.shape[2:])
+                    if val_shape is None:
+                        val_shape = b_val_shape
+                        val_dtype = vals_rb.dtype
+                    elif b_val_shape != val_shape:
+                        raise ValueError(
+                            f"Derived quantity {name!r} has inconsistent value shapes across regions: "
+                            f"{val_shape} vs {b_val_shape} (region {rb.key!r})."
+                        )
+                    per_batch_entries[b_idx].append((loc_jax, vals_rb))
+
+            if val_shape is None:
+                raise KeyError(
+                    f"Unknown derived quantity {name!r} for RegionPhysics. "
+                    f"Available by region: {self.physics.available_derived_by_region()}."
+                )
+
+            b_vals_out: list[jax.Array] = []
+            for b_idx, (batch, (_, _, geom)) in enumerate(zip(batches, batch_fields)):
+                n_quad = int(geom.JxW.shape[1])
+                out_b = jnp.full(
+                    (batch.n_elements, n_quad) + val_shape, fill_value, dtype=val_dtype
+                )
+                for loc_jax, vals_rb in per_batch_entries[b_idx]:
+                    out_b = out_b.at[loc_jax].set(vals_rb)
+                b_vals_out.append(out_b)
+            return FieldOutput(
+                name=name,
+                space=self.space,
+                block_values=b_vals_out,
+                block_coords=[g.x_q for _, _, g in batch_fields],
+                block_JxW=[g.JxW for _, _, g in batch_fields],
+            )
+
+        specs = self.physics.derived_quantities()
+        if name not in specs:
+            raise KeyError(
+                f"Unknown derived quantity {name!r} for {type(self.physics).__name__}. "
+                f"Available: {tuple(specs.keys())}."
+            )
+        spec = specs[name]
+        b_vals_std = [
+            spec.evaluate(
+                u_q,
+                grad_u_q,
+                geom.x_q,
+                self.params,
+                _resolve_batch_state(self.state, b_idx, n_batches, is_mixed=is_mixed),
+            )
+            for b_idx, (u_q, grad_u_q, geom) in enumerate(batch_fields)
+        ]
+        if region is not None:
+            reg_blocks = self.space.mesh.block_cells_in_region(region)
+            b_vals_r = []
+            b_coords_r = []
+            b_jxw_r = []
+            for idx_np, vals_b, (_, _, geom) in zip(reg_blocks, b_vals_std, batch_fields):
+                idx_j = jnp.asarray(idx_np, dtype=jnp.int32)
+                b_vals_r.append(vals_b[idx_j])
+                b_coords_r.append(geom.x_q[idx_j])
+                b_jxw_r.append(geom.JxW[idx_j])
+            return FieldOutput(
+                name=name,
+                space=self.space,
+                block_values=b_vals_r,
+                block_coords=b_coords_r,
+                block_JxW=b_jxw_r,
+                block_element_indices=reg_blocks,
+            )
+        return FieldOutput(
+            name=name,
+            space=self.space,
+            block_values=b_vals_std,
+            block_coords=[g.x_q for _, _, g in batch_fields],
+            block_JxW=[g.JxW for _, _, g in batch_fields],
         )
 
     def compute_derived(
@@ -279,196 +728,88 @@ class Solution:
         fill_value: float = 0.0,
     ) -> FieldOutput:
         """Evaluate derived quantity ``name`` at quadrature points and return a :class:`FieldOutput`."""
-        geom = self.space.geometry
-
-        if self.physics.uses_element_kernel:
-            vals = self._eval_element_kernel_derived(name)
-            if region is not None:
-                idx_np = self.space.mesh.cells_in_region(region)
-                idx_jax = jnp.asarray(idx_np, dtype=jnp.int32)
-                return FieldOutput(
-                    name=name,
-                    quadrature_values=vals[idx_jax],
-                    quadrature_coords=geom.x_q[idx_jax],
-                    JxW=geom.JxW[idx_jax],
-                    space=self.space,
-                    element_indices=idx_np,
-                )
-            return FieldOutput(
-                name=name,
-                quadrature_values=vals,
-                quadrature_coords=geom.x_q,
-                JxW=geom.JxW,
-                space=self.space,
-            )
-
-        u_q, grad_u_q = self._quadrature_primary_fields()
-
-        if isinstance(self.physics, RegionPhysics):
-            if region is not None:
-                block = self.physics.resolve_block(region)
-                b_specs = block.physics.derived_quantities()
-                if name not in b_specs:
-                    raise KeyError(
-                        f"Unknown derived quantity {name!r} for region {region!r} "
-                        f"({type(block.physics).__name__}). Available: {tuple(b_specs.keys())}."
-                    )
-                p_map = self.physics._unpack_block_params(self.params)
-                s_map = self.physics._unpack_block_state(self.state, geom.x_q.shape[1])
-                idx = block.elem_idx_jax
-                if block.physics.uses_element_kernel and (
-                    type(block.physics).evaluate_element_derived
-                    is not PhysicsModel.evaluate_element_derived
-                ):
-                    u_eb = self.u[self.space.cells[idx]]
-                    vals_b = _call_evaluate_element_derived(
-                        block.physics,
-                        name,
-                        u_eb,
-                        self.space.cell_coords[idx],
-                        p_map[block.key],
-                        s_map[block.key],
-                        int(geom.JxW.shape[1]),
-                    )
-                else:
-                    vals_b = b_specs[name].evaluate(
-                        u_q[idx], grad_u_q[idx], geom.x_q[idx], p_map[block.key], s_map[block.key]
-                    )
-                return FieldOutput(
-                    name=name,
-                    quadrature_values=vals_b,
-                    quadrature_coords=geom.x_q[idx],
-                    JxW=geom.JxW[idx],
-                    space=self.space,
-                    element_indices=block.elem_idx_np,
-                )
-
-            vals = self.physics.evaluate_derived_global(
-                name,
-                u_q,
-                grad_u_q,
-                geom.x_q,
-                self.state,
-                self.params,
-                fill_value=fill_value,
-            )
-            return FieldOutput(
-                name=name,
-                quadrature_values=vals,
-                quadrature_coords=geom.x_q,
-                JxW=geom.JxW,
-                space=self.space,
-            )
-
-        specs = self.physics.derived_quantities()
-        if name not in specs:
-            raise KeyError(
-                f"Unknown derived quantity {name!r} for {type(self.physics).__name__}. "
-                f"Available: {tuple(specs.keys())}."
-            )
-        vals = specs[name].evaluate(u_q, grad_u_q, geom.x_q, self.params, self.state)
-        if region is not None:
-            idx_np = self.space.mesh.cells_in_region(region)
-            idx_jax = jnp.asarray(idx_np, dtype=jnp.int32)
-            return FieldOutput(
-                name=name,
-                quadrature_values=vals[idx_jax],
-                quadrature_coords=geom.x_q[idx_jax],
-                JxW=geom.JxW[idx_jax],
-                space=self.space,
-                element_indices=idx_np,
-            )
-        return FieldOutput(
-            name=name,
-            quadrature_values=vals,
-            quadrature_coords=geom.x_q,
-            JxW=geom.JxW,
-            space=self.space,
+        batch_fields = self._quadrature_primary_fields_batches()
+        return self._compute_derived_from_batches(
+            name, batch_fields, region=region, fill_value=fill_value
         )
 
     def compute_all_derived(self) -> dict[str, FieldOutput]:
         """Evaluate every derived quantity registered on ``self.physics``."""
         specs = self.physics.derived_quantities()
-        if self.physics.uses_element_kernel:
-            return {name: self.compute_derived(name) for name in specs}
-
-        u_q, grad_u_q = self._quadrature_primary_fields()
-        geom = self._active_geometry()
+        batch_fields = self._quadrature_primary_fields_batches()
         return {
-            name: FieldOutput(
-                name=name,
-                quadrature_values=spec.evaluate(
-                    u_q, grad_u_q, geom.x_q, self.params, self.state
-                ),
-                quadrature_coords=geom.x_q,
-                JxW=geom.JxW,
-                space=self.space,
-            )
-            for name, spec in specs.items()
+            name: self._compute_derived_from_batches(name, batch_fields)
+            for name in specs
         }
 
     def l2_error(self, exact_fn: Callable[[jax.Array], Any]) -> float:
         """Compute exact quadrature $L^2(\\Omega)$ error of primary field against ``exact_fn(x)``."""
-        u_q, _ = self._quadrature_primary_fields()
-        geom = self._active_geometry()
-        n_elem, n_quad, dim = geom.x_q.shape
+        batch_fields = self._quadrature_primary_fields_batches()
         u_comp = self.space.n_components
+        total_sq = jnp.asarray(0.0, dtype=jnp.float64)
 
-        x_flat = geom.x_q.reshape(n_elem * n_quad, dim)
-        exact = jnp.asarray(exact_fn(x_flat), dtype=jnp.float64)
-        if u_comp == 1:
-            if exact.shape == (n_elem * n_quad,):
-                exact = exact.reshape(n_elem, n_quad, 1)
-            elif exact.shape == (n_elem * n_quad, 1):
-                exact = exact.reshape(n_elem, n_quad, 1)
+        for u_q, _, geom in batch_fields:
+            n_elem, n_quad, dim = geom.x_q.shape
+            x_flat = geom.x_q.reshape(n_elem * n_quad, dim)
+            exact = jnp.asarray(exact_fn(x_flat), dtype=jnp.float64)
+            if u_comp == 1:
+                if exact.shape == (n_elem * n_quad,):
+                    exact = exact.reshape(n_elem, n_quad, 1)
+                elif exact.shape == (n_elem * n_quad, 1):
+                    exact = exact.reshape(n_elem, n_quad, 1)
+                else:
+                    raise ValueError(
+                        f"Scalar exact_fn must return ({n_elem * n_quad},) or "
+                        f"({n_elem * n_quad}, 1), got {exact.shape}."
+                    )
             else:
-                raise ValueError(
-                    f"Scalar exact_fn must return ({n_elem * n_quad},) or "
-                    f"({n_elem * n_quad}, 1), got {exact.shape}."
-                )
-        else:
-            if exact.shape != (n_elem * n_quad, u_comp):
-                raise ValueError(
-                    f"Vector exact_fn must return ({n_elem * n_quad}, {u_comp}), got {exact.shape}."
-                )
-            exact = exact.reshape(n_elem, n_quad, u_comp)
+                if exact.shape != (n_elem * n_quad, u_comp):
+                    raise ValueError(
+                        f"Vector exact_fn must return ({n_elem * n_quad}, {u_comp}), got {exact.shape}."
+                    )
+                exact = exact.reshape(n_elem, n_quad, u_comp)
 
-        diff = u_q - exact
-        sq = jnp.sum(diff * diff, axis=-1)
-        return float(jnp.sqrt(jnp.sum(sq * geom.JxW)))
+            diff = u_q - exact
+            sq = jnp.sum(diff * diff, axis=-1)
+            total_sq = total_sq + jnp.sum(sq * geom.JxW)
+
+        return float(jnp.sqrt(total_sq))
 
     def h1_seminorm_error(self, exact_grad_fn: Callable[[jax.Array], Any]) -> float:
         """Compute exact quadrature $H^1(\\Omega)$ seminorm error ``||grad(u_h - u)||_{L2}``."""
-        _, grad_u_q = self._quadrature_primary_fields()
-        geom = self._active_geometry()
-        n_elem, n_quad, dim = geom.x_q.shape
+        batch_fields = self._quadrature_primary_fields_batches()
         u_comp = self.space.n_components
+        total_sq = jnp.asarray(0.0, dtype=jnp.float64)
 
-        x_flat = geom.x_q.reshape(n_elem * n_quad, dim)
-        exact_g = jnp.asarray(exact_grad_fn(x_flat), dtype=jnp.float64)
-        if u_comp == 1:
-            if exact_g.shape == (n_elem * n_quad, dim):
-                exact_g = exact_g.reshape(n_elem, n_quad, 1, dim)
-            elif exact_g.shape == (n_elem * n_quad, 1, dim):
-                exact_g = exact_g.reshape(n_elem, n_quad, 1, dim)
-            elif dim == 1 and exact_g.shape == (n_elem * n_quad,):
-                exact_g = exact_g.reshape(n_elem, n_quad, 1, 1)
+        for _, grad_u_q, geom in batch_fields:
+            n_elem, n_quad, dim = geom.x_q.shape
+            x_flat = geom.x_q.reshape(n_elem * n_quad, dim)
+            exact_g = jnp.asarray(exact_grad_fn(x_flat), dtype=jnp.float64)
+            if u_comp == 1:
+                if exact_g.shape == (n_elem * n_quad, dim):
+                    exact_g = exact_g.reshape(n_elem, n_quad, 1, dim)
+                elif exact_g.shape == (n_elem * n_quad, 1, dim):
+                    exact_g = exact_g.reshape(n_elem, n_quad, 1, dim)
+                elif dim == 1 and exact_g.shape == (n_elem * n_quad,):
+                    exact_g = exact_g.reshape(n_elem, n_quad, 1, 1)
+                else:
+                    raise ValueError(
+                        f"Scalar exact_grad_fn must return ({n_elem * n_quad}, {dim}) or "
+                        f"({n_elem * n_quad}, 1, {dim}), got {exact_g.shape}."
+                    )
             else:
-                raise ValueError(
-                    f"Scalar exact_grad_fn must return ({n_elem * n_quad}, {dim}) or "
-                    f"({n_elem * n_quad}, 1, {dim}), got {exact_g.shape}."
-                )
-        else:
-            if exact_g.shape != (n_elem * n_quad, u_comp, dim):
-                raise ValueError(
-                    f"Vector exact_grad_fn must return ({n_elem * n_quad}, {u_comp}, {dim}), "
-                    f"got {exact_g.shape}."
-                )
-            exact_g = exact_g.reshape(n_elem, n_quad, u_comp, dim)
+                if exact_g.shape != (n_elem * n_quad, u_comp, dim):
+                    raise ValueError(
+                        f"Vector exact_grad_fn must return ({n_elem * n_quad}, {u_comp}, {dim}), "
+                        f"got {exact_g.shape}."
+                    )
+                exact_g = exact_g.reshape(n_elem, n_quad, u_comp, dim)
 
-        diff = grad_u_q - exact_g
-        sq = jnp.sum(diff * diff, axis=(-2, -1))
-        return float(jnp.sqrt(jnp.sum(sq * geom.JxW)))
+            diff = grad_u_q - exact_g
+            sq = jnp.sum(diff * diff, axis=(-2, -1))
+            total_sq = total_sq + jnp.sum(sq * geom.JxW)
+
+        return float(jnp.sqrt(total_sq))
 
     def export_vtu(
         self,
@@ -479,7 +820,17 @@ class Solution:
         split_interfaces: bool = False,
     ) -> None:
         """Export primary field and selected derived quantities to a VTU file (optional ``meshio``)."""
-        mesh = self.space.mesh
+        base_mesh = self.space.mesh
+        if self.vertices is not None:
+            mesh = Mesh.from_blocks(
+                np.asarray(self.vertices, dtype=np.float64),
+                base_mesh.cell_blocks,
+                region_names=base_mesh.region_names,
+                facet_blocks=base_mesh.facet_blocks,
+                boundary_names=base_mesh.boundary_names,
+            )
+        else:
+            mesh = base_mesh
         u_np = np.asarray(self.u, dtype=np.float64)
 
         if split_interfaces and mesh.cell_tags is not None:
@@ -490,19 +841,33 @@ class Solution:
                 for rname, rtag in mesh.region_names.items():
                     tag_to_name.setdefault(int(rtag), str(rname))
 
-            cells_orig = np.asarray(mesh.cells, dtype=np.int32)
             verts_orig = np.asarray(mesh.vertices, dtype=np.float64)
-            cells_split = np.empty_like(cells_orig)
-
             region_slices: list[tuple[str | int, np.ndarray, int, int]] = []
             vert_blocks: list[np.ndarray] = []
             u_blocks: list[np.ndarray] = []
+            split_cell_arrays = [
+                np.empty_like(np.asarray(cb.cells, dtype=np.int32))
+                for cb in mesh.cell_blocks
+            ]
+            offsets = mesh.block_offsets
             offset = 0
+
             for t_int in uniq_tags:
-                idx_np = np.flatnonzero(tags_arr == t_int).astype(np.int32)
-                uniq_v, inv = np.unique(cells_orig[idx_np].ravel(), return_inverse=True)
+                per_block_idx = []
+                node_parts = []
+                for b_idx, cb in enumerate(mesh.cell_blocks):
+                    b_tags = tags_arr[offsets[b_idx] : offsets[b_idx + 1]]
+                    loc = np.flatnonzero(b_tags == t_int).astype(np.int32)
+                    per_block_idx.append(loc)
+                    if loc.size > 0:
+                        node_parts.append(cb.cells[loc].ravel())
+                uniq_v = np.unique(np.concatenate(node_parts)) if node_parts else np.empty((0,), dtype=np.int32)
                 n_v = int(uniq_v.shape[0])
-                cells_split[idx_np] = inv.reshape(idx_np.shape[0], cells_orig.shape[1]) + offset
+                for b_idx, (cb, loc) in enumerate(zip(mesh.cell_blocks, per_block_idx)):
+                    if loc.size == 0:
+                        continue
+                    remapped = np.searchsorted(uniq_v, cb.cells[loc]).astype(np.int32) + offset
+                    split_cell_arrays[b_idx][loc] = remapped
                 vert_blocks.append(verts_orig[uniq_v])
                 u_blocks.append(u_np[uniq_v])
                 label: str | int = tag_to_name.get(t_int, t_int)
@@ -511,11 +876,18 @@ class Solution:
 
             verts_split = np.concatenate(vert_blocks, axis=0)
             u_split = np.concatenate(u_blocks, axis=0)
-            split_mesh = Mesh(
-                vertices=verts_split,
-                cells=cells_split,
-                cell_type=mesh.cell_type,
-                cell_tags=mesh.cell_tags,
+            split_blocks = tuple(
+                CellBlock(
+                    cell_type=cb.cell_type,
+                    degree=cb.degree,
+                    cells=split_cell_arrays[b_idx],
+                    cell_tags=cb.cell_tags,
+                )
+                for b_idx, cb in enumerate(mesh.cell_blocks)
+            )
+            split_mesh = Mesh.from_blocks(
+                verts_split,
+                split_blocks,
                 region_names=mesh.region_names,
             )
 
@@ -570,6 +942,159 @@ class Solution:
             mesh,
             point_data=point_data,
             cell_data=cell_data or None,
+        )
+
+
+@jax.tree_util.register_pytree_node_class
+class LoadStepSolutions(ABCSequence[Solution]):
+    """Registered JAX PyTree container for sequential load-step :class:`Solution` results.
+
+    Implements :class:`collections.abc.Sequence` of :class:`Solution` so indexing
+    (``sols[i]``, ``sols[-1]``, ``sols[a:b]``), ``len(sols)``, and iteration work
+    seamlessly while storing step-varying arrays stacked along leading axis ``0``
+    and shared inputs unstacked.
+    """
+
+    def __init__(
+        self,
+        *,
+        u_flats: jax.Array,
+        space: FunctionSpace,
+        physics: PhysicsModel,
+        params: Any,
+        residual_norms: jax.Array,
+        solver_info: Any,
+        states: Any = None,
+        basis_params: Any = None,
+        quad_params: Any = None,
+        u_interiors: Any = None,
+        contrib_params: tuple[Any, ...] = (),
+        contrib_states: tuple[Any, ...] = (),
+        vertices: jax.Array | None = None,
+        n_steps: int | None = None,
+    ) -> None:
+        self.u_flats = u_flats
+        self.space = space
+        self.physics = physics
+        self.params = params
+        self.residual_norms = residual_norms
+        self.solver_info = solver_info
+        self.states = states
+        self.basis_params = basis_params
+        self.quad_params = quad_params
+        self.u_interiors = u_interiors
+        self.contrib_params = contrib_params
+        self.contrib_states = contrib_states
+        self.vertices = vertices
+        self._n_steps = int(u_flats.shape[0]) if n_steps is None else int(n_steps)
+
+    def tree_flatten(self) -> tuple[tuple[Any, ...], tuple[_StaticRef, int]]:
+        children = (
+            self.u_flats,
+            self.residual_norms,
+            self.solver_info,
+            self.states,
+            self.u_interiors,
+            self.contrib_states,
+            self.params,
+            self.basis_params,
+            self.quad_params,
+            self.contrib_params,
+            self.vertices,
+        )
+        return children, (_StaticRef(self.space, self.physics), self._n_steps)
+
+    @classmethod
+    def tree_unflatten(
+        cls, aux_data: tuple[_StaticRef, int], children: Sequence[Any]
+    ) -> LoadStepSolutions:
+        static_ref, n_steps = aux_data
+        (
+            u_flats,
+            residual_norms,
+            solver_info,
+            states,
+            u_interiors,
+            contrib_states,
+            params,
+            basis_params,
+            quad_params,
+            contrib_params,
+            vertices,
+        ) = children
+        return cls(
+            u_flats=u_flats,
+            space=static_ref.space,
+            physics=static_ref.physics,
+            params=params,
+            residual_norms=residual_norms,
+            solver_info=solver_info,
+            states=states,
+            basis_params=basis_params,
+            quad_params=quad_params,
+            u_interiors=u_interiors,
+            contrib_params=contrib_params,
+            contrib_states=contrib_states,
+            vertices=vertices,
+            n_steps=n_steps,
+        )
+
+    @property
+    def u(self) -> jax.Array:
+        """Stacked primary nodal fields of shape ``(n_steps, V, U)``."""
+        if self._n_steps == 0:
+            return jnp.zeros(
+                (0, self.space.n_nodes, self.space.n_components), dtype=jnp.float64
+            )
+        return jax.vmap(self.space.primary_nodal_values)(self.u_flats)
+
+    def __len__(self) -> int:
+        return self._n_steps
+
+    @overload
+    def __getitem__(self, index: int) -> Solution: ...
+
+    @overload
+    def __getitem__(self, index: slice) -> list[Solution]: ...
+
+    def __getitem__(self, index: int | slice) -> Solution | list[Solution]:
+        if isinstance(index, slice):
+            return [self[i] for i in range(*index.indices(self._n_steps))]
+        if not isinstance(index, (int, np.integer)):
+            raise TypeError(
+                f"LoadStepSolutions indices must be integers or slices, not {type(index).__name__}"
+            )
+        idx = int(index)
+        if idx < 0:
+            idx += self._n_steps
+        if idx < 0 or idx >= self._n_steps:
+            raise IndexError(
+                f"LoadStepSolutions index {index} out of range for {self._n_steps} steps."
+            )
+        return Solution(
+            u_flat=self.u_flats[idx],
+            space=self.space,
+            physics=self.physics,
+            params=self.params,
+            residual_norm=self.residual_norms[idx],
+            solver_info=_slice_pytree(self.solver_info, idx),
+            state=_slice_pytree(self.states, idx),
+            basis_params=self.basis_params,
+            quad_params=self.quad_params,
+            u_interior=_slice_pytree(self.u_interiors, idx),
+            contrib_params=self.contrib_params,
+            contrib_states=_slice_pytree(self.contrib_states, idx),
+            vertices=self.vertices,
+        )
+
+    def __iter__(self) -> Iterator[Solution]:
+        for i in range(self._n_steps):
+            yield self[i]
+
+    def __repr__(self) -> str:
+        return (
+            f"LoadStepSolutions(n_steps={self._n_steps}, "
+            f"u_flats_shape={tuple(int(s) for s in self.u_flats.shape)})"
         )
 
 
@@ -637,6 +1162,27 @@ def _solve_csr_with_prec(
     raise ValueError(f"Unsupported iterative method: {method!r}")
 
 
+def _zero_reduced_linear_info() -> LinearSolveInfo:
+    return LinearSolveInfo(
+        iterations=jnp.asarray(0, dtype=jnp.int32),
+        residual_norm=jnp.asarray(0.0, dtype=jnp.float64),
+        relative_residual=jnp.asarray(0.0, dtype=jnp.float64),
+        converged=jnp.asarray(True, dtype=jnp.bool_),
+        method="direct",
+        preconditioner="none",
+    )
+
+
+def _zero_reduced_nonlinear_info() -> NonlinearSolveInfo:
+    return NonlinearSolveInfo(
+        iterations=jnp.asarray(0, dtype=jnp.int32),
+        residual_norm=jnp.asarray(0.0, dtype=jnp.float64),
+        relative_residual=jnp.asarray(0.0, dtype=jnp.float64),
+        converged=jnp.asarray(True, dtype=jnp.bool_),
+        total_linear_iterations=jnp.asarray(0, dtype=jnp.int32),
+    )
+
+
 class Problem:
     """Physics-agnostic finite element boundary value problem.
 
@@ -692,11 +1238,13 @@ class Problem:
         self._external_load: jax.Array = assemble_external_load(
             space, body_force=body_force, neumann_bcs=self.neumann_bcs
         )
-        self._interior_body_load: jax.Array = assemble_interior_body_load(
+        self._interior_body_load: jax.Array | tuple[jax.Array, ...] = assemble_interior_body_load(
             space, body_force=body_force
         )
 
         self._sparsity_pattern: SparsityPattern | None = None
+        self._constraint_reduction_plan: ConstraintReductionPlan | None = None
+        self._amg_hierarchy_cache: dict[bool, AMGSymbolicHierarchy] = {}
         self._jit_cache: dict[tuple[Any, ...], Callable[..., Any]] = {}
         self._operator_cache: dict[tuple[Any, ...], Any] = {}
         self._contrib_cache_tokens: tuple[Any, ...] = tuple(
@@ -730,12 +1278,13 @@ class Problem:
 
     @property
     def effective_is_symmetric(self) -> bool:
-        pg_sym = (
-            not self.space.is_petrov_galerkin
+        pg_sym = all(
+            (b.trial_basis is None and b.test_basis is None)
             or (
-                self.space.trial_basis == self.space.test_basis
-                and not self.space.has_solution_dependent_basis
+                b.trial_basis == b.test_basis
+                and not (b.trial_basis is not None and b.trial_basis.is_solution_dependent)
             )
+            for b in self.space.batches
         )
         return bool(
             self.physics.is_symmetric
@@ -751,25 +1300,71 @@ class Problem:
         )
 
     def _build_current_sparsity(self) -> SparsityPattern:
-        if not self.contributions:
-            return self.space.sparsity_pattern
-        dof_blocks = [
-            self.space._elem_dofs_np,
-            *(c.elem_dofs_np for c in self.contributions),
-        ]
-        return build_coupled_sparsity_pattern(dof_blocks, self.space.n_dofs)
+        with jax.ensure_compile_time_eval():
+            if not self.contributions:
+                return self.space.sparsity_pattern
+            dof_blocks = [
+                *(b.elem_dofs_np for b in self.space.batches),
+                *(c.elem_dofs_np for c in self.contributions),
+            ]
+            return build_coupled_sparsity_pattern(dof_blocks, self.space.n_dofs)
 
     @property
     def sparsity_pattern(self) -> SparsityPattern:
         """Lazily constructed coupled (or bulk) CSR sparsity pattern on GPU."""
-        if self._sparsity_pattern is None:
-            self._sparsity_pattern = self._build_current_sparsity()
-        return self._sparsity_pattern
+        if self._sparsity_pattern is not None:
+            return self._sparsity_pattern
+        pat = self._build_current_sparsity()
+        if not _in_jax_trace():
+            self._sparsity_pattern = pat
+        return pat
+
+    def _get_constraint_reduction_plan(self) -> ConstraintReductionPlan:
+        """Lazily construct symbolic sparse constraint reduction plan without tracing side effects."""
+        assert self._constraint_system is not None
+        if self._constraint_reduction_plan is not None:
+            return self._constraint_reduction_plan
+        with jax.ensure_compile_time_eval():
+            pat = self.sparsity_pattern
+            plan = self._constraint_system.build_reduction_plan(pat)
+        if not _in_jax_trace():
+            self._constraint_reduction_plan = plan
+        return plan
+
+    def _get_amg_hierarchy(self, *, constrained: bool) -> AMGSymbolicHierarchy:
+        """Build (or retrieve cached) static symbolic AMG hierarchy safe inside ``jax.jit``."""
+        cached = self._amg_hierarchy_cache.get(constrained)
+        if cached is not None:
+            return cached
+        with jax.ensure_compile_time_eval():
+            if constrained:
+                plan = self._get_constraint_reduction_plan()
+                pat = plan.red_pattern
+                hier = AMGSymbolicHierarchy.from_sparsity(
+                    pat.indptr,
+                    pat.indices,
+                    (pat.n_dofs, pat.n_dofs),
+                    block_size=1,
+                )
+            else:
+                pat = self.sparsity_pattern
+                hier = AMGSymbolicHierarchy.from_sparsity(
+                    pat.indptr,
+                    pat.indices,
+                    (pat.n_dofs, pat.n_dofs),
+                    block_size=self.space.node_block_size,
+                    constrained_mask=self._dirichlet.constrained_mask,
+                )
+        if not _in_jax_trace():
+            self._amg_hierarchy_cache[constrained] = hier
+        return hier
 
     def _current_contrib_cache_tokens(self) -> tuple[Any, ...]:
         return tuple(getattr(c, "cache_token", 0) for c in self.contributions)
 
     def _sync_contrib_cache(self) -> None:
+        if _in_jax_trace():
+            return
         if self.contributions:
             cur_tokens = self._current_contrib_cache_tokens()
             if cur_tokens != self._contrib_cache_tokens:
@@ -778,6 +1373,8 @@ class Problem:
     def rebuild_sparsity(self) -> SparsityPattern:
         """Recompute coupled CSR sparsity pattern and invalidate cached JIT/operators."""
         self._sparsity_pattern = self._build_current_sparsity()
+        self._constraint_reduction_plan = None
+        self._amg_hierarchy_cache.clear()
         self._jit_cache.clear()
         self._operator_cache.clear()
         self._contrib_cache_tokens = self._current_contrib_cache_tokens()
@@ -793,17 +1390,17 @@ class Problem:
     ) -> None:
         """Update boundary conditions, body force, and optional constraints in-place.
 
-        Preserves compiled nonlinear JIT kernels (e.g., ``nl_std_fused``) across
-        pure Dirichlet/Neumann/body-force updates ($O(1)$ XLA compilation across
-        multi-step BC schedules), clearing ``_operator_cache``, evicting ``"lin_*"``
-        cached linear kernels only if ``_has_nonzero_dirichlet`` flips, and
-        rebuilding ``_constraint_system`` / clearing ``_jit_cache`` only when
-        linear ``constraints`` are active or changed.
+        Preserves compiled nonlinear JIT kernels across pure Dirichlet-value /
+        Neumann / body-force updates while invalidating cached AMG hierarchies,
+        constraint reduction plans, and operators whenever topology/masks change.
         """
         dirichlet_updated = dirichlet_bcs is not None
+        prev_mask = self._dirichlet.constrained_mask
+        mask_changed = False
         if dirichlet_updated:
             self.dirichlet_bcs = tuple(dirichlet_bcs)
             self._dirichlet = compile_dirichlet_bcs(self.space, self.dirichlet_bcs)
+            mask_changed = not bool(jnp.array_equal(prev_mask, self._dirichlet.constrained_mask))
 
         neumann_updated = neumann_bcs is not None
         if neumann_updated:
@@ -826,7 +1423,6 @@ class Problem:
 
         self._operator_cache.clear()
 
-        prev_nz_dir = self._has_nonzero_dirichlet
         if dirichlet_updated:
             self._has_nonzero_dirichlet = (
                 self._dirichlet.n_constrained > 0
@@ -848,21 +1444,56 @@ class Problem:
                 if self.constraints
                 else None
             )
+            self._constraint_reduction_plan = None
+            self._amg_hierarchy_cache.clear()
             self._jit_cache.clear()
-        elif self._has_nonzero_dirichlet != prev_nz_dir:
-            for k in [
-                key
-                for key in self._jit_cache
-                if isinstance(key, tuple) and len(key) > 0 and str(key[0]).startswith("lin_")
-            ]:
-                del self._jit_cache[k]
+        elif mask_changed:
+            self._amg_hierarchy_cache.clear()
+            # Evict JIT kernels that may close over a static AMGSymbolicHierarchy
+            # (which depends on constrained_mask), while preserving direct and
+            # non-AMG kernels that accept dynamic (mask, g_full, ext_load, f_b).
+            evict_keys = [
+                k
+                for k in self._jit_cache
+                if isinstance(k, tuple)
+                and len(k) >= 2
+                and isinstance(k[1], SolverConfig)
+                and k[1].method != "direct"
+                and k[1].preconditioner in ("amg", "auto")
+            ]
+            for k in evict_keys:
+                self._jit_cache.pop(k, None)
+        if body_updated and self.space.has_learned_quadrature:
+            self._jit_cache.clear()
+        elif dirichlet_updated or neumann_updated or body_updated:
+            # Dynamic-input JIT kernels (vertices / dirichlet_values / neumann_values)
+            # close over self.dirichlet_bcs, self.neumann_bcs, and self.body_force;
+            # evict them on BC/load updates while preserving standard (has_dyn_inputs=False)
+            # compiled kernels that accept dynamic base load/Dirichlet arrays.
+            dyn_evict_keys = [
+                k
+                for k in self._jit_cache
+                if isinstance(k, tuple)
+                and len(k) >= 5
+                and k[0] in ("solve_core", "load_steps_scan")
+                and bool(k[-1])
+            ]
+            for k in dyn_evict_keys:
+                self._jit_cache.pop(k, None)
 
     def init_state(self) -> Any:
         """Allocate initial quadrature-point internal state for stateful physics (or ``None``)."""
         if not self.physics.is_stateful:
             return None
-        return self.physics.init_state(
-            self.space.n_elements, self.space.geometry.x_q.shape[1]
+        if isinstance(self.physics, RegionPhysics):
+            return self.physics.init_state_for_space(self.space)
+        if not self.space.is_mixed:
+            return self.physics.init_state(
+                self.space.n_elements, self.space.batches[0].n_quad_points
+            )
+        return tuple(
+            self.physics.init_state(b.n_elements, b.n_quad_points)
+            for b in self.space.batches
         )
 
     def default_contrib_params(self) -> tuple[Any, ...]:
@@ -879,45 +1510,131 @@ class Problem:
     def _resolve_basis_params(self, basis_params: Any) -> Any:
         if basis_params is not None:
             return basis_params
-        if self.space.trial_basis is not None:
-            return self.space.trial_basis.default_params()
-        return None
+        if not self.space.has_learned_basis:
+            return None
+        if not self.space.is_mixed:
+            tb = self.space.batches[0].trial_basis
+            return None if tb is None else tb.default_params()
+        return tuple(
+            None if b.trial_basis is None else b.trial_basis.default_params()
+            for b in self.space.batches
+        )
 
     def _resolve_quad_params(self, quad_params: Any) -> Any:
         if quad_params is not None:
             return quad_params
-        if self.space.learned_quadrature is not None:
-            return self.space.learned_quadrature.default_params()
-        return None
+        if not self.space.has_learned_quadrature:
+            return None
+        if not self.space.is_mixed:
+            lq = self.space.batches[0].learned_quadrature
+            return None if lq is None else lq.default_params()
+        return tuple(
+            None if b.learned_quadrature is None else b.learned_quadrature.default_params()
+            for b in self.space.batches
+        )
+
+    def _compute_loads(
+        self,
+        quad_params: Any,
+        *,
+        load_scale: float | jax.Array = 1.0,
+        use_default_quad: bool = True,
+        vertices: jax.Array | None = None,
+        neumann_values: Any = None,
+        base_external_load: jax.Array | None = None,
+        base_interior_body_load: jax.Array | tuple[jax.Array, ...] | None = None,
+        base_neumann_load: jax.Array | None = None,
+    ) -> tuple[jax.Array, jax.Array | tuple[jax.Array, ...]]:
+        """Assemble (or reuse cached static) external & interior loads purely in JAX."""
+        scale_arr = jnp.asarray(load_scale, dtype=jnp.float64)
+        ext_base = self._external_load if base_external_load is None else base_external_load
+        fb_base = (
+            self._interior_body_load
+            if base_interior_body_load is None
+            else base_interior_body_load
+        )
+        neu_base = self._neumann_load if base_neumann_load is None else base_neumann_load
+        dyn_quad = (
+            (not use_default_quad)
+            and (quad_params is not None)
+            and self.space.has_learned_quadrature
+        )
+        if vertices is None and neumann_values is None and not dyn_quad:
+            return (
+                ext_base * scale_arr,
+                _scale_interior_load(fb_base, scale_arr),
+            )
+
+        qp_eff = quad_params if dyn_quad else None
+        if vertices is None and neumann_values is None:
+            # Only learned quadrature changed; Neumann boundary load is unchanged.
+            if self.body_force is not None:
+                ext = neu_base + assemble_external_load(
+                    self.space, body_force=self.body_force, quad_params=qp_eff
+                )
+                f_b = assemble_interior_body_load(
+                    self.space, body_force=self.body_force, quad_params=qp_eff
+                )
+            else:
+                ext = neu_base
+                f_b = fb_base
+        else:
+            ext = assemble_external_load(
+                self.space,
+                body_force=self.body_force,
+                neumann_bcs=self.neumann_bcs,
+                quad_params=qp_eff,
+                vertices=vertices,
+                neumann_values=neumann_values,
+            )
+            f_b = assemble_interior_body_load(
+                self.space,
+                body_force=self.body_force,
+                quad_params=qp_eff,
+                vertices=vertices,
+            )
+        return ext * scale_arr, _scale_interior_load(f_b, scale_arr)
 
     def _compute_loads_for_quad(
         self,
         quad_params: Any,
         *,
-        load_scale: float = 1.0,
+        load_scale: float | jax.Array = 1.0,
         use_default_quad: bool = True,
-    ) -> tuple[jax.Array, jax.Array]:
-        scale_f = float(load_scale)
-        if use_default_quad or quad_params is None or not self.space.has_learned_quadrature:
-            if scale_f == 1.0:
-                return self._external_load, self._interior_body_load
-            s = jnp.asarray(scale_f, dtype=jnp.float64)
-            return self._external_load * s, self._interior_body_load * s
+    ) -> tuple[jax.Array, jax.Array | tuple[jax.Array, ...]]:
+        """Backwards-compatible pure-JAX load helper."""
+        return self._compute_loads(
+            quad_params, load_scale=load_scale, use_default_quad=use_default_quad
+        )
 
-        if self.body_force is not None:
-            ext = self._neumann_load + assemble_external_load(
-                self.space, body_force=self.body_force, quad_params=quad_params
-            )
-            f_b = assemble_interior_body_load(
-                self.space, body_force=self.body_force, quad_params=quad_params
-            )
-        else:
-            ext = self._neumann_load
-            f_b = self._interior_body_load
-        if scale_f == 1.0:
-            return ext, f_b
-        s = jnp.asarray(scale_f, dtype=jnp.float64)
-        return ext * s, f_b * s
+    def _compute_dirichlet_values(
+        self,
+        dirichlet_values: Any = None,
+        vertices: jax.Array | None = None,
+    ) -> jax.Array:
+        """Compute full Dirichlet value vector ``(n_dofs,)`` purely in JAX."""
+        if dirichlet_values is None and vertices is None:
+            return self._dirichlet.full_values
+        return compile_dirichlet_values_jax(
+            self.space,
+            self.dirichlet_bcs,
+            self._dirichlet,
+            dirichlet_values,
+            vertices,
+        )
+
+    def _compute_constraint_offset(
+        self,
+        dirichlet_values: Any = None,
+        vertices: jax.Array | None = None,
+    ) -> jax.Array:
+        """Compute full constraint offset ``g`` purely in JAX (supporting dynamic Dirichlet/vertices)."""
+        assert self._constraint_system is not None
+        cs = self._constraint_system
+        if dirichlet_values is None and vertices is None:
+            return cs.g
+        dir_full = self._compute_dirichlet_values(dirichlet_values, vertices)
+        return cs.offset_from_dirichlet_jax(dir_full)
 
     def _resolve_contrib_params(self, contrib_params: Sequence[Any] | None) -> tuple[Any, ...]:
         n_c = len(self.contributions)
@@ -970,43 +1687,83 @@ class Problem:
             for c, st_i, cp_i in zip(self.contributions, contrib_states_old, contrib_params)
         )
 
-    def _get_state_update_jit(self) -> Callable[..., tuple[Any, tuple[Any, ...]]]:
-        key = ("state_update",)
-        fn = self._jit_cache.get(key)
-        if fn is not None:
-            return fn
-
-        @jax.jit
-        def _update(u_flat, state_old, p_in, bp_in, f_b_in, cst_old, cp_in):
-            st_new = update_quadrature_state(
-                self.space,
-                self.physics,
-                u_flat,
-                state_old,
-                p_in,
-                basis_params=bp_in,
-                interior_body_load=f_b_in,
+    def _eval_initializer(
+        self,
+        init_obj: Any,
+        params: Any,
+        load_scale: jax.Array,
+        state: Any,
+    ) -> jax.Array:
+        if hasattr(init_obj, "predict_u0"):
+            return jnp.asarray(
+                init_obj.predict_u0(self, params, load_scale=load_scale, state=state),
+                dtype=jnp.float64,
             )
-            cst_new = self._update_contrib_states(u_flat, cst_old, cp_in)
-            return st_new, cst_new
+        return jnp.asarray(init_obj(self, params, load_scale), dtype=jnp.float64)
 
-        self._jit_cache[key] = _update
-        return _update
+    def _validate_learned_inputs_eager(
+        self,
+        *,
+        validate_basis: bool,
+        validate_quadrature: bool,
+        use_default_basis: bool,
+        use_default_quad: bool,
+        bp: Any,
+        qp: Any,
+    ) -> None:
+        """Run host-side learned basis/quadrature validation (called only when NOT tracing)."""
+        batches = self.space.batches
+        n_batches = len(batches)
+        is_mixed = self.space.is_mixed
+
+        if validate_basis and self.space.has_learned_basis and not use_default_basis:
+            for b_idx, batch in enumerate(batches):
+                if batch.trial_basis is None:
+                    continue
+                bp_b = _resolve_batch_pytree(bp, batch, b_idx, n_batches, is_mixed=is_mixed)
+                z_sample = (
+                    batch.cell_features[0]
+                    if batch.cell_features is not None and batch.n_elements > 0
+                    else None
+                )
+                validate_learned_basis(
+                    batch.trial_basis,
+                    bp_b,
+                    cell_features_sample=z_sample,
+                    hessian_tol=self.space.hessian_tol,
+                )
+
+        if validate_quadrature and self.space.has_learned_quadrature and not use_default_quad:
+            for b_idx, batch in enumerate(batches):
+                if batch.learned_quadrature is None:
+                    continue
+                qp_b = _resolve_batch_pytree(qp, batch, b_idx, n_batches, is_mixed=is_mixed)
+                z_sample = (
+                    batch.cell_features[: min(4, batch.n_elements)]
+                    if batch.cell_features is not None and batch.n_elements > 0
+                    else None
+                )
+                validate_learned_quadrature(
+                    batch.learned_quadrature,
+                    qp_b,
+                    cell_features_sample=z_sample,
+                )
 
     def _mf_preconditioner_diag_and_blocks(
         self,
         u_eff: jax.Array | None,
         p_in: Any,
         bp_in: Any,
-        f_b_in: jax.Array,
+        f_b_in: jax.Array | tuple[jax.Array, ...],
         st_in: Any,
         cp_in: tuple[Any, ...],
         cst_in: tuple[Any, ...],
-        mask: jax.Array,
+        mask: jax.Array | None,
         qp_in: Any = None,
+        *,
+        vertices: jax.Array | None = None,
     ) -> tuple[jax.Array, jax.Array | None]:
-        """Compute matrix-free diagonal and optional ``(V, U, U)`` nodal blocks."""
-        u_comp = self.space.n_components
+        """Compute matrix-free diagonal and optional ``(V, U, U)`` nodal blocks across all batches."""
         if not self.space.is_petrov_galerkin:
             nodal_blocks = assemble_nodal_diagonal_blocks(
                 self.space,
@@ -1019,11 +1776,12 @@ class Problem:
                 contributions=self.contributions,
                 contrib_params=cp_in,
                 contrib_states=cst_in,
+                vertices=vertices,
             )
             diag = jnp.diagonal(nodal_blocks, axis1=1, axis2=2).ravel()
             return diag, nodal_blocks
 
-        K_e = assemble_element_stiffness(
+        K_blocks = assemble_element_stiffness_blocks(
             self.space,
             self.physics,
             u_eff,
@@ -1032,17 +1790,17 @@ class Problem:
             basis_params=bp_in,
             quad_params=qp_in,
             interior_body_load=f_b_in,
+            vertices=vertices,
         )
-        diag_e = jnp.diagonal(K_e, axis1=1, axis2=2)
-        diag = (
-            jnp.zeros((self.space.n_dofs,), dtype=K_e.dtype)
-            .at[self.space.elem_dofs]
-            .add(diag_e)
-        )
+        diag = jnp.zeros((self.space.n_dofs,), dtype=jnp.float64)
+        for batch, K_e in zip(self.space.batches, K_blocks):
+            diag_e = jnp.diagonal(K_e, axis1=1, axis2=2)
+            diag = diag.at[batch.elem_dofs].add(diag_e)
         for c, cp, cst in zip(self.contributions, cp_in, cst_in):
             K_c = c.assemble_element_stiffness(u_eff, cp, cst)
             diag = diag.at[c.elem_dofs].add(jnp.diagonal(K_c, axis1=1, axis2=2))
-        diag = jnp.where(mask, 1.0, diag)
+        if mask is not None:
+            diag = jnp.where(mask, 1.0, diag)
         return diag, None
 
     def assemble_system(
@@ -1055,6 +1813,9 @@ class Problem:
         quad_params: Any = None,
         contrib_params: Sequence[Any] | None = None,
         contrib_states: Sequence[Any] | None = None,
+        vertices: jax.Array | None = None,
+        dirichlet_values: Any = None,
+        neumann_values: Any = None,
     ) -> tuple[CSRMatrix, jax.Array]:
         """Assemble constrained global linear system ``(K, rhs)`` on GPU."""
         self._sync_contrib_cache()
@@ -1065,11 +1826,18 @@ class Problem:
         cp = self._resolve_contrib_params(contrib_params)
         st = self.init_state() if (self.physics.is_stateful and state is None) else state
         cst = self._resolve_contrib_states(contrib_states)
-        ext_load, f_b = self._compute_loads_for_quad(qp, use_default_quad=use_def_q)
+        ext_load, f_b = self._compute_loads(
+            qp,
+            use_default_quad=use_def_q,
+            vertices=vertices,
+            neumann_values=neumann_values,
+        )
         cs = self._constraint_system
         pattern = self.sparsity_pattern
 
         if cs is not None:
+            plan = self._get_constraint_reduction_plan()
+            g_eff = self._compute_constraint_offset(dirichlet_values, vertices)
             if self.effective_is_linear and not self.effective_is_stateful:
                 K_raw = assemble_tangent_csr(
                     self.space,
@@ -1084,14 +1852,15 @@ class Problem:
                     contrib_params=cp,
                     contrib_states=cst,
                     sparsity_pattern=pattern,
+                    vertices=vertices,
                 )
-                K_red = cs.reduce_matrix_csr(K_raw)
+                K_red = cs.reduce_matrix_csr_jax(K_raw, plan)
                 rhs_base = (
                     ext_load
                     - assemble_internal_residual(
                         self.space,
                         self.physics,
-                        cs.g,
+                        g_eff,
                         p,
                         state=st,
                         basis_params=bp,
@@ -1100,13 +1869,14 @@ class Problem:
                         contributions=self.contributions,
                         contrib_params=cp,
                         contrib_states=cst,
+                        vertices=vertices,
                     )
                     if self.space.has_condensed_interior
-                    else ext_load - K_raw.matvec(cs.g)
+                    else ext_load - K_raw.matvec(g_eff)
                 )
                 b_red = cs.restrict_residual(rhs_base)
                 return K_red, b_red
-            u_vec = cs.g if u is None else jnp.asarray(u, dtype=jnp.float64)
+            u_vec = g_eff if u is None else jnp.asarray(u, dtype=jnp.float64)
             K_raw = assemble_tangent_csr(
                 self.space,
                 self.physics,
@@ -1120,8 +1890,9 @@ class Problem:
                 contrib_params=cp,
                 contrib_states=cst,
                 sparsity_pattern=pattern,
+                vertices=vertices,
             )
-            K_red = cs.reduce_matrix_csr(K_raw)
+            K_red = cs.reduce_matrix_csr_jax(K_raw, plan)
             r_full = assemble_residual(
                 self.space,
                 self.physics,
@@ -1135,11 +1906,12 @@ class Problem:
                 contributions=self.contributions,
                 contrib_params=cp,
                 contrib_states=cst,
+                vertices=vertices,
             )
             return K_red, -cs.restrict_residual(r_full)
 
         mask = self._dirichlet.constrained_mask
-        g_full = self._dirichlet.full_values
+        g_full = self._compute_dirichlet_values(dirichlet_values, vertices)
 
         if self.effective_is_linear and not self.effective_is_stateful:
             K_raw = assemble_tangent_csr(
@@ -1155,6 +1927,7 @@ class Problem:
                 contrib_params=cp,
                 contrib_states=cst,
                 sparsity_pattern=pattern,
+                vertices=vertices,
             )
             K_bc = apply_dirichlet_csr(K_raw, pattern, mask)
             rhs_free = (
@@ -1171,9 +1944,14 @@ class Problem:
                     contributions=self.contributions,
                     contrib_params=cp,
                     contrib_states=cst,
+                    vertices=vertices,
                 )
                 if self.space.has_condensed_interior
-                else ext_load - K_raw.matvec(g_full)
+                else (
+                    ext_load - K_raw.matvec(g_full)
+                    if self._dirichlet.n_constrained > 0
+                    else ext_load
+                )
             )
             b_mod = jnp.where(mask, g_full, rhs_free)
             return K_bc, b_mod
@@ -1196,6 +1974,7 @@ class Problem:
             contrib_params=cp,
             contrib_states=cst,
             sparsity_pattern=pattern,
+            vertices=vertices,
         )
         K_bc = apply_dirichlet_csr(K_raw, pattern, mask)
         r_raw = assemble_residual(
@@ -1211,39 +1990,55 @@ class Problem:
             contributions=self.contributions,
             contrib_params=cp,
             contrib_states=cst,
+            vertices=vertices,
         )
         r_bc = jnp.where(mask, u_vec - g_full, r_raw)
         return K_bc, -r_bc
 
-    def _get_linear_csr_fused_jit(
-        self,
-        method: str,
-        prec_name: str,
-        lin_cfg: LinearSolverConfig,
-        has_x0: bool,
-    ) -> Callable[..., tuple[jax.Array, LinearSolveInfo]]:
-        key = (
-            "lin_csr_fused",
-            method,
-            prec_name,
-            lin_cfg.rtol,
-            lin_cfg.atol,
-            lin_cfg.max_iter,
-            lin_cfg.gmres_restart,
-            has_x0,
-        )
-        fn = self._jit_cache.get(key)
-        if fn is not None:
-            return fn
+    # ------------------------------------------------------------------
+    # Pure-functional solver cores (zero cache/attribute mutation, 100% JIT & AD)
+    # ------------------------------------------------------------------
 
-        pattern = self.sparsity_pattern
+    def _solve_linear_standard_core(
+        self,
+        cfg: SolverConfig,
+        p: Any,
+        bp: Any,
+        qp: Any,
+        cp: tuple[Any, ...],
+        ext_load: jax.Array,
+        f_b: jax.Array | tuple[jax.Array, ...],
+        g_full: jax.Array,
+        mask: jax.Array,
+        x0: jax.Array | None,
+        vertices: jax.Array | None,
+        *,
+        reuse_operator: bool,
+        traced_choice: bool,
+    ) -> tuple[jax.Array, LinearSolveInfo]:
+        lin_cfg = cfg.to_linear_config()
+        is_csr = cfg.operator == "csr"
         block_size = self.space.node_block_size
+        is_pg = self.space.is_petrov_galerkin
         sym = self.effective_is_symmetric
-        has_nz_dir = self._has_nonzero_dirichlet
         has_cond_int = self.space.has_condensed_interior
 
-        @jax.jit
-        def _fused(p, bp, qp, cp, ext_load, f_b, g_full, mask, x0):
+        method, prec_name = resolve_solver_choices(
+            n_dofs=self.space.n_dofs,
+            config=lin_cfg,
+            is_csr=is_csr,
+            symmetric=sym,
+            block_size=block_size,
+            has_diag=True,
+            has_nodal_blocks=(block_size > 1 and not is_pg),
+            reuse_operator=reuse_operator,
+            traced=traced_choice,
+        )
+
+        x0_lift = None if x0 is None else jnp.where(mask, 0.0, x0 - g_full)
+
+        if is_csr:
+            pattern = self.sparsity_pattern
             K_raw = assemble_tangent_csr(
                 self.space,
                 self.physics,
@@ -1255,6 +2050,7 @@ class Problem:
                 contributions=self.contributions,
                 contrib_params=cp,
                 sparsity_pattern=pattern,
+                vertices=vertices,
             )
             K_bc = apply_dirichlet_csr(K_raw, pattern, mask)
             if has_cond_int:
@@ -1268,13 +2064,20 @@ class Problem:
                     interior_body_load=f_b,
                     contributions=self.contributions,
                     contrib_params=cp,
+                    vertices=vertices,
                 )
             else:
-                rhs_free = ext_load - K_raw.matvec(g_full) if has_nz_dir else ext_load
+                rhs_free = ext_load - K_raw.matvec(g_full)
             b_lift = jnp.where(mask, 0.0, rhs_free)
-            x0_lift = jnp.where(mask, 0.0, x0 - g_full) if has_x0 else None
+
             if method == "direct":
                 du, info = solve_direct(K_bc, b_lift, symmetric=sym)
+            elif prec_name == "amg":
+                amg_hier = self._get_amg_hierarchy(constrained=False)
+                prec = amg_hier.build_amg(K_bc, constrained_mask=mask)
+                du, info = _solve_csr_with_prec(
+                    K_bc, b_lift, prec, method, "amg", lin_cfg, x0=x0_lift
+                )
             else:
                 prec = build_jax_preconditioner(
                     prec_name,
@@ -1289,21 +2092,106 @@ class Problem:
                 )
             return jnp.where(mask, g_full, du), info
 
-        self._jit_cache[key] = _fused
-        return _fused
+        empty_cst = tuple(None for _ in self.contributions)
+        matvec = make_matrix_free_operator(
+            self.space,
+            self.physics,
+            None,
+            p,
+            mask,
+            basis_params=bp,
+            quad_params=qp,
+            interior_body_load=f_b,
+            contributions=self.contributions,
+            contrib_params=cp,
+            contrib_states=empty_cst,
+            vertices=vertices,
+        )
+        rhs_free = ext_load - assemble_internal_residual(
+            self.space,
+            self.physics,
+            g_full,
+            p,
+            basis_params=bp,
+            quad_params=qp,
+            interior_body_load=f_b,
+            contributions=self.contributions,
+            contrib_params=cp,
+            contrib_states=empty_cst,
+            vertices=vertices,
+        )
+        b_lift = jnp.where(mask, 0.0, rhs_free)
 
-    def _get_linear_csr_assemble_jit(self) -> Callable[..., tuple[CSRMatrix, CSRMatrix, jax.Array]]:
-        key = ("lin_csr_assemble",)
-        fn = self._jit_cache.get(key)
-        if fn is not None:
-            return fn
+        nodal_blocks = None
+        diag = None
+        if prec_name in ("jacobi", "block_jacobi", "chebyshev"):
+            diag, nodal_blocks = self._mf_preconditioner_diag_and_blocks(
+                None, p, bp, f_b, None, cp, empty_cst, mask, qp_in=qp, vertices=vertices
+            )
 
-        pattern = self.sparsity_pattern
-        has_nz_dir = self._has_nonzero_dirichlet
+        eff_prec = prec_name if (not is_pg or prec_name != "block_jacobi") else "jacobi"
+        prec = build_jax_preconditioner(
+            eff_prec,
+            matvec,
+            block_size=block_size if not is_pg else 1,
+            diag=diag,
+            nodal_blocks=nodal_blocks,
+            constrained_mask=mask,
+        )
+        if method == "cg":
+            du, info = solve_cg(
+                matvec,
+                b_lift,
+                x0=x0_lift,
+                M=prec,
+                rtol=lin_cfg.rtol,
+                atol=lin_cfg.atol,
+                max_iter=lin_cfg.max_iter,
+                preconditioner_name=eff_prec,
+            )
+        else:
+            du, info = solve_gmres(
+                matvec,
+                b_lift,
+                x0=x0_lift,
+                M=prec,
+                rtol=lin_cfg.rtol,
+                atol=lin_cfg.atol,
+                restart=lin_cfg.gmres_restart,
+                max_iter=lin_cfg.max_iter,
+                preconditioner_name=eff_prec,
+            )
+        return jnp.where(mask, g_full, du), info
+
+    def _solve_linear_constrained_core(
+        self,
+        cfg: SolverConfig,
+        p: Any,
+        bp: Any,
+        qp: Any,
+        cp: tuple[Any, ...],
+        ext_load: jax.Array,
+        f_b: jax.Array | tuple[jax.Array, ...],
+        g_eff: jax.Array,
+        x0: jax.Array | None,
+        vertices: jax.Array | None,
+        *,
+        reuse_operator: bool,
+        traced_choice: bool,
+    ) -> tuple[jax.Array, LinearSolveInfo]:
+        assert self._constraint_system is not None
+        cs = self._constraint_system
+        if cs.n_reduced == 0:
+            return g_eff, _zero_reduced_linear_info()
+
+        lin_cfg = cfg.to_linear_config()
+        sym = self.effective_is_symmetric
         has_cond_int = self.space.has_condensed_interior
+        x0_red = None if x0 is None else cs.reduce_initial_guess(x0)
 
-        @jax.jit
-        def _assemble(p, bp, qp, cp, ext_load, f_b, g_full, mask):
+        if cfg.operator == "csr":
+            pattern = self.sparsity_pattern
+            plan = self._get_constraint_reduction_plan()
             K_raw = assemble_tangent_csr(
                 self.space,
                 self.physics,
@@ -1315,194 +2203,150 @@ class Problem:
                 contributions=self.contributions,
                 contrib_params=cp,
                 sparsity_pattern=pattern,
+                vertices=vertices,
             )
-            K_bc = apply_dirichlet_csr(K_raw, pattern, mask)
-            if has_cond_int:
-                rhs_free = ext_load - assemble_internal_residual(
-                    self.space,
-                    self.physics,
-                    g_full,
-                    p,
-                    basis_params=bp,
-                    quad_params=qp,
-                    interior_body_load=f_b,
-                    contributions=self.contributions,
-                    contrib_params=cp,
-                )
-            else:
-                rhs_free = ext_load - K_raw.matvec(g_full) if has_nz_dir else ext_load
-            b_lift = jnp.where(mask, 0.0, rhs_free)
-            return K_raw, K_bc, b_lift
-
-        self._jit_cache[key] = _assemble
-        return _assemble
-
-    def _get_csr_solve_only_jit(
-        self,
-        method: str,
-        prec_name: str,
-        lin_cfg: LinearSolverConfig,
-        has_x0: bool,
-    ) -> Callable[..., tuple[jax.Array, LinearSolveInfo]]:
-        key = (
-            "csr_solve_only",
-            method,
-            prec_name,
-            lin_cfg.rtol,
-            lin_cfg.atol,
-            lin_cfg.max_iter,
-            lin_cfg.gmres_restart,
-            has_x0,
-        )
-        fn = self._jit_cache.get(key)
-        if fn is not None:
-            return fn
-
-        sym = self.effective_is_symmetric
-
-        @jax.jit
-        def _solve_only(K_bc, b_lift, prec, g_full, mask, x0):
-            x0_lift = jnp.where(mask, 0.0, x0 - g_full) if has_x0 else None
-            if method == "direct":
-                du, info = solve_direct(K_bc, b_lift, symmetric=sym)
-            else:
-                du, info = _solve_csr_with_prec(
-                    K_bc, b_lift, prec, method, prec_name, lin_cfg, x0=x0_lift
-                )
-            return jnp.where(mask, g_full, du), info
-
-        self._jit_cache[key] = _solve_only
-        return _solve_only
-
-    def _get_linear_mf_fused_jit(
-        self,
-        method: str,
-        prec_name: str,
-        lin_cfg: LinearSolverConfig,
-        has_x0: bool,
-    ) -> Callable[..., tuple[jax.Array, LinearSolveInfo]]:
-        key = (
-            "lin_mf_fused",
-            method,
-            prec_name,
-            lin_cfg.rtol,
-            lin_cfg.atol,
-            lin_cfg.max_iter,
-            lin_cfg.gmres_restart,
-            has_x0,
-        )
-        fn = self._jit_cache.get(key)
-        if fn is not None:
-            return fn
-
-        block_size = self.space.node_block_size
-        has_nz_dir = self._has_nonzero_dirichlet
-        has_cond_int = self.space.has_condensed_interior
-        is_pg = self.space.is_petrov_galerkin
-        empty_cst = tuple(None for _ in self.contributions)
-
-        @jax.jit
-        def _fused_mf(p, bp, qp, cp, ext_load, f_b, g_full, mask, x0):
-            matvec = make_matrix_free_operator(
-                self.space,
-                self.physics,
-                None,
-                p,
-                mask,
-                basis_params=bp,
-                quad_params=qp,
-                interior_body_load=f_b,
-                contributions=self.contributions,
-                contrib_params=cp,
-                contrib_states=empty_cst,
-            )
-            rhs_free = (
+            K_red = cs.reduce_matrix_csr_jax(K_raw, plan)
+            rhs_base = (
                 ext_load
                 - assemble_internal_residual(
                     self.space,
                     self.physics,
-                    g_full,
+                    g_eff,
                     p,
                     basis_params=bp,
                     quad_params=qp,
                     interior_body_load=f_b,
                     contributions=self.contributions,
                     contrib_params=cp,
-                    contrib_states=empty_cst,
+                    vertices=vertices,
                 )
-                if (has_nz_dir or has_cond_int)
-                else ext_load
+                if has_cond_int
+                else ext_load - K_raw.matvec(g_eff)
             )
-            b_lift = jnp.where(mask, 0.0, rhs_free)
-            x0_lift = jnp.where(mask, 0.0, x0 - g_full) if has_x0 else None
+            b_red = cs.restrict_residual(rhs_base)
 
-            nodal_blocks = None
-            diag = None
-            if prec_name in ("jacobi", "block_jacobi", "chebyshev"):
-                diag, nodal_blocks = self._mf_preconditioner_diag_and_blocks(
-                    None, p, bp, f_b, None, cp, empty_cst, mask, qp_in=qp
-                )
-
-            prec = build_jax_preconditioner(
-                prec_name if (not is_pg or prec_name != "block_jacobi") else "jacobi",
-                matvec,
-                block_size=block_size if not is_pg else 1,
-                diag=diag,
-                nodal_blocks=nodal_blocks,
-                constrained_mask=mask,
+            method_r, prec_r = resolve_solver_choices(
+                n_dofs=cs.n_reduced,
+                config=lin_cfg,
+                is_csr=True,
+                symmetric=sym,
+                block_size=1,
+                has_diag=True,
+                has_nodal_blocks=False,
+                reuse_operator=reuse_operator,
+                traced=traced_choice,
             )
-            if method == "cg":
-                du, info = solve_cg(
-                    matvec,
-                    b_lift,
-                    x0=x0_lift,
-                    M=prec,
-                    rtol=lin_cfg.rtol,
-                    atol=lin_cfg.atol,
-                    max_iter=lin_cfg.max_iter,
-                    preconditioner_name=prec_name,
+            if method_r == "direct":
+                u_red, info = solve_direct(K_red, b_red, symmetric=sym)
+            elif prec_r == "amg":
+                amg_hier = self._get_amg_hierarchy(constrained=True)
+                prec = amg_hier.build_amg(K_red)
+                u_red, info = _solve_csr_with_prec(
+                    K_red, b_red, prec, method_r, "amg", lin_cfg, x0=x0_red
                 )
             else:
-                du, info = solve_gmres(
-                    matvec,
-                    b_lift,
-                    x0=x0_lift,
-                    M=prec,
-                    rtol=lin_cfg.rtol,
-                    atol=lin_cfg.atol,
-                    restart=lin_cfg.gmres_restart,
-                    max_iter=lin_cfg.max_iter,
-                    preconditioner_name=prec_name,
+                prec = build_jax_preconditioner(
+                    prec_r,
+                    K_red,
+                    block_size=1,
+                    diag_idx=plan.red_pattern.diag_idx,
+                    rows=plan.red_pattern.rows,
                 )
-            return jnp.where(mask, g_full, du), info
+                u_red, info = _solve_csr_with_prec(
+                    K_red, b_red, prec, method_r, prec_r, lin_cfg, x0=x0_red
+                )
+            return cs.prolongate(u_red, g=g_eff), info
 
-        self._jit_cache[key] = _fused_mf
-        return _fused_mf
+        empty_cst = tuple(None for _ in self.contributions)
+        full_mv = make_matrix_free_operator(
+            self.space,
+            self.physics,
+            None,
+            p,
+            None,
+            basis_params=bp,
+            quad_params=qp,
+            interior_body_load=f_b,
+            contributions=self.contributions,
+            contrib_params=cp,
+            contrib_states=empty_cst,
+            vertices=vertices,
+        )
+        red_mv = cs.reduce_matvec(full_mv)
+        r_g = assemble_internal_residual(
+            self.space,
+            self.physics,
+            g_eff,
+            p,
+            basis_params=bp,
+            quad_params=qp,
+            interior_body_load=f_b,
+            contributions=self.contributions,
+            contrib_params=cp,
+            contrib_states=empty_cst,
+            vertices=vertices,
+        )
+        b_red = cs.restrict_residual(ext_load - r_g)
 
-    def _solve_linear_standard(
+        method_r, prec_r = resolve_solver_choices(
+            n_dofs=cs.n_reduced,
+            config=lin_cfg,
+            is_csr=False,
+            symmetric=sym,
+            block_size=1,
+            has_diag=True,
+            has_nodal_blocks=False,
+            reuse_operator=reuse_operator,
+            traced=traced_choice,
+        )
+        diag_red = None
+        if prec_r in ("jacobi", "chebyshev"):
+            diag_full, _ = self._mf_preconditioner_diag_and_blocks(
+                None, p, bp, f_b, None, cp, empty_cst, None, qp_in=qp, vertices=vertices
+            )
+            diag_red = cs.reduce_diagonal_jax(diag_full)
+
+        resolved_lin = LinearSolverConfig(
+            method=method_r,  # type: ignore[arg-type]
+            preconditioner=prec_r,  # type: ignore[arg-type]
+            operator=lin_cfg.operator,
+            rtol=lin_cfg.rtol,
+            atol=lin_cfg.atol,
+            max_iter=lin_cfg.max_iter,
+            gmres_restart=lin_cfg.gmres_restart,
+        )
+        u_red, info = solve_linear(
+            red_mv,
+            b_red,
+            resolved_lin,
+            x0=x0_red,
+            symmetric=sym,
+            block_size=1,
+            diag=diag_red,
+        )
+        return cs.prolongate(u_red, g=g_eff), info
+
+    def _solve_nonlinear_standard_core(
         self,
         cfg: SolverConfig,
-        params: Any,
+        p: Any,
+        bp: Any,
+        qp: Any,
+        cp: tuple[Any, ...],
         u0: jax.Array | None,
-        reuse_operator: bool,
-        use_default_params: bool,
         ext_load: jax.Array,
-        is_unit_load: bool = True,
-        basis_params: Any = None,
-        use_default_basis_params: bool = True,
-        quad_params: Any = None,
-        use_default_quad_params: bool = True,
-        contrib_params: tuple[Any, ...] = (),
-        use_default_contrib_params: bool = True,
-        interior_body_load: jax.Array | None = None,
-    ) -> tuple[jax.Array, LinearSolveInfo]:
-        lin_cfg = cfg.to_linear_config()
-        mask = self._dirichlet.constrained_mask
-        g_full = self._dirichlet.full_values
-        f_b = self._interior_body_load if interior_body_load is None else interior_body_load
-        qp = None if use_default_quad_params else quad_params
-        is_csr = cfg.operator == "csr"
+        f_b: jax.Array | tuple[jax.Array, ...],
+        g_full: jax.Array,
+        mask: jax.Array,
+        st_old: Any,
+        cst_old: tuple[Any, ...],
+        vertices: jax.Array | None,
+    ) -> tuple[jax.Array, NonlinearSolveInfo, Any, tuple[Any, ...]]:
+        nl_cfg = cfg.to_nonlinear_config()
+        lin_cfg = nl_cfg.linear
+        is_csr = lin_cfg.operator == "csr"
         block_size = self.space.node_block_size
+        is_pg = self.space.is_petrov_galerkin
         sym = self.effective_is_symmetric
 
         method, prec_name = resolve_solver_choices(
@@ -1512,258 +2356,10 @@ class Problem:
             symmetric=sym,
             block_size=block_size,
             has_diag=True,
-            has_nodal_blocks=(block_size > 1 and not self.space.is_petrov_galerkin),
-            reuse_operator=reuse_operator,
-            traced=False,
+            has_nodal_blocks=(block_size > 1 and not is_pg),
+            reuse_operator=False,
+            traced=True,
         )
-
-        has_x0 = u0 is not None
-        x0_arr = jnp.asarray(u0, dtype=jnp.float64) if has_x0 else self._empty_x0
-        can_cache_op = (
-            reuse_operator
-            and use_default_params
-            and use_default_basis_params
-            and use_default_quad_params
-            and use_default_contrib_params
-        )
-
-        if not is_csr:
-            fused_mf = self._get_linear_mf_fused_jit(method, prec_name, lin_cfg, has_x0)
-            return fused_mf(params, basis_params, qp, contrib_params, ext_load, f_b, g_full, mask, x0_arr)
-
-        if prec_name == "amg" or can_cache_op:
-            op_key = (method, prec_name)
-            cached = self._operator_cache.get(op_key) if can_cache_op else None
-            if cached is not None:
-                K_raw, K_bc, b_lift_cached, prec = cached
-                if is_unit_load:
-                    b_lift = b_lift_cached
-                else:
-                    if self.space.has_condensed_interior:
-                        rhs_free = ext_load - assemble_internal_residual(
-                            self.space,
-                            self.physics,
-                            g_full,
-                            params,
-                            basis_params=basis_params,
-                            quad_params=qp,
-                            interior_body_load=f_b,
-                            contributions=self.contributions,
-                            contrib_params=contrib_params,
-                        )
-                    else:
-                        rhs_free = (
-                            ext_load - K_raw.matvec(g_full)
-                            if self._has_nonzero_dirichlet
-                            else ext_load
-                        )
-                    b_lift = jnp.where(mask, 0.0, rhs_free)
-            else:
-                assemble_fn = self._get_linear_csr_assemble_jit()
-                K_raw, K_bc, b_lift = assemble_fn(
-                    params, basis_params, qp, contrib_params, ext_load, f_b, g_full, mask
-                )
-                if method == "direct":
-                    prec = None
-                elif prec_name == "amg":
-                    prec = SmoothedAggregationAMG.from_csr(
-                        K_bc,
-                        block_size=block_size,
-                        constrained_mask=mask,
-                    )
-                else:
-                    pattern = self.sparsity_pattern
-                    prec = build_jax_preconditioner(
-                        prec_name,
-                        K_bc,
-                        block_size=block_size,
-                        diag_idx=pattern.diag_idx,
-                        rows=pattern.rows,
-                        constrained_mask=mask,
-                    )
-                if can_cache_op and is_unit_load:
-                    self._operator_cache[op_key] = (K_raw, K_bc, b_lift, prec)
-
-            solve_only = self._get_csr_solve_only_jit(method, prec_name, lin_cfg, has_x0)
-            return solve_only(K_bc, b_lift, prec, g_full, mask, x0_arr)
-
-        fused = self._get_linear_csr_fused_jit(method, prec_name, lin_cfg, has_x0)
-        return fused(params, basis_params, qp, contrib_params, ext_load, f_b, g_full, mask, x0_arr)
-
-    def _solve_linear_constrained(
-        self,
-        cfg: SolverConfig,
-        params: Any,
-        u0: jax.Array | None,
-        reuse_operator: bool,
-        use_default_params: bool,
-        ext_load: jax.Array,
-        basis_params: Any = None,
-        use_default_basis_params: bool = True,
-        quad_params: Any = None,
-        use_default_quad_params: bool = True,
-        contrib_params: tuple[Any, ...] = (),
-        use_default_contrib_params: bool = True,
-        interior_body_load: jax.Array | None = None,
-    ) -> tuple[jax.Array, LinearSolveInfo]:
-        assert self._constraint_system is not None
-        cs = self._constraint_system
-        lin_cfg = cfg.to_linear_config()
-        sym = self.effective_is_symmetric
-        f_b = self._interior_body_load if interior_body_load is None else interior_body_load
-        qp = None if use_default_quad_params else quad_params
-        can_cache_op = (
-            reuse_operator
-            and use_default_params
-            and use_default_basis_params
-            and use_default_quad_params
-            and use_default_contrib_params
-        )
-
-        if cfg.operator == "csr":
-            op_key = ("constrained_csr", cfg.method, cfg.preconditioner)
-            cached = self._operator_cache.get(op_key) if can_cache_op else None
-            if cached is not None:
-                K_raw, K_red, prec = cached
-            else:
-                K_raw = assemble_tangent_csr(
-                    self.space,
-                    self.physics,
-                    None,
-                    params,
-                    basis_params=basis_params,
-                    quad_params=qp,
-                    interior_body_load=f_b,
-                    contributions=self.contributions,
-                    contrib_params=contrib_params,
-                    sparsity_pattern=self.sparsity_pattern,
-                )
-                K_red = cs.reduce_matrix_csr(K_raw)
-                method_r, prec_r = resolve_solver_choices(
-                    n_dofs=cs.n_reduced,
-                    config=lin_cfg,
-                    is_csr=True,
-                    symmetric=sym,
-                    block_size=1,
-                    has_diag=True,
-                    has_nodal_blocks=False,
-                    reuse_operator=reuse_operator,
-                    traced=False,
-                )
-                prec = (
-                    None
-                    if method_r == "direct"
-                    else build_jax_preconditioner(prec_r, K_red, block_size=1)
-                )
-                if can_cache_op:
-                    self._operator_cache[op_key] = (K_raw, K_red, prec)
-
-            rhs_base = (
-                ext_load
-                - assemble_internal_residual(
-                    self.space,
-                    self.physics,
-                    cs.g,
-                    params,
-                    basis_params=basis_params,
-                    quad_params=qp,
-                    interior_body_load=f_b,
-                    contributions=self.contributions,
-                    contrib_params=contrib_params,
-                )
-                if self.space.has_condensed_interior
-                else ext_load - K_raw.matvec(cs.g)
-            )
-            b_red = cs.restrict_residual(rhs_base)
-            x0_red = (
-                None
-                if u0 is None
-                else cs.reduce_initial_guess(jnp.asarray(u0, dtype=jnp.float64))
-            )
-            u_red, info = solve_linear(
-                K_red,
-                b_red,
-                lin_cfg,
-                x0=x0_red,
-                preconditioner=prec,
-                symmetric=sym,
-                block_size=1,
-                reuse_operator=reuse_operator,
-                transpose_matvec=K_red.rmatvec,
-            )
-            return cs.prolongate(u_red), info
-
-        full_mv = make_matrix_free_operator(
-            self.space,
-            self.physics,
-            None,
-            params,
-            None,
-            basis_params=basis_params,
-            quad_params=qp,
-            interior_body_load=f_b,
-            contributions=self.contributions,
-            contrib_params=contrib_params,
-        )
-        red_mv = cs.reduce_matvec(full_mv)
-        r_g = assemble_internal_residual(
-            self.space,
-            self.physics,
-            cs.g,
-            params,
-            basis_params=basis_params,
-            quad_params=qp,
-            interior_body_load=f_b,
-            contributions=self.contributions,
-            contrib_params=contrib_params,
-        )
-        b_red = cs.restrict_residual(ext_load - r_g)
-        x0_red = (
-            None
-            if u0 is None
-            else cs.reduce_initial_guess(jnp.asarray(u0, dtype=jnp.float64))
-        )
-        u_red, info = solve_linear(
-            red_mv,
-            b_red,
-            lin_cfg,
-            x0=x0_red,
-            symmetric=sym,
-            block_size=1,
-        )
-        return cs.prolongate(u_red), info
-
-    def _get_nonlinear_std_fused_jit(
-        self,
-        nl_cfg: NonlinearSolverConfig,
-        method: str,
-        prec_name: str,
-    ) -> Callable[..., tuple[jax.Array, NonlinearSolveInfo, Any, tuple[Any, ...]]]:
-        lin_cfg = nl_cfg.linear
-        key = (
-            "nl_std_fused",
-            method,
-            prec_name,
-            lin_cfg.operator,
-            lin_cfg.rtol,
-            lin_cfg.atol,
-            lin_cfg.max_iter,
-            lin_cfg.gmres_restart,
-            nl_cfg.max_iter,
-            nl_cfg.rtol,
-            nl_cfg.atol,
-            nl_cfg.line_search,
-            nl_cfg.line_search_c,
-            nl_cfg.line_search_max_steps,
-        )
-        fn = self._jit_cache.get(key)
-        if fn is not None:
-            return fn
-
-        pattern = self.sparsity_pattern if lin_cfg.operator == "csr" else None
-        block_size = self.space.node_block_size
-        is_pg = self.space.is_petrov_galerkin
-        sym = self.effective_is_symmetric
         resolved_lin_cfg = LinearSolverConfig(
             method=method,  # type: ignore[arg-type]
             preconditioner=prec_name,  # type: ignore[arg-type]
@@ -1783,401 +2379,115 @@ class Problem:
             linear=resolved_lin_cfg,
         )
 
-        @jax.jit
-        def _fused_nl(
-            p_in: Any,
-            bp_in: Any,
-            qp_in: Any,
-            cp_in: tuple[Any, ...],
-            u0_proj: jax.Array,
-            ext_load_in: jax.Array,
-            f_b_in: jax.Array,
-            g_full: jax.Array,
-            mask: jax.Array,
-            st_old: Any,
-            cst_old: tuple[Any, ...],
-        ) -> tuple[jax.Array, NonlinearSolveInfo, Any, tuple[Any, ...]]:
-            def residual_bc(u: jax.Array, arg_pack: Any) -> jax.Array:
-                p_a, bp_a, qp_a, cp_a = arg_pack
-                u_eff = jnp.where(mask, g_full, u)
-                r_raw = assemble_residual(
-                    self.space,
-                    self.physics,
-                    u_eff,
-                    p_a,
-                    external_load=ext_load_in,
-                    state=st_old,
-                    basis_params=bp_a,
-                    quad_params=qp_a,
-                    interior_body_load=f_b_in,
-                    contributions=self.contributions,
-                    contrib_params=cp_a,
-                    contrib_states=cst_old,
-                )
-                return jnp.where(mask, u - g_full, r_raw)
-
-            def tangent_solve_fn(
-                u: jax.Array, arg_pack: Any, rhs: jax.Array, *, transpose: bool = False
-            ) -> tuple[jax.Array, LinearSolveInfo]:
-                p_a, bp_a, qp_a, cp_a = arg_pack
-                u_eff = jnp.where(mask, g_full, u)
-                if resolved_lin_cfg.operator == "csr":
-                    assert pattern is not None
-                    K_raw = assemble_tangent_csr(
-                        self.space,
-                        self.physics,
-                        u_eff,
-                        p_a,
-                        state=st_old,
-                        basis_params=bp_a,
-                        quad_params=qp_a,
-                        interior_body_load=f_b_in,
-                        contributions=self.contributions,
-                        contrib_params=cp_a,
-                        contrib_states=cst_old,
-                        sparsity_pattern=pattern,
-                    )
-                    K_bc = apply_dirichlet_csr(K_raw, pattern, mask)
-                    if transpose and not sym:
-                        if method == "direct":
-                            return solve_direct(K_bc.todense().T, rhs, symmetric=False)
-                        return solve_linear(
-                            K_bc.rmatvec,
-                            rhs,
-                            resolved_lin_cfg,
-                            symmetric=False,
-                            block_size=block_size,
-                            diag=K_bc.diagonal(diag_idx=pattern.diag_idx),
-                            constrained_mask=mask,
-                            transpose_matvec=K_bc.matvec,
-                        )
-                    return solve_linear(
-                        K_bc,
-                        rhs,
-                        resolved_lin_cfg,
-                        symmetric=sym,
-                        block_size=block_size,
-                        diag_idx=pattern.diag_idx,
-                        rows=pattern.rows,
-                        constrained_mask=mask,
-                        transpose_matvec=K_bc.rmatvec,
-                    )
-
-                matvec = make_matrix_free_operator(
-                    self.space,
-                    self.physics,
-                    u_eff,
-                    p_a,
-                    mask,
-                    state=st_old,
-                    basis_params=bp_a,
-                    quad_params=qp_a,
-                    interior_body_load=f_b_in,
-                    contributions=self.contributions,
-                    contrib_params=cp_a,
-                    contrib_states=cst_old,
-                )
-                diag, nodal_blocks = self._mf_preconditioner_diag_and_blocks(
-                    u_eff, p_a, bp_a, f_b_in, st_old, cp_a, cst_old, mask, qp_in=qp_a
-                )
-                op = matvec
-                if transpose and not sym:
-                    zero_v = jnp.zeros_like(rhs)
-                    op = lambda v: jax.linear_transpose(matvec, zero_v)(v)[0]
-                return solve_linear(
-                    op,
-                    rhs,
-                    resolved_lin_cfg,
-                    symmetric=sym,
-                    block_size=block_size if not is_pg else 1,
-                    diag=diag,
-                    nodal_blocks=nodal_blocks,
-                    constrained_mask=mask,
-                )
-
-            u_sol, info = newton_solve(
-                residual_bc,
-                tangent_solve_fn,
-                u0_proj,
-                (p_in, bp_in, qp_in, cp_in),
-                resolved_nl_cfg,
-                symmetric=sym,
-            )
-            st_new = update_quadrature_state(
-                self.space,
-                self.physics,
-                u_sol,
-                st_old,
-                p_in,
-                basis_params=bp_in,
-                quad_params=qp_in,
-                interior_body_load=f_b_in,
-            )
-            cst_new = self._update_contrib_states(u_sol, cst_old, cp_in)
-            return u_sol, info, st_new, cst_new
-
-        self._jit_cache[key] = _fused_nl
-        return _fused_nl
-
-    def _get_nl_amg_step_jits(
-        self,
-        method: str,
-        lin_cfg: LinearSolverConfig,
-    ) -> tuple[Callable[..., jax.Array], Callable[..., CSRMatrix], Callable[..., tuple[jax.Array, LinearSolveInfo]]]:
-        res_key = ("nl_std_residual",)
-        res_fn = self._jit_cache.get(res_key)
-        if res_fn is None:
-            @jax.jit
-            def _res_jit(u, p_in, bp_in, cp_in, ext_load_in, f_b_in, g_full, mask, st_old, cst_old):
-                u_eff = jnp.where(mask, g_full, u)
-                r_raw = assemble_residual(
-                    self.space,
-                    self.physics,
-                    u_eff,
-                    p_in,
-                    external_load=ext_load_in,
-                    state=st_old,
-                    basis_params=bp_in,
-                    interior_body_load=f_b_in,
-                    contributions=self.contributions,
-                    contrib_params=cp_in,
-                    contrib_states=cst_old,
-                )
-                return jnp.where(mask, u - g_full, r_raw)
-
-            self._jit_cache[res_key] = _res_jit
-            res_fn = _res_jit
-
-        asm_key = ("nl_std_assemble_csr",)
-        asm_fn = self._jit_cache.get(asm_key)
-        if asm_fn is None:
-            pattern = self.sparsity_pattern
-
-            @jax.jit
-            def _asm_jit(u, p_in, bp_in, cp_in, f_b_in, g_full, mask, st_old, cst_old):
-                u_eff = jnp.where(mask, g_full, u)
-                K_raw = assemble_tangent_csr(
-                    self.space,
-                    self.physics,
-                    u_eff,
-                    p_in,
-                    state=st_old,
-                    basis_params=bp_in,
-                    interior_body_load=f_b_in,
-                    contributions=self.contributions,
-                    contrib_params=cp_in,
-                    contrib_states=cst_old,
-                    sparsity_pattern=pattern,
-                )
-                return apply_dirichlet_csr(K_raw, pattern, mask)
-
-            self._jit_cache[asm_key] = _asm_jit
-            asm_fn = _asm_jit
-
-        slv_key = (
-            "nl_amg_solve_only",
-            method,
-            lin_cfg.rtol,
-            lin_cfg.atol,
-            lin_cfg.max_iter,
-            lin_cfg.gmres_restart,
+        pattern = self.sparsity_pattern if is_csr else None
+        amg_hier = (
+            self._get_amg_hierarchy(constrained=False)
+            if (is_csr and method != "direct" and prec_name == "amg")
+            else None
         )
-        slv_fn = self._jit_cache.get(slv_key)
-        if slv_fn is None:
-            @jax.jit
-            def _slv_jit(K_bc, rhs, prec):
-                return _solve_csr_with_prec(K_bc, rhs, prec, method, "amg", lin_cfg, x0=None)
-
-            self._jit_cache[slv_key] = _slv_jit
-            slv_fn = _slv_jit
-
-        return res_fn, asm_fn, slv_fn
-
-    def _solve_nonlinear_standard(
-        self,
-        cfg: SolverConfig,
-        params: Any,
-        u0: jax.Array | None,
-        *,
-        ad_safe: bool = False,
-        ext_load: jax.Array | None = None,
-        interior_body_load: jax.Array | None = None,
-        state: Any = None,
-        basis_params: Any = None,
-        quad_params: Any = None,
-        contrib_params: tuple[Any, ...] = (),
-        contrib_states: tuple[Any, ...] | None = None,
-    ) -> tuple[jax.Array, NonlinearSolveInfo, Any, tuple[Any, ...]]:
-        mask = self._dirichlet.constrained_mask
-        g_full = self._dirichlet.full_values
-        ext_load_arr = self._external_load if ext_load is None else ext_load
-        f_b_arr = self._interior_body_load if interior_body_load is None else interior_body_load
-        bp = self._resolve_basis_params(basis_params)
-        qp = quad_params
-        st_old = self.init_state() if (self.physics.is_stateful and state is None) else state
-        cst_old = self._resolve_contrib_states(contrib_states)
-        block_size = self.space.node_block_size
-        is_pg = self.space.is_petrov_galerkin
-        sym = self.effective_is_symmetric
-
-        nl_cfg = cfg.to_nonlinear_config()
-        lin_cfg = nl_cfg.linear
-        pattern = self.sparsity_pattern if lin_cfg.operator == "csr" else None
-        if ad_safe and lin_cfg.preconditioner == "amg":
-            lin_cfg = replace(lin_cfg, preconditioner="auto")
-            nl_cfg = replace(nl_cfg, linear=lin_cfg)
 
         u0_raw = self.space.zeros() if u0 is None else jnp.asarray(u0, dtype=jnp.float64)
         u0_proj = jnp.where(mask, g_full, u0_raw)
 
-        if not ad_safe:
-            is_csr = lin_cfg.operator == "csr"
-            method, prec_name = resolve_solver_choices(
-                n_dofs=self.space.n_dofs,
-                config=lin_cfg,
-                is_csr=is_csr,
-                symmetric=sym,
-                block_size=block_size,
-                has_diag=True,
-                has_nodal_blocks=(block_size > 1 and not is_pg),
-                reuse_operator=False,
-                traced=False,
-            )
-            if not (is_csr and method != "direct" and prec_name == "amg"):
-                fused_nl = self._get_nonlinear_std_fused_jit(nl_cfg, method, prec_name)
-                return fused_nl(
-                    params, bp, qp, contrib_params, u0_proj, ext_load_arr, f_b_arr, g_full, mask, st_old, cst_old
-                )
-
-            if qp is None:
-                res_jit, asm_jit, slv_jit = self._get_nl_amg_step_jits(method, lin_cfg)
-
-                def residual_bc_amg(u: jax.Array, arg_pack: Any) -> jax.Array:
-                    p_a, bp_a, cp_a = arg_pack
-                    return res_jit(u, p_a, bp_a, cp_a, ext_load_arr, f_b_arr, g_full, mask, st_old, cst_old)
-
-                def tangent_solve_amg(
-                    u: jax.Array, arg_pack: Any, rhs: jax.Array, *, transpose: bool = False
-                ) -> tuple[jax.Array, LinearSolveInfo]:
-                    p_a, bp_a, cp_a = arg_pack
-                    K_bc = asm_jit(u, p_a, bp_a, cp_a, f_b_arr, g_full, mask, st_old, cst_old)
-                    if transpose and not sym:
-                        assert pattern is not None
-                        return solve_linear(
-                            K_bc.rmatvec,
-                            rhs,
-                            lin_cfg,
-                            symmetric=False,
-                            block_size=block_size,
-                            diag=K_bc.diagonal(diag_idx=pattern.diag_idx),
-                            constrained_mask=mask,
-                            transpose_matvec=K_bc.matvec,
-                        )
-                    prec = SmoothedAggregationAMG.from_csr(
-                        K_bc,
-                        block_size=block_size,
-                        constrained_mask=mask,
-                    )
-                    return slv_jit(K_bc, rhs, prec)
-
-                u_sol, info = newton_solve(
-                    residual_bc_amg,
-                    tangent_solve_amg,
-                    u0_proj,
-                    (params, bp, contrib_params),
-                    nl_cfg,
-                    symmetric=sym,
-                )
-                if self.effective_is_stateful:
-                    st_new, cst_new = self._get_state_update_jit()(
-                        u_sol, st_old, params, bp, f_b_arr, cst_old, contrib_params
-                    )
-                else:
-                    st_new, cst_new = None, tuple(None for _ in self.contributions)
-                return u_sol, info, st_new, cst_new
-
         def residual_bc(u: jax.Array, bundle: Any) -> jax.Array:
-            p_in, bp_in, qp_in, cp_in, st_in, cst_in, ext_in, fb_in = bundle
-            u_eff = jnp.where(mask, g_full, u)
+            p_a, bp_a, qp_a, cp_a, st_a, cst_a, ext_a, fb_a, g_a, verts_a = bundle
+            u_eff = jnp.where(mask, g_a, u)
             r_raw = assemble_residual(
                 self.space,
                 self.physics,
                 u_eff,
-                p_in,
-                external_load=ext_in,
-                state=st_in,
-                basis_params=bp_in,
-                quad_params=qp_in,
-                interior_body_load=fb_in,
+                p_a,
+                external_load=ext_a,
+                state=st_a,
+                basis_params=bp_a,
+                quad_params=qp_a,
+                interior_body_load=fb_a,
                 contributions=self.contributions,
-                contrib_params=cp_in,
-                contrib_states=cst_in,
+                contrib_params=cp_a,
+                contrib_states=cst_a,
+                vertices=verts_a,
             )
-            return jnp.where(mask, u - g_full, r_raw)
+            return jnp.where(mask, u - g_a, r_raw)
 
         def tangent_solve_fn(
             u: jax.Array, bundle: Any, rhs: jax.Array, *, transpose: bool = False
         ) -> tuple[jax.Array, LinearSolveInfo]:
-            p_in, bp_in, qp_in, cp_in, st_in, cst_in, _, fb_in = bundle
-            u_eff = jnp.where(mask, g_full, u)
-            if lin_cfg.operator == "csr":
+            p_a, bp_a, qp_a, cp_a, st_a, cst_a, _, fb_a, g_a, verts_a = bundle
+            u_eff = jnp.where(mask, g_a, u)
+            if is_csr:
                 assert pattern is not None
                 K_raw = assemble_tangent_csr(
                     self.space,
                     self.physics,
                     u_eff,
-                    p_in,
-                    state=st_in,
-                    basis_params=bp_in,
-                    quad_params=qp_in,
-                    interior_body_load=fb_in,
+                    p_a,
+                    state=st_a,
+                    basis_params=bp_a,
+                    quad_params=qp_a,
+                    interior_body_load=fb_a,
                     contributions=self.contributions,
-                    contrib_params=cp_in,
-                    contrib_states=cst_in,
+                    contrib_params=cp_a,
+                    contrib_states=cst_a,
                     sparsity_pattern=pattern,
+                    vertices=verts_a,
                 )
                 K_bc = apply_dirichlet_csr(K_raw, pattern, mask)
                 if transpose and not sym:
-                    if lin_cfg.method == "direct":
+                    if method == "direct":
                         return solve_direct(K_bc.todense().T, rhs, symmetric=False)
+                    prec = build_jax_preconditioner(
+                        prec_name,
+                        K_bc,
+                        block_size=block_size,
+                        diag_idx=pattern.diag_idx,
+                        rows=pattern.rows,
+                        constrained_mask=mask,
+                        amg_hierarchy=amg_hier,
+                    )
+                    if isinstance(prec, BlockJacobiPreconditioner):
+                        prec = BlockJacobiPreconditioner(
+                            inv_blocks=jnp.swapaxes(prec.inv_blocks, -1, -2)
+                        )
                     return solve_linear(
                         K_bc.rmatvec,
                         rhs,
-                        lin_cfg,
+                        resolved_lin_cfg,
+                        preconditioner=prec,
                         symmetric=False,
                         block_size=block_size,
-                        diag=K_bc.diagonal(diag_idx=pattern.diag_idx),
                         constrained_mask=mask,
                         transpose_matvec=K_bc.matvec,
                     )
                 return solve_linear(
                     K_bc,
                     rhs,
-                    lin_cfg,
+                    resolved_lin_cfg,
                     symmetric=sym,
                     block_size=block_size,
                     diag_idx=pattern.diag_idx,
                     rows=pattern.rows,
                     constrained_mask=mask,
                     transpose_matvec=K_bc.rmatvec,
+                    amg_hierarchy=amg_hier,
                 )
 
             matvec = make_matrix_free_operator(
                 self.space,
                 self.physics,
                 u_eff,
-                p_in,
+                p_a,
                 mask,
-                state=st_in,
-                basis_params=bp_in,
-                quad_params=qp_in,
-                interior_body_load=fb_in,
+                state=st_a,
+                basis_params=bp_a,
+                quad_params=qp_a,
+                interior_body_load=fb_a,
                 contributions=self.contributions,
-                contrib_params=cp_in,
-                contrib_states=cst_in,
+                contrib_params=cp_a,
+                contrib_states=cst_a,
+                vertices=verts_a,
             )
             diag, nodal_blocks = self._mf_preconditioner_diag_and_blocks(
-                u_eff, p_in, bp_in, fb_in, st_in, cp_in, cst_in, mask, qp_in=qp_in
+                u_eff, p_a, bp_a, fb_a, st_a, cp_a, cst_a, mask, qp_in=qp_a, vertices=verts_a
             )
             op = matvec
             if transpose and not sym:
@@ -2186,7 +2496,7 @@ class Problem:
             return solve_linear(
                 op,
                 rhs,
-                lin_cfg,
+                resolved_lin_cfg,
                 symmetric=sym,
                 block_size=block_size if not is_pg else 1,
                 diag=diag,
@@ -2194,12 +2504,13 @@ class Problem:
                 constrained_mask=mask,
             )
 
+        bundle = (p, bp, qp, cp, st_old, cst_old, ext_load, f_b, g_full, vertices)
         u_sol, info = newton_solve(
             residual_bc,
             tangent_solve_fn,
             u0_proj,
-            (params, bp, qp, contrib_params, st_old, cst_old, ext_load_arr, f_b_arr),
-            nl_cfg,
+            bundle,
+            resolved_nl_cfg,
             symmetric=sym,
         )
         st_new = update_quadrature_state(
@@ -2207,210 +2518,190 @@ class Problem:
             self.physics,
             u_sol,
             st_old,
-            params,
+            p,
             basis_params=bp,
             quad_params=qp,
-            interior_body_load=f_b_arr,
+            interior_body_load=f_b,
+            vertices=vertices,
         )
-        cst_new = self._update_contrib_states(u_sol, cst_old, contrib_params)
+        cst_new = self._update_contrib_states(u_sol, cst_old, cp)
         return u_sol, info, st_new, cst_new
 
-    def _solve_nonlinear_constrained(
+    def _solve_nonlinear_constrained_core(
         self,
         cfg: SolverConfig,
-        params: Any,
+        p: Any,
+        bp: Any,
+        qp: Any,
+        cp: tuple[Any, ...],
         u0: jax.Array | None,
-        *,
-        ad_safe: bool = False,
-        T_dense: jax.Array | None = None,
-        ext_load: jax.Array | None = None,
-        interior_body_load: jax.Array | None = None,
-        state: Any = None,
-        basis_params: Any = None,
-        quad_params: Any = None,
-        contrib_params: tuple[Any, ...] = (),
-        contrib_states: tuple[Any, ...] | None = None,
+        ext_load: jax.Array,
+        f_b: jax.Array | tuple[jax.Array, ...],
+        g_eff: jax.Array,
+        st_old: Any,
+        cst_old: tuple[Any, ...],
+        vertices: jax.Array | None,
     ) -> tuple[jax.Array, NonlinearSolveInfo, Any, tuple[Any, ...]]:
         assert self._constraint_system is not None
         cs = self._constraint_system
+        if cs.n_reduced == 0:
+            st_new = update_quadrature_state(
+                self.space,
+                self.physics,
+                g_eff,
+                st_old,
+                p,
+                basis_params=bp,
+                quad_params=qp,
+                interior_body_load=f_b,
+                vertices=vertices,
+            )
+            cst_new = self._update_contrib_states(g_eff, cst_old, cp)
+            return g_eff, _zero_reduced_nonlinear_info(), st_new, cst_new
+
         nl_cfg = cfg.to_nonlinear_config()
         lin_cfg = nl_cfg.linear
-        if ad_safe and lin_cfg.preconditioner == "amg":
-            lin_cfg = replace(lin_cfg, preconditioner="auto")
-            nl_cfg = replace(nl_cfg, linear=lin_cfg)
-        ext_load_arr = self._external_load if ext_load is None else ext_load
-        f_b_arr = self._interior_body_load if interior_body_load is None else interior_body_load
-        bp = self._resolve_basis_params(basis_params)
-        qp = quad_params
-        st_old = self.init_state() if (self.physics.is_stateful and state is None) else state
-        cst_old = self._resolve_contrib_states(contrib_states)
+        is_csr = lin_cfg.operator == "csr"
         sym = self.effective_is_symmetric
+
+        method, prec_name = resolve_solver_choices(
+            n_dofs=cs.n_reduced,
+            config=lin_cfg,
+            is_csr=is_csr,
+            symmetric=sym,
+            block_size=1,
+            has_diag=True,
+            has_nodal_blocks=False,
+            reuse_operator=False,
+            traced=True,
+        )
+        resolved_lin_cfg = LinearSolverConfig(
+            method=method,  # type: ignore[arg-type]
+            preconditioner=prec_name,  # type: ignore[arg-type]
+            operator=lin_cfg.operator,
+            rtol=lin_cfg.rtol,
+            atol=lin_cfg.atol,
+            max_iter=lin_cfg.max_iter,
+            gmres_restart=lin_cfg.gmres_restart,
+        )
+        resolved_nl_cfg = NonlinearSolverConfig(
+            max_iter=nl_cfg.max_iter,
+            rtol=nl_cfg.rtol,
+            atol=nl_cfg.atol,
+            line_search=nl_cfg.line_search,
+            line_search_c=nl_cfg.line_search_c,
+            line_search_max_steps=nl_cfg.line_search_max_steps,
+            linear=resolved_lin_cfg,
+        )
+
+        pattern = self.sparsity_pattern if is_csr else None
+        plan = self._get_constraint_reduction_plan() if is_csr else None
+        amg_hier = (
+            self._get_amg_hierarchy(constrained=True)
+            if (is_csr and method != "direct" and prec_name == "amg")
+            else None
+        )
 
         u0_full = self.space.zeros() if u0 is None else jnp.asarray(u0, dtype=jnp.float64)
         u0_red = cs.reduce_initial_guess(u0_full)
 
-        if not ad_safe and lin_cfg.operator == "csr" and qp is None:
-            res_key = ("nl_constrained_res",)
-            res_jit = self._jit_cache.get(res_key)
-            if res_jit is None:
-                @jax.jit
-                def _res_c_jit(u_red_in, p_in, bp_in, cp_in, ext_in, fb_in, st_in, cst_in):
-                    u_full = cs.prolongate(u_red_in)
-                    r_full = assemble_residual(
-                        self.space,
-                        self.physics,
-                        u_full,
-                        p_in,
-                        external_load=ext_in,
-                        state=st_in,
-                        basis_params=bp_in,
-                        interior_body_load=fb_in,
-                        contributions=self.contributions,
-                        contrib_params=cp_in,
-                        contrib_states=cst_in,
-                    )
-                    return cs.restrict_residual(r_full)
-
-                self._jit_cache[res_key] = _res_c_jit
-                res_jit = _res_c_jit
-
-            asm_key = ("nl_constrained_asm",)
-            asm_jit = self._jit_cache.get(asm_key)
-            if asm_jit is None:
-                pattern = self.sparsity_pattern
-
-                @jax.jit
-                def _asm_c_jit(u_red_in, p_in, bp_in, cp_in, fb_in, st_in, cst_in):
-                    u_full = cs.prolongate(u_red_in)
-                    return assemble_tangent_csr(
-                        self.space,
-                        self.physics,
-                        u_full,
-                        p_in,
-                        state=st_in,
-                        basis_params=bp_in,
-                        interior_body_load=fb_in,
-                        contributions=self.contributions,
-                        contrib_params=cp_in,
-                        contrib_states=cst_in,
-                        sparsity_pattern=pattern,
-                    )
-
-                self._jit_cache[asm_key] = _asm_c_jit
-                asm_jit = _asm_c_jit
-
-            def residual_red(u_red: jax.Array, arg_pack: Any) -> jax.Array:
-                p_a, bp_a, cp_a = arg_pack
-                return res_jit(u_red, p_a, bp_a, cp_a, ext_load_arr, f_b_arr, st_old, cst_old)
-
-            def tangent_solve_red(
-                u_red: jax.Array, arg_pack: Any, rhs: jax.Array, *, transpose: bool = False
-            ) -> tuple[jax.Array, LinearSolveInfo]:
-                p_a, bp_a, cp_a = arg_pack
-                K_raw = asm_jit(u_red, p_a, bp_a, cp_a, f_b_arr, st_old, cst_old)
-                K_red = cs.reduce_matrix_csr(K_raw)
-                if transpose and not sym:
-                    if lin_cfg.method == "direct":
-                        return solve_direct(K_red.todense().T, rhs, symmetric=False)
-                    return solve_linear(
-                        K_red.rmatvec,
-                        rhs,
-                        lin_cfg,
-                        symmetric=False,
-                        block_size=1,
-                        diag=K_red.diagonal(),
-                        transpose_matvec=K_red.matvec,
-                    )
-                return solve_linear(
-                    K_red,
-                    rhs,
-                    lin_cfg,
-                    symmetric=sym,
-                    block_size=1,
-                    transpose_matvec=K_red.rmatvec,
-                )
-
-            u_red_star, info = newton_solve(
-                residual_red,
-                tangent_solve_red,
-                u0_red,
-                (params, bp, contrib_params),
-                nl_cfg,
-                symmetric=sym,
-            )
-            u_full_star = cs.prolongate(u_red_star)
-            if self.effective_is_stateful:
-                st_new, cst_new = self._get_state_update_jit()(
-                    u_full_star, st_old, params, bp, f_b_arr, cst_old, contrib_params
-                )
-            else:
-                st_new, cst_new = None, tuple(None for _ in self.contributions)
-            return u_full_star, info, st_new, cst_new
-
-        pattern = self.sparsity_pattern if lin_cfg.operator == "csr" else None
-
         def residual_red(u_red: jax.Array, bundle: Any) -> jax.Array:
-            p_in, bp_in, qp_in, cp_in, st_in, cst_in, ext_in, fb_in = bundle
-            u_full = cs.prolongate(u_red)
+            p_a, bp_a, qp_a, cp_a, st_a, cst_a, ext_a, fb_a, g_a, verts_a = bundle
+            u_full = cs.prolongate(u_red, g=g_a)
             r_full = assemble_residual(
                 self.space,
                 self.physics,
                 u_full,
-                p_in,
-                external_load=ext_in,
-                state=st_in,
-                basis_params=bp_in,
-                quad_params=qp_in,
-                interior_body_load=fb_in,
+                p_a,
+                external_load=ext_a,
+                state=st_a,
+                basis_params=bp_a,
+                quad_params=qp_a,
+                interior_body_load=fb_a,
                 contributions=self.contributions,
-                contrib_params=cp_in,
-                contrib_states=cst_in,
+                contrib_params=cp_a,
+                contrib_states=cst_a,
+                vertices=verts_a,
             )
             return cs.restrict_residual(r_full)
 
         def tangent_solve_red(
             u_red: jax.Array, bundle: Any, rhs: jax.Array, *, transpose: bool = False
         ) -> tuple[jax.Array, LinearSolveInfo]:
-            p_in, bp_in, qp_in, cp_in, st_in, cst_in, _, fb_in = bundle
-            u_full = cs.prolongate(u_red)
-            if ad_safe and lin_cfg.method == "direct" and lin_cfg.operator == "csr":
+            p_a, bp_a, qp_a, cp_a, st_a, cst_a, _, fb_a, g_a, verts_a = bundle
+            u_full = cs.prolongate(u_red, g=g_a)
+            if is_csr:
+                assert pattern is not None and plan is not None
                 K_raw = assemble_tangent_csr(
                     self.space,
                     self.physics,
                     u_full,
-                    p_in,
-                    state=st_in,
-                    basis_params=bp_in,
-                    quad_params=qp_in,
-                    interior_body_load=fb_in,
+                    p_a,
+                    state=st_a,
+                    basis_params=bp_a,
+                    quad_params=qp_a,
+                    interior_body_load=fb_a,
                     contributions=self.contributions,
-                    contrib_params=cp_in,
-                    contrib_states=cst_in,
+                    contrib_params=cp_a,
+                    contrib_states=cst_a,
                     sparsity_pattern=pattern,
+                    vertices=verts_a,
                 )
-                T_mat = cs.T.todense() if T_dense is None else T_dense
-                K_red_dense = T_mat.T @ (K_raw.todense() @ T_mat)
+                K_red = cs.reduce_matrix_csr_jax(K_raw, plan)
                 if transpose and not sym:
-                    K_red_dense = K_red_dense.T
-                return solve_direct(
-                    K_red_dense, rhs, symmetric=(sym and not transpose)
+                    if method == "direct":
+                        return solve_direct(K_red.todense().T, rhs, symmetric=False)
+                    prec = build_jax_preconditioner(
+                        prec_name,
+                        K_red,
+                        block_size=1,
+                        diag_idx=plan.red_pattern.diag_idx,
+                        rows=plan.red_pattern.rows,
+                        amg_hierarchy=amg_hier,
+                    )
+                    return solve_linear(
+                        K_red.rmatvec,
+                        rhs,
+                        resolved_lin_cfg,
+                        preconditioner=prec,
+                        symmetric=False,
+                        block_size=1,
+                        transpose_matvec=K_red.matvec,
+                    )
+                return solve_linear(
+                    K_red,
+                    rhs,
+                    resolved_lin_cfg,
+                    symmetric=sym,
+                    block_size=1,
+                    diag_idx=plan.red_pattern.diag_idx,
+                    rows=plan.red_pattern.rows,
+                    transpose_matvec=K_red.rmatvec,
+                    amg_hierarchy=amg_hier,
                 )
 
             full_mv = make_matrix_free_operator(
                 self.space,
                 self.physics,
                 u_full,
-                p_in,
+                p_a,
                 None,
-                state=st_in,
-                basis_params=bp_in,
-                quad_params=qp_in,
-                interior_body_load=fb_in,
+                state=st_a,
+                basis_params=bp_a,
+                quad_params=qp_a,
+                interior_body_load=fb_a,
                 contributions=self.contributions,
-                contrib_params=cp_in,
-                contrib_states=cst_in,
+                contrib_params=cp_a,
+                contrib_states=cst_a,
+                vertices=verts_a,
             )
             red_mv = cs.reduce_matvec(full_mv)
+            diag_red = None
+            if prec_name in ("jacobi", "chebyshev"):
+                diag_full, _ = self._mf_preconditioner_diag_and_blocks(
+                    u_full, p_a, bp_a, fb_a, st_a, cp_a, cst_a, None, qp_in=qp_a, vertices=verts_a
+                )
+                diag_red = cs.reduce_diagonal_jax(diag_full)
             op = red_mv
             if transpose and not sym:
                 zero_v = jnp.zeros_like(rhs)
@@ -2418,31 +2709,34 @@ class Problem:
             return solve_linear(
                 op,
                 rhs,
-                lin_cfg,
+                resolved_lin_cfg,
                 symmetric=sym,
                 block_size=1,
+                diag=diag_red,
             )
 
+        bundle = (p, bp, qp, cp, st_old, cst_old, ext_load, f_b, g_eff, vertices)
         u_red_star, info = newton_solve(
             residual_red,
             tangent_solve_red,
             u0_red,
-            (params, bp, qp, contrib_params, st_old, cst_old, ext_load_arr, f_b_arr),
-            nl_cfg,
+            bundle,
+            resolved_nl_cfg,
             symmetric=sym,
         )
-        u_full_star = cs.prolongate(u_red_star)
+        u_full_star = cs.prolongate(u_red_star, g=g_eff)
         st_new = update_quadrature_state(
             self.space,
             self.physics,
             u_full_star,
             st_old,
-            params,
+            p,
             basis_params=bp,
             quad_params=qp,
-            interior_body_load=f_b_arr,
+            interior_body_load=f_b,
+            vertices=vertices,
         )
-        cst_new = self._update_contrib_states(u_full_star, cst_old, contrib_params)
+        cst_new = self._update_contrib_states(u_full_star, cst_old, cp)
         return u_full_star, info, st_new, cst_new
 
     def _build_picard_callbacks(
@@ -2451,8 +2745,9 @@ class Problem:
         method: str,
         prec_name: str,
         pattern: SparsityPattern | None,
-        g_full: jax.Array,
         mask: jax.Array,
+        *,
+        amg_hier: AMGSymbolicHierarchy | None = None,
     ):
         block_size = self.space.node_block_size
         is_pg = self.space.is_petrov_galerkin
@@ -2468,8 +2763,8 @@ class Problem:
         )
 
         def residual_bc(u: jax.Array, bundle: Any) -> jax.Array:
-            phys_p, bas_p, quad_p, cp_in, st_in, cst_in, ext_load_in, f_b_in = bundle
-            u_eff = jnp.where(mask, g_full, u)
+            phys_p, bas_p, quad_p, cp_in, st_in, cst_in, ext_load_in, f_b_in, g_in, verts_in = bundle
+            u_eff = jnp.where(mask, g_in, u)
             r_raw = assemble_residual(
                 self.space,
                 self.physics,
@@ -2483,14 +2778,15 @@ class Problem:
                 contributions=self.contributions,
                 contrib_params=cp_in,
                 contrib_states=cst_in,
+                vertices=verts_in,
             )
-            return jnp.where(mask, u - g_full, r_raw)
+            return jnp.where(mask, u - g_in, r_raw)
 
         def lagged_solve_fn(
             u_lag: jax.Array, bundle: Any, rhs: jax.Array, *, transpose: bool = False
         ) -> tuple[jax.Array, LinearSolveInfo]:
-            phys_p, bas_p, quad_p, cp_in, st_in, cst_in, _, f_b_in = bundle
-            u_eff = jnp.where(mask, g_full, u_lag)
+            phys_p, bas_p, quad_p, cp_in, st_in, cst_in, _, f_b_in, g_in, verts_in = bundle
+            u_eff = jnp.where(mask, g_in, u_lag)
             if resolved_lin.operator == "csr":
                 assert pattern is not None
                 K_raw = assemble_tangent_csr(
@@ -2506,18 +2802,32 @@ class Problem:
                     contrib_params=cp_in,
                     contrib_states=cst_in,
                     sparsity_pattern=pattern,
+                    vertices=verts_in,
                 )
                 K_bc = apply_dirichlet_csr(K_raw, pattern, mask)
                 if transpose and not sym:
                     if method == "direct":
                         return solve_direct(K_bc.todense().T, rhs, symmetric=False)
+                    prec = build_jax_preconditioner(
+                        prec_name,
+                        K_bc,
+                        block_size=block_size,
+                        diag_idx=pattern.diag_idx,
+                        rows=pattern.rows,
+                        constrained_mask=mask,
+                        amg_hierarchy=amg_hier,
+                    )
+                    if isinstance(prec, BlockJacobiPreconditioner):
+                        prec = BlockJacobiPreconditioner(
+                            inv_blocks=jnp.swapaxes(prec.inv_blocks, -1, -2)
+                        )
                     return solve_linear(
                         K_bc.rmatvec,
                         rhs,
                         resolved_lin,
+                        preconditioner=prec,
                         symmetric=False,
-                        block_size=1,
-                        diag=K_bc.diagonal(diag_idx=pattern.diag_idx),
+                        block_size=block_size,
                         constrained_mask=mask,
                         transpose_matvec=K_bc.matvec,
                     )
@@ -2531,6 +2841,7 @@ class Problem:
                     rows=pattern.rows,
                     constrained_mask=mask,
                     transpose_matvec=K_bc.rmatvec,
+                    amg_hierarchy=amg_hier,
                 )
 
             matvec = make_matrix_free_operator(
@@ -2546,9 +2857,10 @@ class Problem:
                 contributions=self.contributions,
                 contrib_params=cp_in,
                 contrib_states=cst_in,
+                vertices=verts_in,
             )
             diag, nodal_blocks = self._mf_preconditioner_diag_and_blocks(
-                u_eff, phys_p, bas_p, f_b_in, st_in, cp_in, cst_in, mask, qp_in=quad_p
+                u_eff, phys_p, bas_p, f_b_in, st_in, cp_in, cst_in, mask, qp_in=quad_p, vertices=verts_in
             )
             op = matvec
             if transpose and not sym:
@@ -2572,8 +2884,8 @@ class Problem:
             def adjoint_prec_fn(
                 u_star: jax.Array, bundle: Any, *, transpose: bool = False
             ) -> Any:
-                phys_p, bas_p, quad_p, cp_in, st_in, cst_in, _, f_b_in = bundle
-                u_eff = jnp.where(mask, g_full, u_star)
+                phys_p, bas_p, quad_p, cp_in, st_in, cst_in, _, f_b_in, g_in, verts_in = bundle
+                u_eff = jnp.where(mask, g_in, u_star)
                 K_raw = assemble_tangent_csr(
                     self.space,
                     self.physics,
@@ -2587,6 +2899,7 @@ class Problem:
                     contrib_params=cp_in,
                     contrib_states=cst_in,
                     sparsity_pattern=pattern,
+                    vertices=verts_in,
                 )
                 K_bc = apply_dirichlet_csr(K_raw, pattern, mask)
                 p_obj = build_jax_preconditioner(
@@ -2596,6 +2909,7 @@ class Problem:
                     diag_idx=pattern.diag_idx,
                     rows=pattern.rows,
                     constrained_mask=mask,
+                    amg_hierarchy=amg_hier,
                 )
                 if transpose and isinstance(p_obj, BlockJacobiPreconditioner):
                     return BlockJacobiPreconditioner(
@@ -2605,91 +2919,22 @@ class Problem:
 
         return residual_bc, lagged_solve_fn, adjoint_prec_fn
 
-    def _get_picard_std_fused_jit(
-        self,
-        pic_cfg: PicardSolverConfig,
-        method: str,
-        prec_name: str,
-    ) -> Callable[..., tuple[jax.Array, NonlinearSolveInfo, Any, tuple[Any, ...]]]:
-        lin_cfg = pic_cfg.linear
-        key = (
-            "picard_std_fused",
-            method,
-            prec_name,
-            lin_cfg.operator,
-            lin_cfg.rtol,
-            lin_cfg.atol,
-            lin_cfg.max_iter,
-            lin_cfg.gmres_restart,
-            pic_cfg.max_iter,
-            pic_cfg.rtol,
-            pic_cfg.atol,
-            pic_cfg.relaxation,
-            pic_cfg.backtracking,
-            pic_cfg.backtracking_max_steps,
-        )
-        fn = self._jit_cache.get(key)
-        if fn is not None:
-            return fn
-
-        pattern = self.sparsity_pattern if lin_cfg.operator == "csr" else None
-
-        @jax.jit
-        def _fused_picard(
-            bundle: Any,
-            u0_proj: jax.Array,
-            g_full: jax.Array,
-            mask: jax.Array,
-        ) -> tuple[jax.Array, NonlinearSolveInfo, Any, tuple[Any, ...]]:
-            phys_p, bas_p, quad_p, cp_in, st_in, cst_in, _, f_b_in = bundle
-            residual_bc, lagged_solve_fn, adjoint_prec_fn = self._build_picard_callbacks(
-                pic_cfg, method, prec_name, pattern, g_full, mask
-            )
-            u_sol, info = picard_solve(
-                residual_bc,
-                lagged_solve_fn,
-                u0_proj,
-                bundle,
-                pic_cfg,
-                adjoint_preconditioner_fn=adjoint_prec_fn,
-            )
-            st_new = update_quadrature_state(
-                self.space,
-                self.physics,
-                u_sol,
-                st_in,
-                phys_p,
-                basis_params=bas_p,
-                quad_params=quad_p,
-                interior_body_load=f_b_in,
-            )
-            cst_new = self._update_contrib_states(u_sol, cst_in, cp_in)
-            return u_sol, info, st_new, cst_new
-
-        self._jit_cache[key] = _fused_picard
-        return _fused_picard
-
-    def _solve_picard_standard(
+    def _solve_picard_standard_core(
         self,
         cfg: SolverConfig,
-        params: Any,
-        basis_params: Any,
+        p: Any,
+        bp: Any,
+        qp: Any,
+        cp: tuple[Any, ...],
         u0: jax.Array | None,
-        *,
-        ad_safe: bool = False,
-        ext_load: jax.Array | None = None,
-        interior_body_load: jax.Array | None = None,
-        state: Any = None,
-        quad_params: Any = None,
-        contrib_params: tuple[Any, ...] = (),
-        contrib_states: tuple[Any, ...] | None = None,
+        ext_load: jax.Array,
+        f_b: jax.Array | tuple[jax.Array, ...],
+        g_full: jax.Array,
+        mask: jax.Array,
+        st_old: Any,
+        cst_old: tuple[Any, ...],
+        vertices: jax.Array | None,
     ) -> tuple[jax.Array, NonlinearSolveInfo, Any, tuple[Any, ...]]:
-        mask = self._dirichlet.constrained_mask
-        g_full = self._dirichlet.full_values
-        ext_load_arr = self._external_load if ext_load is None else ext_load
-        f_b_arr = self._interior_body_load if interior_body_load is None else interior_body_load
-        st_old = self.init_state() if (self.physics.is_stateful and state is None) else state
-        cst_old = self._resolve_contrib_states(contrib_states)
         pic_cfg = cfg.to_picard_config()
         lin_cfg = pic_cfg.linear
         is_csr = lin_cfg.operator == "csr"
@@ -2705,22 +2950,21 @@ class Problem:
             has_diag=True,
             has_nodal_blocks=(block_size > 1 and not self.space.is_petrov_galerkin),
             reuse_operator=False,
-            traced=ad_safe,
+            traced=True,
         )
-        if prec_name == "amg":
-            prec_name = "block_jacobi" if (block_size > 1 and not self.space.is_petrov_galerkin) else "jacobi"
+        pattern = self.sparsity_pattern if is_csr else None
+        amg_hier = (
+            self._get_amg_hierarchy(constrained=False)
+            if (is_csr and method != "direct" and prec_name == "amg")
+            else None
+        )
 
         u0_raw = self.space.zeros() if u0 is None else jnp.asarray(u0, dtype=jnp.float64)
         u0_proj = jnp.where(mask, g_full, u0_raw)
-        bundle = (params, basis_params, quad_params, contrib_params, st_old, cst_old, ext_load_arr, f_b_arr)
+        bundle = (p, bp, qp, cp, st_old, cst_old, ext_load, f_b, g_full, vertices)
 
-        if not ad_safe:
-            fused = self._get_picard_std_fused_jit(pic_cfg, method, prec_name)
-            return fused(bundle, u0_proj, g_full, mask)
-
-        pattern = self.sparsity_pattern if is_csr else None
         residual_bc, lagged_solve_fn, adjoint_prec_fn = self._build_picard_callbacks(
-            pic_cfg, method, prec_name, pattern, g_full, mask
+            pic_cfg, method, prec_name, pattern, mask, amg_hier=amg_hier
         )
         u_sol, info = picard_solve(
             residual_bc,
@@ -2735,13 +2979,497 @@ class Problem:
             self.physics,
             u_sol,
             st_old,
-            params,
-            basis_params=basis_params,
-            quad_params=quad_params,
-            interior_body_load=f_b_arr,
+            p,
+            basis_params=bp,
+            quad_params=qp,
+            interior_body_load=f_b,
+            vertices=vertices,
         )
-        cst_new = self._update_contrib_states(u_sol, cst_old, contrib_params)
+        cst_new = self._update_contrib_states(u_sol, cst_old, cp)
         return u_sol, info, st_new, cst_new
+
+    def _solve_core(
+        self,
+        cfg: SolverConfig,
+        p: Any,
+        bp: Any,
+        qp: Any,
+        cp: tuple[Any, ...],
+        st_in: Any,
+        cst_in: tuple[Any, ...],
+        u0_in: jax.Array | None,
+        scale_arr: jax.Array,
+        vertices: jax.Array | None,
+        dirichlet_values: Any,
+        neumann_values: Any,
+        *,
+        use_default_quad: bool,
+        reuse_operator: bool,
+        traced_choice: bool,
+        recover_interior: bool = True,
+        base_external_load: jax.Array | None = None,
+        base_interior_body_load: jax.Array | tuple[jax.Array, ...] | None = None,
+        base_neumann_load: jax.Array | None = None,
+        base_dirichlet_values: jax.Array | None = None,
+        base_dirichlet_mask: jax.Array | None = None,
+    ) -> Solution:
+        """Pure-functional end-to-end solve kernel (zero side effects, directly JIT/AD/scan-able)."""
+        ext_load, f_b = self._compute_loads(
+            qp,
+            load_scale=scale_arr,
+            use_default_quad=use_default_quad,
+            vertices=vertices,
+            neumann_values=neumann_values,
+            base_external_load=base_external_load,
+            base_interior_body_load=base_interior_body_load,
+            base_neumann_load=base_neumann_load,
+        )
+        verts_arr = None if vertices is None else jnp.asarray(vertices, dtype=jnp.float64)
+        st_old = self.init_state() if (self.physics.is_stateful and st_in is None) else st_in
+        cst_old = cst_in
+        st_new: Any = None
+        cst_new: tuple[Any, ...] = tuple(None for _ in self.contributions)
+        cs = self._constraint_system
+        mask_eff = (
+            self._dirichlet.constrained_mask
+            if base_dirichlet_mask is None
+            else base_dirichlet_mask
+        )
+
+        def _resolve_g_full() -> jax.Array:
+            if (
+                dirichlet_values is None
+                and base_dirichlet_values is not None
+                and (verts_arr is None or not any(callable(bc.value) for bc in self.dirichlet_bcs))
+            ):
+                return base_dirichlet_values
+            return self._compute_dirichlet_values(dirichlet_values, verts_arr)
+
+        if self.effective_is_linear and not self.effective_is_stateful:
+            if cs is not None:
+                g_eff = self._compute_constraint_offset(dirichlet_values, verts_arr)
+                u_sol, info = self._solve_linear_constrained_core(
+                    cfg,
+                    p,
+                    bp,
+                    qp,
+                    cp,
+                    ext_load,
+                    f_b,
+                    g_eff,
+                    u0_in,
+                    verts_arr,
+                    reuse_operator=reuse_operator,
+                    traced_choice=traced_choice,
+                )
+            else:
+                g_full = _resolve_g_full()
+                u_sol, info = self._solve_linear_standard_core(
+                    cfg,
+                    p,
+                    bp,
+                    qp,
+                    cp,
+                    ext_load,
+                    f_b,
+                    g_full,
+                    mask_eff,
+                    u0_in,
+                    verts_arr,
+                    reuse_operator=reuse_operator,
+                    traced_choice=traced_choice,
+                )
+        else:
+            use_picard = (cfg.nonlinear_method == "picard") or (
+                cfg.nonlinear_method == "auto" and self.space.has_solution_dependent_basis
+            )
+            if use_picard:
+                if cs is not None:
+                    raise NotImplementedError(
+                        "Picard lagged-basis solves with PeriodicBC / MultiPointConstraint "
+                        "are not yet supported; use standard Dirichlet/Neumann BCs."
+                    )
+                g_full = _resolve_g_full()
+                u_sol, info, st_new, cst_new = self._solve_picard_standard_core(
+                    cfg,
+                    p,
+                    bp,
+                    qp,
+                    cp,
+                    u0_in,
+                    ext_load,
+                    f_b,
+                    g_full,
+                    mask_eff,
+                    st_old,
+                    cst_old,
+                    verts_arr,
+                )
+            elif cs is not None:
+                g_eff = self._compute_constraint_offset(dirichlet_values, verts_arr)
+                u_sol, info, st_new, cst_new = self._solve_nonlinear_constrained_core(
+                    cfg,
+                    p,
+                    bp,
+                    qp,
+                    cp,
+                    u0_in,
+                    ext_load,
+                    f_b,
+                    g_eff,
+                    st_old,
+                    cst_old,
+                    verts_arr,
+                )
+            else:
+                g_full = _resolve_g_full()
+                u_sol, info, st_new, cst_new = self._solve_nonlinear_standard_core(
+                    cfg,
+                    p,
+                    bp,
+                    qp,
+                    cp,
+                    u0_in,
+                    ext_load,
+                    f_b,
+                    g_full,
+                    mask_eff,
+                    st_old,
+                    cst_old,
+                    verts_arr,
+                )
+
+        if recover_interior and self.space.has_condensed_interior:
+            u_interior: jax.Array | tuple[jax.Array, ...] | None = recover_condensed_interior_dofs(
+                self.space,
+                self.physics,
+                u_sol,
+                p,
+                basis_params=bp,
+                quad_params=qp,
+                interior_body_load=f_b,
+                state=st_old,
+                vertices=verts_arr,
+            )
+        else:
+            u_interior = None
+
+        return Solution(
+            u_flat=u_sol,
+            space=self.space,
+            physics=self.physics,
+            params=p,
+            residual_norm=jnp.asarray(info.residual_norm, dtype=jnp.float64),
+            solver_info=info,
+            state=st_new,
+            basis_params=bp,
+            quad_params=qp,
+            u_interior=u_interior,
+            contrib_params=cp,
+            contrib_states=cst_new,
+            vertices=verts_arr,
+        )
+
+    # ------------------------------------------------------------------
+    # Eager JIT wrapper caches (used ONLY when NOT inside a JAX trace)
+    # ------------------------------------------------------------------
+
+    def _get_solve_jit(
+        self,
+        cfg: SolverConfig,
+        *,
+        has_x0: bool,
+        use_default_quad: bool,
+        reuse_operator: bool,
+        has_dyn_inputs: bool = False,
+    ) -> Callable[..., Solution]:
+        key = (
+            "solve_core",
+            cfg,
+            has_x0,
+            use_default_quad,
+            reuse_operator,
+            has_dyn_inputs,
+        )
+        fn = self._jit_cache.get(key)
+        if fn is not None:
+            return fn
+
+        # Pre-populate static topology caches outside JIT so the compiled function
+        # closes over concrete SparsityPattern / ConstraintReductionPlan / AMGSymbolicHierarchy.
+        if cfg.operator == "csr":
+            _ = self.sparsity_pattern
+            cs = self._constraint_system
+            if cs is not None:
+                _ = self._get_constraint_reduction_plan()
+            if (cs is None or cs.n_reduced > 0) and (
+                cfg.preconditioner == "amg"
+                or (cfg.preconditioner == "auto" and reuse_operator and self.effective_is_linear)
+            ):
+                _ = self._get_amg_hierarchy(constrained=(cs is not None))
+
+        @jax.jit
+        def _jitted(
+            p,
+            bp,
+            qp,
+            cp,
+            st_in,
+            cst_in,
+            x0_arr,
+            scale_arr,
+            verts,
+            dir_vals,
+            neu_vals,
+            base_ext,
+            base_fb,
+            base_neu,
+            base_g,
+            base_mask,
+        ) -> Solution:
+            u0_eff = x0_arr if has_x0 else None
+            return self._solve_core(
+                cfg,
+                p,
+                bp,
+                qp,
+                cp,
+                st_in,
+                cst_in,
+                u0_eff,
+                scale_arr,
+                verts,
+                dir_vals,
+                neu_vals,
+                use_default_quad=use_default_quad,
+                reuse_operator=reuse_operator,
+                traced_choice=False,
+                recover_interior=True,
+                base_external_load=base_ext,
+                base_interior_body_load=base_fb,
+                base_neumann_load=base_neu,
+                base_dirichlet_values=base_g,
+                base_dirichlet_mask=base_mask,
+            )
+
+        self._jit_cache[key] = _jitted
+        return _jitted
+
+    def _solve_linear_cached_operator_eager(
+        self,
+        cfg: SolverConfig,
+        p: Any,
+        bp: Any,
+        qp: Any,
+        cp: tuple[Any, ...],
+        u0_eff: jax.Array | None,
+        scale_arr: jax.Array,
+        *,
+        use_default_quad: bool,
+    ) -> Solution:
+        """Eager ``reuse_operator=True`` fast path caching assembled CSR & preconditioner."""
+        lin_cfg = cfg.to_linear_config()
+        sym = self.effective_is_symmetric
+        ext_load, f_b = self._compute_loads(
+            qp, load_scale=scale_arr, use_default_quad=use_default_quad
+        )
+        cs = self._constraint_system
+        has_x0 = u0_eff is not None
+        x0_arr = jnp.asarray(u0_eff, dtype=jnp.float64) if has_x0 else self._empty_x0
+
+        if cs is not None:
+            if cs.n_reduced == 0:
+                u_sol, info = cs.g, _zero_reduced_linear_info()
+            else:
+                method_r, prec_r = resolve_solver_choices(
+                    n_dofs=cs.n_reduced,
+                    config=lin_cfg,
+                    is_csr=True,
+                    symmetric=sym,
+                    block_size=1,
+                    has_diag=True,
+                    has_nodal_blocks=False,
+                    reuse_operator=True,
+                    traced=False,
+                )
+                op_key = ("constrained_csr", method_r, prec_r)
+                cached = self._operator_cache.get(op_key)
+                if cached is not None:
+                    K_raw, K_red, prec = cached
+                else:
+                    pattern = self.sparsity_pattern
+                    plan = self._get_constraint_reduction_plan()
+                    K_raw = assemble_tangent_csr(
+                        self.space,
+                        self.physics,
+                        None,
+                        p,
+                        basis_params=bp,
+                        quad_params=qp,
+                        interior_body_load=f_b,
+                        contributions=self.contributions,
+                        contrib_params=cp,
+                        sparsity_pattern=pattern,
+                    )
+                    K_red = cs.reduce_matrix_csr_jax(K_raw, plan)
+                    if method_r == "direct":
+                        prec = None
+                    elif prec_r == "amg":
+                        prec = self._get_amg_hierarchy(constrained=True).build_amg(K_red)
+                    else:
+                        prec = build_jax_preconditioner(
+                            prec_r,
+                            K_red,
+                            block_size=1,
+                            diag_idx=plan.red_pattern.diag_idx,
+                            rows=plan.red_pattern.rows,
+                        )
+                    self._operator_cache[op_key] = (K_raw, K_red, prec)
+
+                rhs_base = (
+                    ext_load
+                    - assemble_internal_residual(
+                        self.space,
+                        self.physics,
+                        cs.g,
+                        p,
+                        basis_params=bp,
+                        quad_params=qp,
+                        interior_body_load=f_b,
+                        contributions=self.contributions,
+                        contrib_params=cp,
+                    )
+                    if self.space.has_condensed_interior
+                    else ext_load - K_raw.matvec(cs.g)
+                )
+                b_red = cs.restrict_residual(rhs_base)
+                x0_red = None if not has_x0 else cs.reduce_initial_guess(x0_arr)
+                if method_r == "direct":
+                    u_red, info = solve_direct(K_red, b_red, symmetric=sym)
+                else:
+                    u_red, info = _solve_csr_with_prec(
+                        K_red, b_red, prec, method_r, prec_r, lin_cfg, x0=x0_red
+                    )
+                u_sol = cs.prolongate(u_red)
+        else:
+            mask = self._dirichlet.constrained_mask
+            g_full = self._dirichlet.full_values
+            block_size = self.space.node_block_size
+            method, prec_name = resolve_solver_choices(
+                n_dofs=self.space.n_dofs,
+                config=lin_cfg,
+                is_csr=True,
+                symmetric=sym,
+                block_size=block_size,
+                has_diag=True,
+                has_nodal_blocks=(block_size > 1 and not self.space.is_petrov_galerkin),
+                reuse_operator=True,
+                traced=False,
+            )
+            op_key = ("std_csr", method, prec_name)
+            cached = self._operator_cache.get(op_key)
+            if cached is not None:
+                K_raw, K_bc, prec = cached
+            else:
+                pattern = self.sparsity_pattern
+                K_raw = assemble_tangent_csr(
+                    self.space,
+                    self.physics,
+                    None,
+                    p,
+                    basis_params=bp,
+                    quad_params=qp,
+                    interior_body_load=f_b,
+                    contributions=self.contributions,
+                    contrib_params=cp,
+                    sparsity_pattern=pattern,
+                )
+                K_bc = apply_dirichlet_csr(K_raw, pattern, mask)
+                if method == "direct":
+                    prec = None
+                elif prec_name == "amg":
+                    prec = self._get_amg_hierarchy(constrained=False).build_amg(
+                        K_bc, constrained_mask=mask
+                    )
+                else:
+                    prec = build_jax_preconditioner(
+                        prec_name,
+                        K_bc,
+                        block_size=block_size,
+                        diag_idx=pattern.diag_idx,
+                        rows=pattern.rows,
+                        constrained_mask=mask,
+                    )
+                self._operator_cache[op_key] = (K_raw, K_bc, prec)
+
+            if self.space.has_condensed_interior:
+                rhs_free = ext_load - assemble_internal_residual(
+                    self.space,
+                    self.physics,
+                    g_full,
+                    p,
+                    basis_params=bp,
+                    quad_params=qp,
+                    interior_body_load=f_b,
+                    contributions=self.contributions,
+                    contrib_params=cp,
+                )
+            elif self._dirichlet.n_constrained > 0:
+                rhs_free = ext_load - K_raw.matvec(g_full)
+            else:
+                rhs_free = ext_load
+            b_lift = jnp.where(mask, 0.0, rhs_free)
+
+            solve_key = ("csr_solve_only", method, prec_name, lin_cfg, has_x0)
+            solve_only = self._jit_cache.get(solve_key)
+            if solve_only is None:
+                @jax.jit
+                def solve_only(K_in, b_in, prec_in, g_in, m_in, x0_in):
+                    x0_l = jnp.where(m_in, 0.0, x0_in - g_in) if has_x0 else None
+                    if method == "direct":
+                        du, inf = solve_direct(K_in, b_in, symmetric=sym)
+                    else:
+                        du, inf = _solve_csr_with_prec(
+                            K_in, b_in, prec_in, method, prec_name, lin_cfg, x0=x0_l
+                        )
+                    return jnp.where(m_in, g_in, du), inf
+
+                self._jit_cache[solve_key] = solve_only
+            u_sol, info = solve_only(K_bc, b_lift, prec, g_full, mask, x0_arr)
+
+        if self.space.has_condensed_interior:
+            u_interior: jax.Array | tuple[jax.Array, ...] | None = recover_condensed_interior_dofs(
+                self.space,
+                self.physics,
+                u_sol,
+                p,
+                basis_params=bp,
+                quad_params=qp,
+                interior_body_load=f_b,
+                state=None,
+            )
+        else:
+            u_interior = None
+
+        return Solution(
+            u_flat=u_sol,
+            space=self.space,
+            physics=self.physics,
+            params=p,
+            residual_norm=jnp.asarray(info.residual_norm, dtype=jnp.float64),
+            solver_info=info,
+            state=None,
+            basis_params=bp,
+            quad_params=qp,
+            u_interior=u_interior,
+            contrib_params=cp,
+            contrib_states=tuple(None for _ in self.contributions),
+            vertices=None,
+        )
+
+    # ------------------------------------------------------------------
+    # Public solve(), solve_load_steps(), differentiable_solve/step()
+    # ------------------------------------------------------------------
 
     def solve(
         self,
@@ -2754,14 +3482,20 @@ class Problem:
         u0: jax.Array | None = None,
         initializer: Any = None,
         reuse_operator: bool = False,
-        load_scale: float = 1.0,
+        load_scale: float | jax.Array = 1.0,
         state: Any = None,
         contrib_states: Sequence[Any] | None = None,
         validate_basis: bool = True,
         validate_quadrature: bool = True,
+        vertices: jax.Array | None = None,
+        dirichlet_values: Any = None,
+        neumann_values: Any = None,
     ) -> Solution:
-        """Solve the boundary value problem on GPU and return a :class:`Solution`."""
-        self._sync_contrib_cache()
+        """Solve the boundary value problem on GPU and return a :class:`Solution` PyTree.
+
+        Directly traceable under top-level ``jax.jit``, ``jax.grad``, ``jax.jacfwd``,
+        ``jax.vmap``, and ``jax.lax.scan`` without host side effects or cache mutations.
+        """
         cfg = SolverConfig() if solver is None else solver
         use_default_params = params is None
         use_default_basis = basis_params is None
@@ -2771,232 +3505,485 @@ class Problem:
         bp = self._resolve_basis_params(basis_params)
         qp = None if use_default_quad else quad_params
         cp = self._resolve_contrib_params(contrib_params)
+        cst_in = self._resolve_contrib_states(contrib_states)
+        scale_arr = jnp.asarray(load_scale, dtype=jnp.float64)
 
-        if (
-            validate_basis
-            and self.space.has_learned_basis
-            and not use_default_basis
-            and self.space.trial_basis is not None
-        ):
-            z_sample = (
-                self.space.cell_features[0]
-                if self.space.cell_features is not None and self.space.n_elements > 0
-                else None
-            )
-            validate_learned_basis(
-                self.space.trial_basis,
-                bp,
-                cell_features_sample=z_sample,
-                hessian_tol=self.space.hessian_tol,
-            )
-
-        if (
-            validate_quadrature
-            and self.space.has_learned_quadrature
-            and not use_default_quad
-            and self.space.learned_quadrature is not None
-        ):
-            z_sample = (
-                self.space.cell_features[: min(4, self.space.n_elements)]
-                if self.space.cell_features is not None and self.space.n_elements > 0
-                else None
-            )
-            validate_learned_quadrature(
-                self.space.learned_quadrature,
-                qp,
-                cell_features_sample=z_sample,
-            )
-
-        scale_f = float(load_scale)
-        is_unit_load = scale_f == 1.0
-        ext_load, f_b = self._compute_loads_for_quad(
-            qp, load_scale=scale_f, use_default_quad=use_default_quad
+        in_trace = _is_traced(
+            p,
+            bp,
+            qp,
+            cp,
+            state,
+            cst_in,
+            u0,
+            scale_arr,
+            vertices,
+            dirichlet_values,
+            neumann_values,
         )
+
+        if not in_trace:
+            self._sync_contrib_cache()
+            self._validate_learned_inputs_eager(
+                validate_basis=validate_basis,
+                validate_quadrature=validate_quadrature,
+                use_default_basis=use_default_basis,
+                use_default_quad=use_default_quad,
+                bp=bp,
+                qp=qp,
+            )
 
         # Resolve initial guess via explicit u0 or learned/surrogate initializer.
         u0_eff = u0
         init_obj = initializer if initializer is not None else self.initializer
         if u0_eff is None and init_obj is not None:
-            if hasattr(init_obj, "predict_u0"):
-                u0_eff = init_obj.predict_u0(self, p, load_scale=scale_f, state=state)
-            else:
-                u0_eff = init_obj(self, p, scale_f)
+            u0_eff = self._eval_initializer(init_obj, p, scale_arr, state)
 
-        st_new: Any = None
-        cst_new: tuple[Any, ...] = tuple(None for _ in self.contributions)
-
-        if self.effective_is_linear and not self.effective_is_stateful:
-            if self._constraint_system is not None:
-                u_sol, info = self._solve_linear_constrained(
-                    cfg,
-                    p,
-                    u0_eff,
-                    reuse_operator,
-                    use_default_params,
-                    ext_load,
-                    basis_params=bp,
-                    use_default_basis_params=use_default_basis,
-                    quad_params=qp,
-                    use_default_quad_params=use_default_quad,
-                    contrib_params=cp,
-                    use_default_contrib_params=use_default_contrib,
-                    interior_body_load=f_b,
-                )
-            else:
-                u_sol, info = self._solve_linear_standard(
-                    cfg,
-                    p,
-                    u0_eff,
-                    reuse_operator,
-                    use_default_params,
-                    ext_load,
-                    is_unit_load=is_unit_load,
-                    basis_params=bp,
-                    use_default_basis_params=use_default_basis,
-                    quad_params=qp,
-                    use_default_quad_params=use_default_quad,
-                    contrib_params=cp,
-                    use_default_contrib_params=use_default_contrib,
-                    interior_body_load=f_b,
-                )
-        else:
-            use_picard = (cfg.nonlinear_method == "picard") or (
-                cfg.nonlinear_method == "auto" and self.space.has_solution_dependent_basis
+        if in_trace:
+            return self._solve_core(
+                cfg,
+                p,
+                bp,
+                qp,
+                cp,
+                state,
+                cst_in,
+                u0_eff,
+                scale_arr,
+                vertices,
+                dirichlet_values,
+                neumann_values,
+                use_default_quad=use_default_quad,
+                reuse_operator=reuse_operator,
+                traced_choice=True,
+                recover_interior=True,
             )
-            if use_picard:
-                if self._constraint_system is not None:
-                    raise NotImplementedError(
-                        "Picard lagged-basis solves with PeriodicBC / MultiPointConstraint "
-                        "are not yet supported; use standard Dirichlet/Neumann BCs."
-                    )
-                u_sol, info, st_new, cst_new = self._solve_picard_standard(
-                    cfg,
-                    p,
-                    bp,
-                    u0_eff,
-                    ad_safe=False,
-                    ext_load=ext_load,
-                    interior_body_load=f_b,
-                    state=state,
-                    quad_params=qp,
-                    contrib_params=cp,
-                    contrib_states=contrib_states,
-                )
-            elif self._constraint_system is not None:
-                u_sol, info, st_new, cst_new = self._solve_nonlinear_constrained(
-                    cfg,
-                    p,
-                    u0_eff,
-                    ad_safe=False,
-                    ext_load=ext_load,
-                    interior_body_load=f_b,
-                    state=state,
-                    basis_params=bp,
-                    quad_params=qp,
-                    contrib_params=cp,
-                    contrib_states=contrib_states,
-                )
-            else:
-                u_sol, info, st_new, cst_new = self._solve_nonlinear_standard(
-                    cfg,
-                    p,
-                    u0_eff,
-                    ad_safe=False,
-                    ext_load=ext_load,
-                    interior_body_load=f_b,
-                    state=state,
-                    basis_params=bp,
-                    quad_params=qp,
-                    contrib_params=cp,
-                    contrib_states=contrib_states,
-                )
 
-        if self.space.has_condensed_interior:
-            rec_key = ("recover_interior",)
-            rec_jit = self._jit_cache.get(rec_key)
-            if rec_jit is None:
-                @jax.jit
-                def rec_jit(u_in, p_in, bp_in, qp_in, fb_in, st_in):
-                    return recover_condensed_interior_dofs(
-                        self.space,
-                        self.physics,
-                        u_in,
-                        p_in,
-                        basis_params=bp_in,
-                        quad_params=qp_in,
-                        interior_body_load=fb_in,
-                        state=st_in,
-                    )
+        can_cache_op = (
+            reuse_operator
+            and cfg.operator == "csr"
+            and self.effective_is_linear
+            and not self.effective_is_stateful
+            and use_default_params
+            and use_default_basis
+            and use_default_quad
+            and use_default_contrib
+            and vertices is None
+            and dirichlet_values is None
+            and neumann_values is None
+        )
+        if can_cache_op:
+            return self._solve_linear_cached_operator_eager(
+                cfg,
+                p,
+                bp,
+                qp,
+                cp,
+                u0_eff,
+                scale_arr,
+                use_default_quad=use_default_quad,
+            )
 
-                self._jit_cache[rec_key] = rec_jit
-            u_interior = rec_jit(u_sol, p, bp, qp, f_b, state)
+        verts_arg = None if vertices is None else jnp.asarray(vertices, dtype=jnp.float64)
+        dir_arg = dirichlet_values
+        if _contains_callable(dir_arg):
+            dir_arg = self._compute_dirichlet_values(dir_arg, verts_arg)
+        neu_arg = neumann_values
+        if _contains_callable(neu_arg):
+            neu_arg = assemble_external_load(
+                self.space,
+                neumann_bcs=self.neumann_bcs,
+                vertices=verts_arg,
+                neumann_values=neu_arg,
+            )
+
+        has_x0 = u0_eff is not None
+        has_dyn_inputs = (verts_arg is not None) or (dir_arg is not None) or (neu_arg is not None)
+        x0_arr = jnp.asarray(u0_eff, dtype=jnp.float64) if has_x0 else self._empty_x0
+        jitted = self._get_solve_jit(
+            cfg,
+            has_x0=has_x0,
+            use_default_quad=use_default_quad,
+            reuse_operator=reuse_operator,
+            has_dyn_inputs=has_dyn_inputs,
+        )
+        return jitted(
+            p,
+            bp,
+            qp,
+            cp,
+            state,
+            cst_in,
+            x0_arr,
+            scale_arr,
+            verts_arg,
+            dir_arg,
+            neu_arg,
+            self._external_load,
+            self._interior_body_load,
+            self._neumann_load,
+            self._dirichlet.full_values,
+            self._dirichlet.constrained_mask,
+        )
+
+    def _solve_load_steps_scan_core(
+        self,
+        cfg: SolverConfig,
+        scales: jax.Array,
+        p: Any,
+        bp: Any,
+        qp: Any,
+        cp: tuple[Any, ...],
+        st_init: Any,
+        cst_init: tuple[Any, ...],
+        u0_arg: jax.Array | None,
+        vertices: jax.Array | None,
+        dirichlet_values: Any,
+        neumann_values: Any,
+        *,
+        has_u0: bool,
+        explicit_initializer: Any,
+        use_default_quad: bool,
+        traced_choice: bool,
+        base_external_load: jax.Array | None = None,
+        base_interior_body_load: jax.Array | tuple[jax.Array, ...] | None = None,
+        base_neumann_load: jax.Array | None = None,
+        base_dirichlet_values: jax.Array | None = None,
+        base_dirichlet_mask: jax.Array | None = None,
+    ) -> LoadStepSolutions:
+        n_steps = int(scales.shape[0])
+        verts_arr = None if vertices is None else jnp.asarray(vertices, dtype=jnp.float64)
+        mask_eff = (
+            self._dirichlet.constrained_mask
+            if base_dirichlet_mask is None
+            else base_dirichlet_mask
+        )
+        if n_steps == 0:
+            return LoadStepSolutions(
+                u_flats=jnp.zeros((0, self.space.n_dofs), dtype=jnp.float64),
+                space=self.space,
+                physics=self.physics,
+                params=p,
+                residual_norms=jnp.zeros((0,), dtype=jnp.float64),
+                solver_info=None,
+                states=None,
+                basis_params=bp,
+                quad_params=qp,
+                u_interiors=None,
+                contrib_params=cp,
+                contrib_states=tuple(None for _ in self.contributions),
+                vertices=verts_arr,
+                n_steps=0,
+            )
+
+        # Preserve exact step-0 self.initializer semantics (evaluated once before scan).
+        if has_u0:
+            assert u0_arg is not None
+            u0_step0 = jnp.asarray(u0_arg, dtype=jnp.float64)
+        elif explicit_initializer is None and self.initializer is not None:
+            u0_step0 = self._eval_initializer(self.initializer, p, scales[0], st_init)
+        elif self._constraint_system is None:
+            # Initialize constrained DOFs to g_full and free DOFs to 0 so lifted x0_lift == 0.
+            g_init = (
+                base_dirichlet_values
+                if (
+                    dirichlet_values is None
+                    and base_dirichlet_values is not None
+                    and (
+                        verts_arr is None
+                        or not any(callable(bc.value) for bc in self.dirichlet_bcs)
+                    )
+                )
+                else self._compute_dirichlet_values(dirichlet_values, verts_arr)
+            )
+            u0_step0 = jnp.where(mask_eff, g_init, 0.0)
         else:
-            u_interior = None
+            u0_step0 = self.space.zeros()
 
-        return Solution(
-            u_flat=u_sol,
+        init_carry = (u0_step0, st_init, cst_init)
+
+        def _step_body(carry: tuple[jax.Array, Any, tuple[Any, ...]], step_data: tuple[jax.Array, jax.Array]):
+            cur_u, cur_st, cur_cst = carry
+            step_idx, scale_k = step_data
+            if explicit_initializer is not None:
+                u0_pred = self._eval_initializer(explicit_initializer, p, scale_k, cur_st)
+                if has_u0:
+                    step_u0 = jax.lax.cond(
+                        step_idx == 0,
+                        lambda _: cur_u,
+                        lambda _: u0_pred,
+                        operand=None,
+                    )
+                else:
+                    step_u0 = u0_pred
+            else:
+                step_u0 = cur_u
+
+            sol_k = self._solve_core(
+                cfg,
+                p,
+                bp,
+                qp,
+                cp,
+                cur_st,
+                cur_cst,
+                step_u0,
+                scale_k,
+                verts_arr,
+                dirichlet_values,
+                neumann_values,
+                use_default_quad=use_default_quad,
+                reuse_operator=False,
+                traced_choice=traced_choice,
+                recover_interior=True,
+                base_external_load=base_external_load,
+                base_interior_body_load=base_interior_body_load,
+                base_neumann_load=base_neumann_load,
+                base_dirichlet_values=base_dirichlet_values,
+                base_dirichlet_mask=base_dirichlet_mask,
+            )
+            next_carry = (sol_k.u_flat, sol_k.state, sol_k.contrib_states)
+            step_out = (
+                sol_k.u_flat,
+                sol_k.residual_norm,
+                sol_k.solver_info,
+                sol_k.state,
+                sol_k.u_interior,
+                sol_k.contrib_states,
+            )
+            return next_carry, step_out
+
+        step_indices = jnp.arange(n_steps, dtype=jnp.int32)
+        _, stacked = jax.lax.scan(_step_body, init_carry, (step_indices, scales))
+        u_flats, residual_norms, solver_info, states, u_interiors, contrib_states_s = stacked
+
+        return LoadStepSolutions(
+            u_flats=u_flats,
             space=self.space,
             physics=self.physics,
             params=p,
-            residual_norm=float(info.residual_norm),
-            solver_info=info,
-            state=st_new,
+            residual_norms=residual_norms,
+            solver_info=solver_info,
+            states=states,
             basis_params=bp,
             quad_params=qp,
-            u_interior=u_interior,
+            u_interiors=u_interiors,
             contrib_params=cp,
-            contrib_states=cst_new,
+            contrib_states=contrib_states_s,
+            vertices=verts_arr,
+            n_steps=n_steps,
         )
 
     def solve_load_steps(
         self,
-        load_scales: Sequence[float] | np.ndarray,
+        load_scales: Sequence[float] | np.ndarray | jax.Array,
         solver: SolverConfig | None = None,
         *,
         params: Any = None,
         basis_params: Any = None,
+        quad_params: Any = None,
         contrib_params: Sequence[Any] | None = None,
         state: Any = None,
         contrib_states: Sequence[Any] | None = None,
         u0: jax.Array | None = None,
         initializer: Any = None,
-    ) -> list[Solution]:
-        """Execute sequential load-continuation steps, threading converged solution and states."""
-        self._sync_contrib_cache()
-        solutions: list[Solution] = []
-        cur_u = u0
-        cur_state = state
-        cur_cst = contrib_states
-
-        for step_idx, scale in enumerate(load_scales):
-            if step_idx == 0:
-                step_u0 = cur_u
-                step_init = initializer
-            elif initializer is not None:
-                step_u0 = None
-                step_init = initializer
-            else:
-                step_u0 = cur_u
-                step_init = None
-
-            sol = self.solve(
-                solver,
-                params=params,
-                basis_params=basis_params,
-                contrib_params=contrib_params,
-                u0=step_u0,
-                initializer=step_init,
-                load_scale=float(scale),
-                state=cur_state,
-                contrib_states=cur_cst,
-                validate_basis=(step_idx == 0),
+        vertices: jax.Array | None = None,
+        dirichlet_values: Any = None,
+        neumann_values: Any = None,
+    ) -> LoadStepSolutions:
+        """Execute sequential load-continuation steps in a single JIT-compiled ``jax.lax.scan``."""
+        cfg = SolverConfig() if solver is None else solver
+        scales = jnp.asarray(load_scales, dtype=jnp.float64)
+        if scales.ndim != 1:
+            raise ValueError(
+                f"load_scales must be a 1-D sequence/array, got shape {scales.shape}."
             )
-            solutions.append(sol)
-            cur_u = sol.u_flat
-            cur_state = sol.state
-            cur_cst = sol.contrib_states
 
-        return solutions
+        use_default_params = params is None
+        use_default_basis = basis_params is None
+        use_default_quad = quad_params is None
+        p = self.physics.default_params() if use_default_params else params
+        bp = self._resolve_basis_params(basis_params)
+        qp = None if use_default_quad else quad_params
+        cp = self._resolve_contrib_params(contrib_params)
+        st_init = self.init_state() if (self.physics.is_stateful and state is None) else state
+        cst_init = self._resolve_contrib_states(contrib_states)
+        has_u0 = u0 is not None
+
+        in_trace = _is_traced(
+            scales,
+            p,
+            bp,
+            qp,
+            cp,
+            st_init,
+            cst_init,
+            u0,
+            vertices,
+            dirichlet_values,
+            neumann_values,
+        )
+
+        if not in_trace:
+            self._sync_contrib_cache()
+            self._validate_learned_inputs_eager(
+                validate_basis=True,
+                validate_quadrature=True,
+                use_default_basis=use_default_basis,
+                use_default_quad=use_default_quad,
+                bp=bp,
+                qp=qp,
+            )
+
+        if in_trace:
+            return self._solve_load_steps_scan_core(
+                cfg,
+                scales,
+                p,
+                bp,
+                qp,
+                cp,
+                st_init,
+                cst_init,
+                u0,
+                vertices,
+                dirichlet_values,
+                neumann_values,
+                has_u0=has_u0,
+                explicit_initializer=initializer,
+                use_default_quad=use_default_quad,
+                traced_choice=True,
+            )
+
+        verts_arg = None if vertices is None else jnp.asarray(vertices, dtype=jnp.float64)
+        dir_arg = dirichlet_values
+        if _contains_callable(dir_arg):
+            dir_arg = self._compute_dirichlet_values(dir_arg, verts_arg)
+        neu_arg = neumann_values
+        if _contains_callable(neu_arg):
+            neu_arg = assemble_external_load(
+                self.space,
+                neumann_bcs=self.neumann_bcs,
+                vertices=verts_arg,
+                neumann_values=neu_arg,
+            )
+        u0_arr = jnp.asarray(u0, dtype=jnp.float64) if has_u0 else self._empty_x0
+
+        # Pre-populate static topology outside JIT.
+        if cfg.operator == "csr":
+            _ = self.sparsity_pattern
+            cs = self._constraint_system
+            if cs is not None:
+                _ = self._get_constraint_reduction_plan()
+            if cfg.preconditioner == "amg" and (cs is None or cs.n_reduced > 0):
+                _ = self._get_amg_hierarchy(constrained=(cs is not None))
+
+        if initializer is None:
+            has_dyn_inputs = (
+                (verts_arg is not None) or (dir_arg is not None) or (neu_arg is not None)
+            )
+            scan_key = ("load_steps_scan", cfg, has_u0, use_default_quad, has_dyn_inputs)
+            scan_jit = self._jit_cache.get(scan_key)
+            if scan_jit is None:
+                @jax.jit
+                def scan_jit(
+                    scales_in,
+                    p_in,
+                    bp_in,
+                    qp_in,
+                    cp_in,
+                    st_in,
+                    cst_in,
+                    u0_in,
+                    verts_in,
+                    dir_in,
+                    neu_in,
+                    base_ext,
+                    base_fb,
+                    base_neu,
+                    base_g,
+                    base_mask,
+                ) -> LoadStepSolutions:
+                    return self._solve_load_steps_scan_core(
+                        cfg,
+                        scales_in,
+                        p_in,
+                        bp_in,
+                        qp_in,
+                        cp_in,
+                        st_in,
+                        cst_in,
+                        u0_in if has_u0 else None,
+                        verts_in,
+                        dir_in,
+                        neu_in,
+                        has_u0=has_u0,
+                        explicit_initializer=None,
+                        use_default_quad=use_default_quad,
+                        traced_choice=True,
+                        base_external_load=base_ext,
+                        base_interior_body_load=base_fb,
+                        base_neumann_load=base_neu,
+                        base_dirichlet_values=base_g,
+                        base_dirichlet_mask=base_mask,
+                    )
+
+                self._jit_cache[scan_key] = scan_jit
+            return scan_jit(
+                scales,
+                p,
+                bp,
+                qp,
+                cp,
+                st_init,
+                cst_init,
+                u0_arr,
+                verts_arg,
+                dir_arg,
+                neu_arg,
+                self._external_load,
+                self._interior_body_load,
+                self._neumann_load,
+                self._dirichlet.full_values,
+                self._dirichlet.constrained_mask,
+            )
+
+        @jax.jit
+        def _scan_with_init(
+            scales_in,
+            p_in,
+            bp_in,
+            qp_in,
+            cp_in,
+            st_in,
+            cst_in,
+            u0_in,
+            verts_in,
+            dir_in,
+            neu_in,
+        ) -> LoadStepSolutions:
+            return self._solve_load_steps_scan_core(
+                cfg,
+                scales_in,
+                p_in,
+                bp_in,
+                qp_in,
+                cp_in,
+                st_in,
+                cst_in,
+                u0_in if has_u0 else None,
+                verts_in,
+                dir_in,
+                neu_in,
+                has_u0=has_u0,
+                explicit_initializer=initializer,
+                use_default_quad=use_default_quad,
+                traced_choice=True,
+            )
+
+        return _scan_with_init(
+            scales, p, bp, qp, cp, st_init, cst_init, u0_arr, verts_arg, dir_arg, neu_arg
+        )
 
     def _unpack_diff_arg(
         self,
@@ -3055,7 +4042,7 @@ class Problem:
         contrib_params: Sequence[Any] | None = None,
         state: Any = None,
         contrib_states: Sequence[Any] | None = None,
-        load_scale: float = 1.0,
+        load_scale: float | jax.Array = 1.0,
     ) -> Callable[[Any], jax.Array]:
         """Return a pure differentiable callable compatible with ``jax.jit``, ``jax.grad``, and ``jax.jacfwd``."""
         valid_wrt = ("physics", "basis", "quadrature", "both", "contributions", "all")
@@ -3068,258 +4055,58 @@ class Problem:
         self._sync_contrib_cache()
 
         cfg = SolverConfig() if solver is None else solver
-        if cfg.preconditioner == "amg":
-            cfg = replace(cfg, preconditioner="auto")
+        cs = self._constraint_system
+        use_picard = (cfg.nonlinear_method == "picard") or (
+            cfg.nonlinear_method == "auto" and self.space.has_solution_dependent_basis
+        )
+        if not (self.effective_is_linear and not self.effective_is_stateful) and use_picard and cs is not None:
+            raise NotImplementedError(
+                "Picard lagged-basis solves with PeriodicBC / MultiPointConstraint "
+                "are not yet supported; use standard Dirichlet/Neumann BCs."
+            )
+
+        if cfg.operator == "csr":
+            _ = self.sparsity_pattern
+            if cs is not None:
+                _ = self._get_constraint_reduction_plan()
+            if cfg.preconditioner == "amg" and (cs is None or cs.n_reduced > 0):
+                _ = self._get_amg_hierarchy(constrained=(cs is not None))
 
         fixed_phys = self.physics.default_params() if params is None else params
         fixed_basis = self._resolve_basis_params(basis_params)
         fixed_quad = quad_params
         fixed_contribs = self._resolve_contrib_params(contrib_params)
         dynamic_quad = (wrt in ("quadrature", "all")) or (quad_params is not None)
-
-        def _unpack(arg: Any) -> tuple[Any, Any, Any, tuple[Any, ...]]:
-            return self._unpack_diff_arg(
-                wrt, arg, fixed_phys, fixed_basis, fixed_quad, fixed_contribs
-            )
-
-        lin_cfg = cfg.to_linear_config()
-        mask = self._dirichlet.constrained_mask
-        g_full = self._dirichlet.full_values
-        scale_f = float(load_scale)
-
-        def _loads(qp_in: Any) -> tuple[jax.Array, jax.Array]:
-            return self._compute_loads_for_quad(
-                qp_in,
-                load_scale=scale_f,
-                use_default_quad=(not dynamic_quad or qp_in is None),
-            )
-
-        block_size = self.space.node_block_size
-        is_pg = self.space.is_petrov_galerkin
-        sym = self.effective_is_symmetric
-        has_cond_int = self.space.has_condensed_interior
-        cs = self._constraint_system
-
-        if self.effective_is_linear and not self.effective_is_stateful:
-            if cs is not None:
-                pattern_c = self.sparsity_pattern
-                use_direct_dense = lin_cfg.method == "direct" and lin_cfg.operator == "csr"
-                T_dense = cs.T.todense() if use_direct_dense else None
-
-                @jax.jit
-                def _solve_lin_constrained(arg: Any) -> jax.Array:
-                    p_in, bp_in, qp_in, cp_in = _unpack(arg)
-                    ext_l, f_b_l = _loads(qp_in)
-                    K_raw = assemble_tangent_csr(
-                        self.space,
-                        self.physics,
-                        None,
-                        p_in,
-                        basis_params=bp_in,
-                        quad_params=qp_in,
-                        interior_body_load=f_b_l,
-                        contributions=self.contributions,
-                        contrib_params=cp_in,
-                        sparsity_pattern=pattern_c,
-                    )
-                    rhs_base = (
-                        ext_l
-                        - assemble_internal_residual(
-                            self.space,
-                            self.physics,
-                            cs.g,
-                            p_in,
-                            basis_params=bp_in,
-                            quad_params=qp_in,
-                            interior_body_load=f_b_l,
-                            contributions=self.contributions,
-                            contrib_params=cp_in,
-                        )
-                        if has_cond_int
-                        else ext_l - K_raw.matvec(cs.g)
-                    )
-                    b_red = cs.restrict_residual(rhs_base)
-                    if use_direct_dense:
-                        assert T_dense is not None
-                        K_red_dense = T_dense.T @ (K_raw.todense() @ T_dense)
-                        u_red, _ = solve_direct(K_red_dense, b_red, symmetric=sym)
-                        return cs.prolongate(u_red)
-                    red_mv = cs.reduce_matvec(K_raw.matvec)
-                    u_red, _ = solve_linear(
-                        red_mv, b_red, lin_cfg, symmetric=sym, block_size=1
-                    )
-                    return cs.prolongate(u_red)
-
-                return _solve_lin_constrained
-
-            pattern = self.sparsity_pattern if lin_cfg.operator == "csr" else None
-            has_nz_dir = self._has_nonzero_dirichlet
-            empty_cst = tuple(None for _ in self.contributions)
-
-            @jax.jit
-            def _solve_lin_standard(arg: Any) -> jax.Array:
-                p_in, bp_in, qp_in, cp_in = _unpack(arg)
-                ext_l, f_b_l = _loads(qp_in)
-                if lin_cfg.operator == "csr":
-                    assert pattern is not None
-                    K_raw = assemble_tangent_csr(
-                        self.space,
-                        self.physics,
-                        None,
-                        p_in,
-                        basis_params=bp_in,
-                        quad_params=qp_in,
-                        interior_body_load=f_b_l,
-                        contributions=self.contributions,
-                        contrib_params=cp_in,
-                        sparsity_pattern=pattern,
-                    )
-                    K_bc = apply_dirichlet_csr(K_raw, pattern, mask)
-                    if has_cond_int:
-                        rhs_free = ext_l - assemble_internal_residual(
-                            self.space,
-                            self.physics,
-                            g_full,
-                            p_in,
-                            basis_params=bp_in,
-                            quad_params=qp_in,
-                            interior_body_load=f_b_l,
-                            contributions=self.contributions,
-                            contrib_params=cp_in,
-                        )
-                    else:
-                        rhs_free = ext_l - K_raw.matvec(g_full) if has_nz_dir else ext_l
-                    b_lift = jnp.where(mask, 0.0, rhs_free)
-                    du, _ = solve_linear(
-                        K_bc,
-                        b_lift,
-                        lin_cfg,
-                        symmetric=sym,
-                        block_size=block_size,
-                        diag_idx=pattern.diag_idx,
-                        rows=pattern.rows,
-                        constrained_mask=mask,
-                        transpose_matvec=K_bc.rmatvec,
-                    )
-                    return jnp.where(mask, g_full, du)
-
-                matvec = make_matrix_free_operator(
-                    self.space,
-                    self.physics,
-                    None,
-                    p_in,
-                    mask,
-                    basis_params=bp_in,
-                    quad_params=qp_in,
-                    interior_body_load=f_b_l,
-                    contributions=self.contributions,
-                    contrib_params=cp_in,
-                    contrib_states=empty_cst,
-                )
-                rhs_free = (
-                    ext_l
-                    - assemble_internal_residual(
-                        self.space,
-                        self.physics,
-                        g_full,
-                        p_in,
-                        basis_params=bp_in,
-                        quad_params=qp_in,
-                        interior_body_load=f_b_l,
-                        contributions=self.contributions,
-                        contrib_params=cp_in,
-                        contrib_states=empty_cst,
-                    )
-                    if (has_nz_dir or has_cond_int)
-                    else ext_l
-                )
-                b_lift = jnp.where(mask, 0.0, rhs_free)
-                diag, nodal_blocks = self._mf_preconditioner_diag_and_blocks(
-                    None, p_in, bp_in, f_b_l, None, cp_in, empty_cst, mask, qp_in=qp_in
-                )
-                du, _ = solve_linear(
-                    matvec,
-                    b_lift,
-                    lin_cfg,
-                    symmetric=sym,
-                    block_size=block_size if not is_pg else 1,
-                    diag=diag,
-                    nodal_blocks=nodal_blocks,
-                    constrained_mask=mask,
-                )
-                return jnp.where(mask, g_full, du)
-
-            return _solve_lin_standard
-
-        use_picard = (cfg.nonlinear_method == "picard") or (
-            cfg.nonlinear_method == "auto" and self.space.has_solution_dependent_basis
-        )
-        if use_picard and cs is not None:
-            raise NotImplementedError(
-                "Picard lagged-basis solves with PeriodicBC / MultiPointConstraint "
-                "are not yet supported; use standard Dirichlet/Neumann BCs."
-            )
-        if lin_cfg.operator == "csr" and (cs is None or lin_cfg.method == "direct"):
-            _ = self.sparsity_pattern
-        T_dense_nl = (
-            cs.T.todense()
-            if (cs is not None and lin_cfg.method == "direct" and lin_cfg.operator == "csr")
-            else None
-        )
         st_init = self.init_state() if (self.physics.is_stateful and state is None) else state
         cst_init = self._resolve_contrib_states(contrib_states)
+        scale_arr = jnp.asarray(load_scale, dtype=jnp.float64)
 
         @jax.jit
-        def _solve_nonlinear(arg: Any) -> jax.Array:
-            p_in, bp_in, qp_in, cp_in = _unpack(arg)
-            ext_l, f_b_l = _loads(qp_in)
-            if use_picard:
-                u_sol, _, _, _ = self._solve_picard_standard(
-                    cfg,
-                    p_in,
-                    bp_in,
-                    None,
-                    ad_safe=True,
-                    ext_load=ext_l,
-                    interior_body_load=f_b_l,
-                    state=st_init,
-                    quad_params=qp_in,
-                    contrib_params=cp_in,
-                    contrib_states=cst_init,
-                )
-                return u_sol
-            if cs is not None:
-                u_sol, _, _, _ = self._solve_nonlinear_constrained(
-                    cfg,
-                    p_in,
-                    None,
-                    ad_safe=True,
-                    T_dense=T_dense_nl,
-                    ext_load=ext_l,
-                    interior_body_load=f_b_l,
-                    state=st_init,
-                    basis_params=bp_in,
-                    quad_params=qp_in,
-                    contrib_params=cp_in,
-                    contrib_states=cst_init,
-                )
-                return u_sol
-            u_sol, _, _, _ = self._solve_nonlinear_standard(
+        def _diff_solve(arg: Any) -> jax.Array:
+            p_in, bp_in, qp_in, cp_in = self._unpack_diff_arg(
+                wrt, arg, fixed_phys, fixed_basis, fixed_quad, fixed_contribs
+            )
+            sol = self._solve_core(
                 cfg,
                 p_in,
+                bp_in,
+                qp_in,
+                cp_in,
+                st_init,
+                cst_init,
                 None,
-                ad_safe=True,
-                ext_load=ext_l,
-                interior_body_load=f_b_l,
-                state=st_init,
-                basis_params=bp_in,
-                quad_params=qp_in,
-                contrib_params=cp_in,
-                contrib_states=cst_init,
+                scale_arr,
+                None,
+                None,
+                None,
+                use_default_quad=(not dynamic_quad or qp_in is None),
+                reuse_operator=False,
+                traced_choice=True,
+                recover_interior=False,
             )
-            return u_sol
+            return sol.u_flat
 
-        return _solve_nonlinear
+        return _diff_solve
 
     def differentiable_step(
         self,
@@ -3347,9 +4134,6 @@ class Problem:
         self._sync_contrib_cache()
 
         cfg = SolverConfig() if solver is None else solver
-        if cfg.preconditioner == "amg":
-            cfg = replace(cfg, preconditioner="auto")
-        lin_cfg = cfg.to_linear_config()
         cs = self._constraint_system
         use_picard = (cfg.nonlinear_method == "picard") or (
             cfg.nonlinear_method == "auto" and self.space.has_solution_dependent_basis
@@ -3359,13 +4143,12 @@ class Problem:
                 "Picard lagged-basis solves with PeriodicBC / MultiPointConstraint "
                 "are not yet supported; use standard Dirichlet/Neumann BCs."
             )
-        if lin_cfg.operator == "csr" and (cs is None or lin_cfg.method == "direct"):
+        if cfg.operator == "csr":
             _ = self.sparsity_pattern
-        T_dense_nl = (
-            cs.T.todense()
-            if (cs is not None and lin_cfg.method == "direct" and lin_cfg.operator == "csr")
-            else None
-        )
+            if cs is not None:
+                _ = self._get_constraint_reduction_plan()
+            if cfg.preconditioner == "amg" and (cs is None or cs.n_reduced > 0):
+                _ = self._get_amg_hierarchy(constrained=(cs is not None))
 
         fixed_phys = self.physics.default_params() if params is None else params
         fixed_basis = self._resolve_basis_params(basis_params)
@@ -3415,58 +4198,26 @@ class Problem:
             p_in, bp_in, qp_in, cp_in = _unpack_step_arg(params_or_arg)
             st_in, cst_in = _unpack_step_state(state_old)
             scale_arr = jnp.asarray(load_scale, dtype=jnp.float64)
-            ext_base, fb_base = self._compute_loads_for_quad(
-                qp_in, use_default_quad=(not dynamic_quad or qp_in is None)
+            sol = self._solve_core(
+                cfg,
+                p_in,
+                bp_in,
+                qp_in,
+                cp_in,
+                st_in,
+                cst_in,
+                u0,
+                scale_arr,
+                None,
+                None,
+                None,
+                use_default_quad=(not dynamic_quad or qp_in is None),
+                reuse_operator=False,
+                traced_choice=True,
+                recover_interior=False,
             )
-            ext_load = ext_base * scale_arr
-            f_b = fb_base * scale_arr
-
-            if use_picard:
-                u_sol, _, st_new, cst_new = self._solve_picard_standard(
-                    cfg,
-                    p_in,
-                    bp_in,
-                    u0,
-                    ad_safe=True,
-                    ext_load=ext_load,
-                    interior_body_load=f_b,
-                    state=st_in,
-                    quad_params=qp_in,
-                    contrib_params=cp_in,
-                    contrib_states=cst_in,
-                )
-            elif cs is not None:
-                u_sol, _, st_new, cst_new = self._solve_nonlinear_constrained(
-                    cfg,
-                    p_in,
-                    u0,
-                    ad_safe=True,
-                    T_dense=T_dense_nl,
-                    ext_load=ext_load,
-                    interior_body_load=f_b,
-                    state=st_in,
-                    basis_params=bp_in,
-                    quad_params=qp_in,
-                    contrib_params=cp_in,
-                    contrib_states=cst_in,
-                )
-            else:
-                u_sol, _, st_new, cst_new = self._solve_nonlinear_standard(
-                    cfg,
-                    p_in,
-                    u0,
-                    ad_safe=True,
-                    ext_load=ext_load,
-                    interior_body_load=f_b,
-                    state=st_in,
-                    basis_params=bp_in,
-                    quad_params=qp_in,
-                    contrib_params=cp_in,
-                    contrib_states=cst_in,
-                )
-
             if has_contribs:
-                return u_sol, (st_new, cst_new)
-            return u_sol, st_new
+                return sol.u_flat, (sol.state, sol.contrib_states)
+            return sol.u_flat, sol.state
 
         return _step
