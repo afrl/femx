@@ -2015,6 +2015,7 @@ class Problem:
         *,
         reuse_operator: bool,
         traced_choice: bool,
+        skip_dirichlet_lift: bool = False,
     ) -> tuple[jax.Array, LinearSolveInfo]:
         lin_cfg = cfg.to_linear_config()
         is_csr = cfg.operator == "csr"
@@ -2066,6 +2067,8 @@ class Problem:
                     contrib_params=cp,
                     vertices=vertices,
                 )
+            elif skip_dirichlet_lift:
+                rhs_free = ext_load
             else:
                 rhs_free = ext_load - K_raw.matvec(g_full)
             b_lift = jnp.where(mask, 0.0, rhs_free)
@@ -2093,6 +2096,31 @@ class Problem:
             return jnp.where(mask, g_full, du), info
 
         empty_cst = tuple(None for _ in self.contributions)
+        if skip_dirichlet_lift and not has_cond_int:
+            rhs_free = ext_load
+        else:
+            rhs_free = ext_load - assemble_internal_residual(
+                self.space,
+                self.physics,
+                g_full,
+                p,
+                basis_params=bp,
+                quad_params=qp,
+                interior_body_load=f_b,
+                contributions=self.contributions,
+                contrib_params=cp,
+                contrib_states=empty_cst,
+                vertices=vertices,
+            )
+        b_lift = jnp.where(mask, 0.0, rhs_free)
+
+        nodal_blocks = None
+        diag = None
+        if prec_name in ("jacobi", "block_jacobi", "chebyshev"):
+            diag, nodal_blocks = self._mf_preconditioner_diag_and_blocks(
+                None, p, bp, f_b, None, cp, empty_cst, mask, qp_in=qp, vertices=vertices
+            )
+
         matvec = make_matrix_free_operator(
             self.space,
             self.physics,
@@ -2107,27 +2135,6 @@ class Problem:
             contrib_states=empty_cst,
             vertices=vertices,
         )
-        rhs_free = ext_load - assemble_internal_residual(
-            self.space,
-            self.physics,
-            g_full,
-            p,
-            basis_params=bp,
-            quad_params=qp,
-            interior_body_load=f_b,
-            contributions=self.contributions,
-            contrib_params=cp,
-            contrib_states=empty_cst,
-            vertices=vertices,
-        )
-        b_lift = jnp.where(mask, 0.0, rhs_free)
-
-        nodal_blocks = None
-        diag = None
-        if prec_name in ("jacobi", "block_jacobi", "chebyshev"):
-            diag, nodal_blocks = self._mf_preconditioner_diag_and_blocks(
-                None, p, bp, f_b, None, cp, empty_cst, mask, qp_in=qp, vertices=vertices
-            )
 
         eff_prec = prec_name if (not is_pg or prec_name != "block_jacobi") else "jacobi"
         prec = build_jax_preconditioner(
@@ -2178,6 +2185,7 @@ class Problem:
         *,
         reuse_operator: bool,
         traced_choice: bool,
+        skip_dirichlet_lift: bool = False,
     ) -> tuple[jax.Array, LinearSolveInfo]:
         assert self._constraint_system is not None
         cs = self._constraint_system
@@ -3078,6 +3086,9 @@ class Problem:
                     verts_arr,
                     reuse_operator=reuse_operator,
                     traced_choice=traced_choice,
+                    skip_dirichlet_lift=(
+                        dirichlet_values is None and not self._has_nonzero_dirichlet
+                    ),
                 )
         else:
             use_picard = (cfg.nonlinear_method == "picard") or (
@@ -3183,12 +3194,18 @@ class Problem:
         reuse_operator: bool,
         has_dyn_inputs: bool = False,
     ) -> Callable[..., Solution]:
+        lin_zero_dir = bool(
+            self.effective_is_linear
+            and (not self._has_nonzero_dirichlet)
+            and (not has_dyn_inputs)
+        )
         key = (
             "solve_core",
             cfg,
             has_x0,
             use_default_quad,
             reuse_operator,
+            lin_zero_dir,
             has_dyn_inputs,
         )
         fn = self._jit_cache.get(key)
