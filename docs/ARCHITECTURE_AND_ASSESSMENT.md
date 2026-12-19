@@ -1,6 +1,6 @@
 # `femx` Architecture Assessment, Branch Audit, & Production API Guide
 
-This document records the comprehensive engineering assessment of `femx` (`0.2.0`), the technical audit and unification of unmerged research branches, the architectural improvements introduced for production multi-physics and machine-learned finite element workflows, and single-GPU memory/scaling guidelines.
+This document records the comprehensive engineering assessment of `femx` (`0.2.0`), the technical audit and unification of unmerged research branches, the architectural improvements introduced for production multi-physics and machine-learned finite element workflows, the restoration of bulk mixed-element grids and end-to-end top-level JAX JIT compilation, and single-GPU memory/scaling guidelines.
 
 ---
 
@@ -87,10 +87,12 @@ A foundational architectural invariant of `femx` (enforced statically by `tests/
 | Subpackage | Exported Classes & Functions | Purpose |
 | :--- | :--- | :--- |
 | `femx.reference` | `TrialBasis`, `LagrangeBasis`, `HierarchicalTestBasis`, `BubbleMLPBasis`, `PartitionOfUnityMLPBasis`, `CustomTrialBasis`, `MockLearnedBasis`, `BasisValidationReport`, `validate_learned_basis`, `LearnedQuadrature`, `MockLearnedQuadrature`, `ParameterizedQuadrature`, `AdaptiveMLPQuadrature`, `CustomLearnedQuadrature`, `validate_learned_quadrature` | Learned $C^2$ neural/analytical bases, Petrov–Galerkin test spaces, & differentiable/ML quadrature rules |
-| `femx.fem` | `ElementContribution` (+ `build_coupled_sparsity_pattern`, `assemble_nodal_diagonal_blocks`) | Auxiliary interface/coupling element blocks & memory-lean matrix-free preconditioner blocks |
+| `femx.mesh` | `CellBlock`, `FacetBlock`, `Mesh`, `rectangle_mixed_tri_quad`, `box_mixed_tet_hex` (+ lossless multi-block `read_mesh` / `write_vtu`) | Multi-block bulk mixed-element meshes, cross-block topology, & lossless multi-block I/O |
+| `femx.fem` | `ElementBatch`, `ConstraintReductionPlan`, `ElementContribution` (+ `build_coupled_sparsity_pattern`, `assemble_nodal_diagonal_blocks`, `compute_element_geometry_from_tabulated`, `compute_facet_geometry_from_tabulated`) | Same-shape batched evaluation, pure-JAX sparse constraint reduction, dynamic geometry, & auxiliary coupling blocks |
 | `femx.physics` | `TrussPhysics`, `TrussStrainMeasure`, `BeamDof`, `BeamFormulation`, `BeamSection`, `Beam3DPhysics`, `beam_local_stiffness`, `compute_frozen_frame_triad`, `evaluate_spatial_field`, `simp_penalized_modulus`, `halpin_tsai_orthotropic`, `HeterogeneousPhysics`, `SunChenCompositePlasticity`, `TsaiWuPlasticity`, `ChennieMatrixDamage`, `CompositeContinuumDamage`, `IsotropicContinuumDamage` | 1D/2D/3D nonlinear trusses, 3D corotational/Bhamidipati/Timoshenko beams, Halpin–Tsai/SIMP micromechanics, PMC plasticity, & continuum damage |
 | `femx.ml` | `MLConstitutiveModel`, `MockMLConstitutiveModel`, `init_strain_energy_mlp`, `SolverInitializer`, `MLSolverInitializer`, `MockMLSolverInitializer` | Pure-JAX ICNN/stress/stateful neural constitutive laws & physics-informed/surrogate solver initializers |
 | `femx.cohesive` | `TractionSeparationLaw`, `BilinearCohesiveLaw`, `ExponentialCohesiveLaw`, `TrapezoidalCohesiveLaw`, `MLTractionSeparationLaw`, `MockMLTractionSeparationLaw`, `CohesiveInterface`, `insert_cohesive_interface` | 2D/3D zero-thickness cohesive zone elements, mesh interface splitting, & standard/ML TSLs |
+| `femx.problem` | `Problem`, `SolverConfig`, `Solution` (JAX PyTree), `LoadStepSolutions` (JAX PyTree) | Directly `@jax.jit`-traceable top-level solves, `jax.lax.scan` load continuation, dynamic geometry/BCs, & Symbolic-Numeric JIT AMG |
 
 ---
 
@@ -118,3 +120,84 @@ Full reproducible scripts and JSON telemetry live in `examples/11_large_mesh_gpu
   - `operator="matrix_free"` (Lean Nodal-Block PCG): $20^3$ (`27,783` DOFs, `0.713 s`, `154.5 MiB`) $\to$ $36^3$ (`151,959` DOFs, `7.437 s`, `663.0 MiB`) $\to$ $52^3$ (`446,631` DOFs, `32.555 s`, `1,760.0 MiB`) $\to$ **$64^3$ (`823,875` DOFs, `74.669 s`, `3,209.1 MiB`)**.
 - **3D Finite-Strain `MLConstitutiveModel` + `MockMLSolverInitializer` (`matrix_free` Newton–PCG)**:
   - Scales from $12^3$ (`6,591` DOFs, `5 -> 4` Newton iters, `133.6 MiB`) to **$36^3$ (`151,959` DOFs, `6 -> 4` Newton iters — 33.3% iteration reduction, `86.44 s -> 64.73 s` total wall-time reduction, `1,979.5 MiB` VRAM)**.
+
+---
+
+## 5. Evolution: Bulk Mixed-Element Grids, Same-Shape Batching, & End-to-End Top-Level JAX JIT
+
+### 5.1 Historical Arc & Why This Evolution Happened
+1. **Legacy `fe_jax` (`bff5be4` and earlier)**: Supported mixed-element meshes via `ElementBatch` and `ElementBatchCollection` (grouping elements of the same shape/formulation into homogeneous `vmap` batches for JIT compilation) and wrapped `solve_nonlinear_step` in `jax.jit`.
+2. **Initial `femx` Rewrite (`5f13ef8` $\to$ `fdb8301`)**: Modernized the multi-physics, ML, cohesive, structural, and `jetsci`-delegated GPU solver stack, but simplified `Mesh` and `FunctionSpace` to a **single `(cell_type, degree)`** (`read_mesh` silently dropped secondary cell shapes) and introduced **host concretization / CPU round-trip boundaries** inside `Problem`:
+   - `jax.jit(prob.solve)` failed with `ConcretizationTypeError` (`float(info.residual_norm)`, `float(load_scale)`, non-PyTree `Solution`, cache mutations during tracing).
+   - `Problem.solve_load_steps()` used a Python `for` loop rather than `jax.lax.scan`.
+   - `ConstraintSystem.reduce_matrix_csr` round-tripped `CSRMatrix` to CPU SciPy (`to_scipy_csr` / `from_scipy`) on every linear or Newton step, while `differentiable_solve()` fell back to dense $O(N^2)$ `T_dense.T @ K_raw.todense() @ T_dense` or unpreconditioned matrix-free operators.
+   - `SmoothedAggregationAMG` built aggregates eagerly on host CPU, breaking top-level `jax.jit` and silently downgrading `preconditioner="amg"` to `"auto"` inside `differentiable_solve()` / `differentiable_step()`.
+   - Mesh vertex coordinates and Dirichlet/Neumann BC values were baked in statically at `FunctionSpace` / `Problem` construction.
+3. **Current `femx` (`main` @ `77ad2e4`) + `jetsci` (`98317dc`)**: Restores **bulk mixed-grid support with same-shape `ElementBatch` compilation** and **100% pure-JAX top-level `jax.jit` compilation** across every solver, constraint, continuation, dynamic-geometry/BC, and AMG codepath—without sacrificing single-shape performance or the `823,875`-DOF 6 GiB GPU memory ceiling.
+
+### 5.2 Core Architectural Design & Invariants (Guide for Agents & Collaborators)
+
+To keep mixed grids and top-level JIT fast and regression-free, contributors and coding agents **must preserve** the following invariants:
+
+1. **Multi-Block `Mesh` & Same-Shape Coalescing (`src/femx/mesh/{mesh,io}.py`)**:
+   - `Mesh` stores `cell_blocks: tuple[CellBlock, ...]` and `facet_blocks: tuple[FacetBlock, ...]`, automatically coalescing duplicate `(cell_type, degree)` blocks in `Mesh.from_blocks(...)` while keeping single-block `mesh.cells`, `mesh.cell_type`, `mesh.degree`, and `mesh.facet_tags` properties backwards-compatible on homogeneous meshes (`not mesh.is_mixed`).
+   - `read_mesh` and `write_vtu` preserve **all** highest-topological-dimension volumetric cell blocks, integer `cell_tags`, physical `region_names` / `boundary_names`, and lower-dimensional boundary `FacetBlock`s without dropping secondary shapes (`meshio` remains lazily imported).
+   - Cross-block exterior facet detection (`boundary_facet_blocks()`) cancels shared interior interfaces, including conforming 3D `Hex8`/`Quad4`-to-two-`Tet4`/`Tri3` split faces (used by `box_mixed_tet_hex`).
+
+2. **Same-Shape `ElementBatch` Partitioning (`src/femx/fem/{space,geometry,assembly,fields}.py`)**:
+   - `FunctionSpace.batches` creates one `ElementBatch` per coalesced `CellBlock`, pre-tabulating reference `phi_ref` and `dphi_dxi_ref` once on host so `compute_element_geometry_from_tabulated` evaluates physical geometry in pure JAX with **zero host tabulation or `jacfwd` overhead** when `vertices` is traced inside `jax.jit` or `jax.grad`.
+   - All residual, tangent, matrix-free, and nodal-diagonal-block kernels iterate over `space.batches` (typically $1$–$2$ shape batches) at trace time using dense `(E_b, Q_b, ...)` einsums or `jax.vmap(jax.jacfwd(...))`, scattering `[K_b.ravel() for K_b in K_blocks]` into one unified `SparsityPattern` in a single GPU scatter-add (**never** introduce per-element Python loops).
+   - `RegionPhysics`, `HeterogeneousPhysics`, `MLSolverInitializer`, and `FieldOutput` (`block_values`, `cell_values`, `nodal_values`) operate natively across multi-batch `FunctionSpace`s.
+
+3. **Pure-Functional `_solve_core` & PyTree Outputs (`src/femx/problem.py`)**:
+   - `Solution` (with 0-D `jax.Array` `residual_norm` and optional dynamic `vertices`) and `LoadStepSolutions` are registered JAX PyTrees (`@jax.tree_util.register_pytree_node_class`).
+   - **Never** call `float(...)`, `bool(...)`, `int(...)`, or mutate `self._jit_cache` / `self._operator_cache` when `_in_jax_trace()` is `True`. `Problem.solve(...)` detects ambient JAX tracing (including 0-argument `@jax.jit(lambda: prob.solve(cfg))`) and routes directly through pure-functional `_solve_core(...)`.
+   - `Problem.solve_load_steps(...)` compiles multi-step continuation into a single `jax.lax.scan` XLA executable ($O(1)$ trace count independent of the number of load steps), returning `LoadStepSolutions` (indexable and iterable into per-step `Solution` objects).
+   - **Memory-lean zero-Dirichlet fast path (`77ad2e4`)**: When `dirichlet_values is None` and static Dirichlet BCs are homogeneous (`not self._has_nonzero_dirichlet` and `not has_cond_int`), `_solve_linear_standard_core` skips the zero-vector lifting `assemble_internal_residual` / `K_raw.matvec(g_full)` call, saving ~`748 MiB` of transient XLA buffers at $64^3$ `Hex8` (`823,875` DOFs). Note that `self._jit_cache` keys for `("solve_core", ...)` and `("load_steps_scan", ...)` **must keep `has_dyn_inputs` at `key[-1]`**, which `Problem.update_bcs()` inspects for selective cache eviction.
+
+4. **Pure-JAX Sparse Constraints & Dynamic Geometry/BCs (`src/femx/fem/bcs.py`, `src/femx/problem.py`)**:
+   - `ConstraintReductionPlan` precomputes static `int32` gather/scatter index maps once on host so `reduce_matrix_csr_jax` ($K_{\mathrm{red}} = T^\top K T$), `reduce_diagonal_jax`, and `offset_from_dirichlet_jax` execute 100% on GPU inside `jax.jit` and `jax.grad` with **zero CPU SciPy calls (`to_scipy_csr`) and zero dense $O(N^2)$ `todense()` reductions** across direct, Jacobi (CSR & matrix-free), Chebyshev, and AMG paths.
+   - `Problem.solve(..., vertices=..., dirichlet_values=..., neumann_values=...)` and `Problem.solve_load_steps(...)` accept traced JAX arrays for mesh coordinates and BC values without recompilation (`traces == 1`), enabling direct end-to-end shape and BC optimization via `jax.grad`.
+
+5. **Symbolic-Numeric Top-Level JIT AMG (`jetsci` & `femx`)**:
+   - `jetsci.jax_linear.AMGSymbolicHierarchy` separates static graph aggregation/prolongator sparsity (built once per `SparsityPattern` + `constrained_mask`) from pure-JAX numeric operator Galerkin products and smoothers (`amg_hier.build_amg(K_bc, constrained_mask=mask)` with `stop_gradient` on preconditioner construction and `lax.cond` coarsest-grid solve).
+   - Linear CSR, nonlinear Newton (`jax.lax.while_loop`), Picard, `differentiable_solve()`, and `differentiable_step()` all execute genuine multi-level AMG inside top-level `jax.jit` and reverse-mode AD **without silently downgrading to another preconditioner**.
+
+### 5.3 Quantified GPU Performance Evolution (`fdb8301` vs `77ad2e4`)
+
+Measured in isolated sequential subprocesses on the same **NVIDIA RTX A3000 Laptop GPU (6,144 MiB VRAM, `float64`)** comparing the pre-change baseline (`femx@fdb8301` + `jetsci@d74c038`) against `femx@77ad2e4` + `jetsci@98317dc` (see [`examples/13_mixed_grids_and_top_level_jit/`](../examples/13_mixed_grids_and_top_level_jit/README.md) for a self-contained demonstration):
+
+#### Table 5.1 — Large Workloads Unlocked or Accelerated by Top-Level JIT
+*(Steady-state timings vary material/shape inputs across calls so AMG, constraints, and geometry genuinely rebuild numerics on device.)*
+
+| Workload | DOFs | Baseline Cold [s] | Current Cold [s] | Baseline Steady [s] | Current Steady [s] | Steady Speedup | Peak JAX VRAM [MiB] |
+| :--- | ---: | ---: | ---: | ---: | ---: | :---: | :---: |
+| **Linear 3D AMG** (`24³ Hex8`) | 46,875 | 43.84 | 42.46 | 14.744 | **0.823** | **17.9×** | 671 $\to$ **633** (-6%) |
+| **Linear 3D AMG** (`32³ Hex8`) | 107,811 | 70.21 | 79.06 | 42.474 | **2.265** | **18.8×** | 1,700 $\to$ **1,324** (-22%) |
+| **Nonlinear 3D Hyperelastic AMG** (`16³ Hex8`, 5 Newton iters) | 14,739 | 67.16 | **33.91** | 36.448 | **0.981** | **37.1×** | 413 $\to$ 631 |
+| **Nonlinear 3D Hyperelastic AMG** (`24³ Hex8`, 5 Newton iters) | 46,875 | 126.06 | **41.81** | 95.481 | **3.809** | **25.1×** | 1,019 $\to$ **946** (-7%) |
+| **8-Step 3D Continuation (`solve_load_steps`) AMG** (`16³ Hex8`) | 14,739 | 219.62 | **29.69** | 215.228 | **5.379** | **40.0×** | 335 $\to$ 498 |
+| **8-Step 3D Continuation (`solve_load_steps`) Block-Jacobi** (`16³ Hex8`) | 14,739 | 15.04 | **13.32** | 4.839 | **4.683** | **1.03×** | 299 $\to$ 300 |
+| **Linear 2D Periodic RVE** (`100×100 Q1`, CSR Jacobi) | 20,402 | 19.19 | **6.48** | 2.841 | **0.060** | **47.3×** | 155 $\to$ **147** (-5%) |
+| **Nonlinear 2D Periodic RVE** (`100×100 Q1`, 7 Newton iters) | 20,402 | 30.13 | **10.66** | 21.144 | **0.358** | **59.1×** | 244 $\to$ 254 |
+| **5-Shape 3D Dynamic Geometry+BC Sweep** (`20³ Hex8`, per extra shape) | 27,783 | 28.63 *(total)* | **16.84** *(total)* | 1.798 | **0.315** | **5.7×** *(1.7× total)* | 428 $\to$ **266** (-38%) |
+
+#### Table 5.2 — Flagship Single-Shape 3D Scaling Verification (Example 11 Parity Check)
+
+| Benchmark (`Hex8`, 3D Elasticity) | DOFs | Baseline Setup+JIT [s] | Current Setup+JIT [s] | Baseline Steady [s] | Current Steady [s] | Peak JAX VRAM [MiB] |
+| :--- | ---: | ---: | ---: | ---: | ---: | :---: |
+| Halpin–Tsai CSR `28³` | 73,167 | 26.31 | **13.53** (1.94×) | 1.301 | **1.140** (-12.4%) | 1,143 $\to$ **822** (-28%) |
+| Halpin–Tsai CSR `40³` | 206,763 | 42.06 | **21.06** (2.00×) | 3.961 | 4.039 (+2.0%) | 3,216 $\to$ **2,330** (-28%) |
+| Halpin–Tsai Matrix-Free `52³` | 446,631 | 56.69 | **44.12** (1.29×) | 32.846 | **32.761** (-0.3%) | 1,773 $\to$ **1,775** (+0.1%) |
+| Halpin–Tsai Matrix-Free `64³` | **823,875** | 104.89 | **85.22** (1.23×) | 74.966 | **74.863** (-0.1%) | 3,233 $\to$ **3,234** (+0.04%) |
+| ML-Init Hyperelastic MF `28³` | 73,167 | 58.80 | **38.39** (1.53×) | 25.077 | 25.534 (+1.8%) | 937 $\to$ 937 (0.0%) |
+| ML-Init Hyperelastic MF `36³` | 151,959 | 94.16 | **78.09** (1.21×) | 65.624 | 66.340 (+1.1%) | 1,981 $\to$ 1,983 (+0.1%) |
+
+#### Table 5.3 — Large 3D Mixed-Grid (`Hex8 + Tet4`) GPU Scaling (`box_mixed_tet_hex`)
+
+| Mixed 3D Mesh | Same-Shape Element Batches | DOFs | Operator / Preconditioner | Cold [s] | Steady [s] | CG Iters | Peak JAX VRAM [MiB] |
+| :--- | :--- | ---: | :--- | ---: | ---: | ---: | ---: |
+| `20³` Mixed 3D | `4,000 Hex8` + `24,000 Tet4` | 27,783 | `csr` / `amg` | 44.62 | **0.512** | 71 | 361.6 |
+| `20³` Mixed 3D | `4,000 Hex8` + `24,000 Tet4` | 27,783 | `csr` / `block_jacobi` | 9.47 | 0.701 | 484 | 182.8 |
+| `32³` Mixed 3D | `16,384 Hex8` + `98,304 Tet4` | 107,811 | `csr` / `block_jacobi` | 30.46 | **3.724** | 793 | 772.1 |
+| `32³` Mixed 3D | `16,384 Hex8` + `98,304 Tet4` | 107,811 | `matrix_free` / `block_jacobi` | 39.28 | 16.240 | 793 | **496.1** |

@@ -4,7 +4,7 @@
 
 Throughout `femx`, batched element-quadrature arrays follow consistent index ordering:
 
-- Primary field at quadrature points: `u_q` of shape `(E, Q, U)` where `E` is the number of elements, `Q` is the number of quadrature points per element, and `U` is the number of field components.
+- Primary field at quadrature points: `u_q` of shape `(E_b, Q_b, U)` per same-shape `ElementBatch` `b` in `FunctionSpace.batches` (simply `(E, Q, U)` on single-shape meshes), where `E_b` is the number of elements in batch `b`, `Q_b` is the number of quadrature points per element in batch `b`, and `U` is the number of field components.
 - Physical field gradient: `grad_u_q` of shape `(E, Q, U, D)` with
   $$(\nabla u)_{e, q, i, j} = \frac{\partial u_i}{\partial x_j} = \sum_{a=0}^{N-1} u_{e, a, i} \frac{\partial \phi_a}{\partial x_j}(\xi_q),$$
   where component index `i` comes first and spatial derivative index `j` comes second.
@@ -55,13 +55,13 @@ Linear constraints (combining Dirichlet BCs, `PeriodicBC`, and `MultiPointConstr
 
 $$u = T \hat{u} + g,$$
 
-yielding the symmetric reduced system $(T^T K T)\hat{u} = T^T (b - K g)$ (and $T^T R(T \hat{u} + g) = 0$ for nonlinear problems).
+yielding the symmetric reduced system $(T^T K T)\hat{u} = T^T (b - K g)$ (and $T^T R(T \hat{u} + g) = 0$ for nonlinear problems). For CSR operators inside `jax.jit` and `jax.grad`, `ConstraintReductionPlan` precomputes static `int32` gather/scatter index maps once so $K_{\text{red}} = T^T K T$ and reduced diagonals assemble in pure JAX on GPU without CPU SciPy round-trips or dense $O(N^2)$ intermediates.
 
 ## 5. Preconditioners, Nonlinear Solves & Implicit Differentiation (`jetsci`)
 
 All linear solvers, nonlinear solvers, and preconditioners used by `femx` are provided by `jetsci` (`jetsci.jax_linear` and `jetsci.jax_newton_raph`); `femx` itself contains no solver implementations.
 
-- **Preconditioners** (`jetsci.jax_linear`): `JacobiPreconditioner`, `BlockJacobiPreconditioner` (closed-form batched $2\times 2$/$3\times 3$ nodal inverses with roller-BC masking), `ChebyshevPreconditioner` (Lanczos spectral-radius estimation + SPD Chebyshev polynomial, 100% on-device), and `SmoothedAggregationAMG` (vectorized heavy-edge double-pairwise aggregation, smoothed prolongators, symmetric SPD V-cycle running 100% on GPU).
+- **Preconditioners** (`jetsci.jax_linear`): `JacobiPreconditioner`, `BlockJacobiPreconditioner` (closed-form batched $2\times 2$/$3\times 3$ nodal inverses with roller-BC masking), `ChebyshevPreconditioner` (Lanczos spectral-radius estimation + SPD Chebyshev polynomial, 100% on-device), and `SmoothedAggregationAMG` + Symbolic-Numeric `AMGSymbolicHierarchy` (static graph aggregation/prolongator sparsity paired with pure-JAX `build_amg(K_bc, constrained_mask=...)`, symmetric SPD V-cycle running 100% on GPU inside top-level `jax.jit` and AD).
 - **Linear Solvers** (`jetsci.jax_linear`): `solve_cg`, right-preconditioned restarted `solve_gmres`, `solve_direct`, and `solve_linear`.
 - **Nonlinear Newton-Raphson** (`jetsci.jax_newton_raph.newton_solve`): Projects initial guess onto Dirichlet values before step 0, defines a symmetric-Jacobian masked residual $R_{\text{bc}}(u, p)$ using $u_{\text{eff}} = \text{where}(m, g_D, u)$, and applies Armijo backtracking with an explicit IEEE-754 `NaN`/`Inf` guard so inverted trial states ($\det F \le 0$) are always rejected.
 - **Automatic Differentiation** (`jetsci.jax_linear` & `jetsci.jax_newton_raph`):
@@ -70,9 +70,9 @@ All linear solvers, nonlinear solvers, and preconditioners used by `femx` are pr
 
 ## 6. Derived Quantity Post-Processing
 
-Every derived quantity evaluates at quadrature points as a `FieldOutput(name, quadrature_values, quadrature_coords, JxW, space)` supporting:
+Every derived quantity evaluates at quadrature points as a `FieldOutput` (storing per-batch `block_values`, `block_coords`, and `block_JxW` across `space.batches`, with `quadrature_values` / `JxW` aliases on single-shape spaces) supporting:
 
-1. **Quadrature-point values**: exact Gauss-point evaluation (`quadrature_values`) and quadrature $L^2(\Omega)$ error norms (`l2_error`).
+1. **Quadrature-point values**: exact Gauss-point evaluation (`block_values`, or `quadrature_values` on single-shape spaces) and quadrature $L^2(\Omega)$ error norms (`l2_error`).
 2. **Volume-weighted cell averages**: $\bar{q}_e = \frac{\sum_q q_{e,q} \text{JxW}_{e,q}}{\sum_q \text{JxW}_{e,q}}$ (`cell_values`).
 3. **Nodal projection** (`nodal_values(method=...)`):
    - `"lumped_l2"`: row-sum lumped mass projection $\hat{q}_I = \frac{\sum_{e,q} \phi_{q,a} q_{e,q} \text{JxW}_{e,q}}{\sum_{e,q} \phi_{q,a} \text{JxW}_{e,q}}$ whenever all nodal lumped masses are strictly positive (linear elements and tensor-product Q2 quads/hexes). On quadratic simplex elements (P2 triangles and P2 tetrahedra), corner basis functions integrate to zero ($\int_{\hat{T}} \phi_a\, dA = 0$) or negative values ($\int_{\hat{K}} \phi_a\, dV = -1/120 < 0$), so row-sum mass lumping is singular/indefinite; `"lumped_l2"` automatically delegates to `"consistent_l2"` on such spaces (`not space.has_positive_lumped_mass`).

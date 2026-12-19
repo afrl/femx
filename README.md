@@ -4,12 +4,13 @@
 
 ## Highlights
 
-- **Zero External FEA Frameworks**: Reference elements (P1/P2/Q1/Q2 in 1D, 2D, and 3D), positive-weight Gauss/Duffy-Jacobi quadrature, structured meshing and uniform refinement, vectorized GPU assembly, and sparse CSR assembly patterns are implemented from first principles using `jax`, `jetsci`, `numpy`, and `scipy` (with optional `meshio` for VTU I/O).
-- **GPU (CUDA) Assembly & `jetsci`-Backed Solvers**:
-  - Precomputed `int32` CSR sparsity pattern & single-kernel GPU scatter-add assembly (`femx.fem.sparse`), producing `jetsci.jax_linear.CSRMatrix` operators.
+- **Zero External FEA Frameworks & Bulk Mixed-Element Grids**: Reference elements (P1/P2/Q1/Q2 in 1D, 2D, and 3D), positive-weight Gauss/Duffy-Jacobi quadrature, single-shape and bulk mixed-element `Mesh`es (`CellBlock`, `FacetBlock`, `rectangle_mixed_tri_quad`, `box_mixed_tet_hex`, lossless multi-block VTU/Gmsh I/O), same-shape `ElementBatch` compilation (`FunctionSpace.batches`), and sparse CSR assembly patterns are implemented from first principles using `jax`, `jetsci`, `numpy`, and `scipy` (with optional `meshio` for VTU I/O).
+- **End-to-End Top-Level `jax.jit`, GPU (CUDA) Assembly, & `jetsci`-Backed Solvers**:
+  - Directly `@jax.jit`-traceable `Problem.solve(...)` and `jax.lax.scan`-compiled `Problem.solve_load_steps(...)` returning JAX PyTree `Solution` / `LoadStepSolutions`, with zero-retrace dynamic `vertices`, `dirichlet_values`, and `neumann_values` inputs and pure-JAX sparse `ConstraintReductionPlan` (`PeriodicBC`, `MultiPointConstraint`).
+  - Precomputed `int32` CSR sparsity pattern & single-kernel GPU scatter-add assembly (`femx.fem.sparse`), producing `jetsci.jax_linear.CSRMatrix` operators across single-shape, mixed-grid, and `ElementContribution`-coupled problems.
   - Analytical-tangent single-`einsum` linear element stiffness evaluation with automatic `vmap(jacfwd)` fallback for nonlinear/custom physics.
   - $O(\text{nnz})$ symmetric Dirichlet elimination preserving exact SPD structure.
-  - All linear/nonlinear solvers and GPU-native preconditioners are provided by `jetsci` (`jetsci.jax_linear` and `jetsci.jax_newton_raph`), including `JacobiPreconditioner`, `BlockJacobiPreconditioner` (with exact roller-BC block masking), `ChebyshevPreconditioner` (100% on-device & AD-safe), `SmoothedAggregationAMG` (vectorized setup + GPU symmetric V-cycle), pure-JAX GPU `solve_cg`, right-preconditioned restarted `solve_gmres`, `solve_direct`, and damped `newton_solve` with Armijo backtracking and IEEE-754 `NaN` guards.
+  - All linear/nonlinear solvers and GPU-native preconditioners are provided by `jetsci` (`jetsci.jax_linear` and `jetsci.jax_newton_raph`), including `JacobiPreconditioner`, `BlockJacobiPreconditioner` (with exact roller-BC block masking), `ChebyshevPreconditioner` (100% on-device & AD-safe), `SmoothedAggregationAMG` + Symbolic-Numeric `AMGSymbolicHierarchy` (100% top-level `jax.jit` & AD compatible), pure-JAX GPU `solve_cg`, right-preconditioned restarted `solve_gmres`, `solve_direct`, and damped `newton_solve` / `picard_solve` with Armijo backtracking and IEEE-754 `NaN` guards.
 - **End-to-End Automatic Differentiation**: Forward (`jax.jacfwd`) and reverse (`jax.grad`) sensitivities via `Problem.differentiable_solve(wrt="physics" | "basis" | "both" | "contributions" | "all")` and `Problem.differentiable_step()` delegating to `jetsci`'s `jax.lax.custom_linear_solve` and Implicit Function Theorem `@jax.custom_jvp` Newton & Picard solvers.
 - **Heterogeneous Materials & Machine-Learned Mechanics**:
   - Differentiable spatial fields (`evaluate_spatial_field`), SIMP topology density (`simp_penalized_modulus`), Halpin–Tsai steered-fiber micromechanics (`halpin_tsai_orthotropic`), and compositional `HeterogeneousPhysics` + multi-subdomain `RegionPhysics`.
@@ -25,12 +26,12 @@
 ```text
 src/femx/
 ├── reference/   # CellType, ReferenceElement (deg 1 & 2), QuadratureRule, LearnedQuadrature, TrialBasis & Learned Bases
-├── mesh/        # Mesh, region/boundary tags, refinement, degree elevation, generators, Gmsh/Exodus/VTU I/O
-├── fem/         # Manifold ElementGeometry, FunctionSpace, ElementContribution, BCs/Constraints, Assembly, FieldOutput
+├── mesh/        # Multi-block Mesh (CellBlock, FacetBlock), tags, refinement, elevation, generators, Gmsh/Exodus/VTU I/O
+├── fem/         # Manifold ElementGeometry, batched FunctionSpace (ElementBatch), ConstraintReductionPlan, Assembly, FieldOutput
 ├── physics/     # PhysicsModel, Elasticity, Heat, TrussPhysics, Beam3DPhysics, Heterogeneous, Plasticity, & Damage
 ├── ml/          # MLConstitutiveModel, MockMLConstitutiveModel, MLSolverInitializer, MockMLSolverInitializer
 ├── cohesive/    # CohesiveInterface, insert_cohesive_interface, Standard & ML TractionSeparationLaws
-├── problem.py   # SolverConfig, Problem, Solution (solve, update_bcs, rebuild_sparsity, solve_load_steps, AD via jetsci)
+├── problem.py   # SolverConfig, Problem, PyTree Solution & LoadStepSolutions (top-level JIT solve, scan load steps, AD via jetsci)
 └── __init__.py  # Authoritative top-level public API
 ```
 
@@ -140,18 +141,23 @@ class ScreenedPoisson(fx.PhysicsModel):
         }
 ```
 
-### Differentiating Through a Solve
+### Top-Level `jax.jit` & Differentiating Through a Solve
 
 ```python
 import jax
 
+# Direct top-level JIT (including dynamic vertices / BC values & Symbolic-Numeric AMG)
+jit_solve = jax.jit(lambda p, v: problem.solve(fx.SolverConfig(preconditioner="amg"), params=p, vertices=v))
+sol = jit_solve(physics.default_params(), jnp.asarray(mesh.vertices))
+
+# Reverse-mode AD wrt physics, basis, quadrature, contributions, or dynamic geometry/BCs
 solve_u = problem.differentiable_solve()
 grad_params = jax.grad(lambda p: jnp.sum(solve_u(p) ** 2))(physics.default_params())
 ```
 
 ## Examples Gallery & Large-Mesh GPU Scaling
 
-See [examples/README.md](examples/README.md) for a visual gallery of twelve verified, self-contained multi-physics demonstrations and isolated-process GPU scaling benchmarks:
+See [examples/README.md](examples/README.md) for a visual gallery of thirteen verified, self-contained multi-physics demonstrations and isolated-process GPU scaling benchmarks:
 
 - [`01_cantilever_2d`](examples/01_cantilever_2d/README.md) — 2D Timoshenko cantilever beam (plane-stress Q2 quads, $O(h^3)$/$O(h^2)$ convergence)
 - [`02_plate_hole_orthotropic`](examples/02_plate_hole_orthotropic/README.md) — Plate with circular hole: isotropic Kirsch vs orthotropic composite Lekhnitskii stress concentration
@@ -165,6 +171,7 @@ See [examples/README.md](examples/README.md) for a visual gallery of twelve veri
 - [`10_structural_beams_and_trusses`](examples/10_structural_beams_and_trusses/README.md) — 3D variational corotational beam $150^\circ$ elastica roll-up, nonlinear pre-tensioned `TrussPhysics` cable net, & 3D arch snap-through via `Problem.update_bcs`
 - [`11_large_mesh_gpu_scaling`](examples/11_large_mesh_gpu_scaling/README.md) — Isolated-process single-GPU scaling up to $64^3$ `Hex8` (`823,875` `float64` DOFs) and 3D ML-initialized hyperelasticity (`151,959` DOFs)
 - [`12_ml_learned_quadrature`](examples/12_ml_learned_quadrature/README.md) — Differentiable & machine-learned quadrature (`MockLearnedQuadrature`, `ParameterizedQuadrature`, & element-adaptive `AdaptiveMLPQuadrature` with exact centroid projection)
+- [`13_mixed_grids_and_top_level_jit`](examples/13_mixed_grids_and_top_level_jit/README.md) — Bulk 2D/3D mixed-element grids (`Q2+P2` `QUAD+TRI`, `Hex8+Tet4`, lossless multi-block VTU I/O), direct `@jax.jit(Problem.solve)` with dynamic traced geometry/BCs & shape AD, `jax.lax.scan` `solve_load_steps()` with JIT AMG, & pure-JAX sparse `PeriodicBC`+MPC RVE
 
 ## Running Tests
 
