@@ -96,24 +96,26 @@ A foundational architectural invariant of `femx` (enforced statically by `tests/
 
 ---
 
-## 4. Single-GPU Memory Budgeting & Large-Mesh Scaling Guidelines
+## 4. Single-GPU Memory Budgeting & Mesh-Scale Guidelines
+
+> **Mesh-Scale Convention:** Meshes with **`< 1M` DOFs** are **small-to-moderate scale** (`< 100k` DOFs: small; `100k`–`1M` DOFs: moderate) and should **not** be described as "large". Multi-million-DOF meshes span `1M`–`10M` DOFs, while a **large** mesh is on the order of **tens of millions of DOFs (`10M`–`100M+` DOFs)**, targeted on datacenter GPUs (e.g., 80 GB H100) or multi-GPU setups.
 
 ### 4.1 Assembled CSR vs Matrix-Free Operator Selection
-On a single 6,144 MiB GPU (e.g. NVIDIA RTX A3000) in `float64`:
+On a single 6,144 MiB laptop GPU (e.g. NVIDIA RTX A3000) in `float64`:
 - **`operator="csr"` (Assembled CSR + ELLPACK/AMG/Block-Jacobi)**:
-  - Best for **1D/2D problems**, **3D fiber/beam/truss networks** (where average node degree is small, e.g. `155k` DOFs requires $< 60\ \mathrm{MiB}$ CSR storage), **moderate 3D continuum meshes up to $\sim 40^3$ `Hex8` (`206,763` DOFs)**, and multi-load-case solves (`reuse_operator=True`).
+  - Best for **1D/2D problems**, **3D fiber/beam/truss networks** (where average node degree is small, e.g. `155k` DOFs requires $< 60\ \mathrm{MiB}$ CSR storage), **small-to-moderate 3D continuum meshes up to $\sim 40^3$ `Hex8` (`206,763` DOFs on 6 GiB VRAM, or several million DOFs on 80 GB datacenter GPUs)**, and multi-load-case solves (`reuse_operator=True`).
   - Above $\sim 44^3$ `Hex8` in 3D elasticity, `(E, 24, 24)` element stiffness + CSR/ELLPACK buffers exceed 3–4 GiB.
 - **`operator="matrix_free"` (JVP / Quadrature Action + Lean `BlockJacobiPreconditioner`)**:
-  - Best for **large 3D continuum elasticity and finite-strain hyperelasticity ($150\text{k}$–$1\text{M}+$ DOFs)**.
-  - Avoids allocating `(E, 24, 24)` and CSR/ELLPACK index/value arrays altogether, solving $64^3$ `Hex8` (`823,875` `float64` DOFs, `262,144` elements) comfortably inside `< 2.5 GiB` peak JAX VRAM.
+  - Best for **moderate-to-large 3D continuum elasticity and finite-strain hyperelasticity ($150\text{k}$ DOFs on 6 GiB laptop GPUs up to tens of millions of DOFs on 80 GB datacenter GPUs)**.
+  - Avoids allocating `(E, 24, 24)` and CSR/ELLPACK index/value arrays altogether, solving moderate $64^3$ `Hex8` (`823,875` `float64` DOFs, `262,144` elements) comfortably inside `~3.1 GiB` peak JAX VRAM.
 
 ### 4.2 Shared-GPU Hygiene vs Isolated-Process Scaling
-- **Routine tests & gallery examples (`01`–`10`)**: Run with `XLA_PYTHON_CLIENT_PREALLOCATE=false XLA_PYTHON_CLIENT_MEM_FRACTION=0.45` to cap device memory below 50% VRAM.
-- **Large-mesh scaling (`examples/11_large_mesh_gpu_scaling/run_scaling.py`)**: Because XLA caches compiled device executables and allocator pools per process, running multiple large 3D resolutions inside one Python process accumulates cached compilation memory. Spawning each mesh resolution sequentially in a **fresh isolated subprocess** (`subprocess.run`) with `XLA_PYTHON_CLIENT_PREALLOCATE=false XLA_PYTHON_CLIENT_MEM_FRACTION=0.92` allows every benchmark full access to GPU RAM and guarantees 100% VRAM reclamation upon subprocess exit.
+- **Routine tests & gallery examples (`01`–`10`, `12`–`13`)**: Run with `XLA_PYTHON_CLIENT_PREALLOCATE=false XLA_PYTHON_CLIENT_MEM_FRACTION=0.45` to cap device memory below 50% VRAM.
+- **Isolated-process scaling (`examples/11_single_gpu_scaling/run_scaling.py`)**: Because XLA caches compiled device executables and allocator pools per process, running multiple 3D mesh resolutions inside one Python process accumulates cached compilation memory. Spawning each mesh resolution sequentially in a **fresh isolated subprocess** (`subprocess.run`) with `XLA_PYTHON_CLIENT_PREALLOCATE=false XLA_PYTHON_CLIENT_MEM_FRACTION=0.92` allows every benchmark full access to GPU RAM and guarantees 100% VRAM reclamation upon subprocess exit.
 
-### 4.3 Measured Single-GPU Scaling Summary (NVIDIA RTX A3000, 6,144 MiB VRAM, `float64`)
+### 4.3 Measured Moderate-Scale Single-GPU Summary (NVIDIA RTX A3000, 6,144 MiB VRAM, `float64`)
 
-Full reproducible scripts and JSON telemetry live in `examples/11_large_mesh_gpu_scaling/`:
+Full reproducible scripts and JSON telemetry live in `examples/11_single_gpu_scaling/`:
 
 - **3D Halpin–Tsai Steered Orthotropic Composite (`Hex8`)**:
   - `operator="csr"` (ELLPACK Block-Jacobi PCG): $16^3$ (`14,739` DOFs, `0.135 s`, `170.5 MiB`) $\to$ $28^3$ (`73,167` DOFs, `0.949 s`, `821.0 MiB`) $\to$ $40^3$ (`206,763` DOFs, `3.723 s`, `2,340.5 MiB`).
@@ -167,7 +169,7 @@ To keep mixed grids and top-level JIT fast and regression-free, contributors and
 
 Measured in isolated sequential subprocesses on the same **NVIDIA RTX A3000 Laptop GPU (6,144 MiB VRAM, `float64`)** comparing the pre-change baseline (`femx@fdb8301` + `jetsci@d74c038`) against `femx@77ad2e4` + `jetsci@98317dc` (see [`examples/13_mixed_grids_and_top_level_jit/`](../examples/13_mixed_grids_and_top_level_jit/README.md) for a self-contained demonstration):
 
-#### Table 5.1 — Large Workloads Unlocked or Accelerated by Top-Level JIT
+#### Table 5.1 — Small-to-Moderate Workloads (`< 1M` DOFs) Unlocked or Accelerated by Top-Level JIT
 *(Steady-state timings vary material/shape inputs across calls so AMG, constraints, and geometry genuinely rebuild numerics on device.)*
 
 | Workload | DOFs | Baseline Cold [s] | Current Cold [s] | Baseline Steady [s] | Current Steady [s] | Steady Speedup | Peak JAX VRAM [MiB] |
@@ -182,7 +184,7 @@ Measured in isolated sequential subprocesses on the same **NVIDIA RTX A3000 Lapt
 | **Nonlinear 2D Periodic RVE** (`100×100 Q1`, 7 Newton iters) | 20,402 | 30.13 | **10.66** | 21.144 | **0.358** | **59.1×** | 244 $\to$ 254 |
 | **5-Shape 3D Dynamic Geometry+BC Sweep** (`20³ Hex8`, per extra shape) | 27,783 | 28.63 *(total)* | **16.84** *(total)* | 1.798 | **0.315** | **5.7×** *(1.7× total)* | 428 $\to$ **266** (-38%) |
 
-#### Table 5.2 — Flagship Single-Shape 3D Scaling Verification (Example 11 Parity Check)
+#### Table 5.2 — Moderate-Scale Single-Shape 3D Scaling Verification (Example 11 Parity Check, `< 1M` DOFs)
 
 | Benchmark (`Hex8`, 3D Elasticity) | DOFs | Baseline Setup+JIT [s] | Current Setup+JIT [s] | Baseline Steady [s] | Current Steady [s] | Peak JAX VRAM [MiB] |
 | :--- | ---: | ---: | ---: | ---: | ---: | :---: |
@@ -193,7 +195,7 @@ Measured in isolated sequential subprocesses on the same **NVIDIA RTX A3000 Lapt
 | ML-Init Hyperelastic MF `28³` | 73,167 | 58.80 | **38.39** (1.53×) | 25.077 | 25.534 (+1.8%) | 937 $\to$ 937 (0.0%) |
 | ML-Init Hyperelastic MF `36³` | 151,959 | 94.16 | **78.09** (1.21×) | 65.624 | 66.340 (+1.1%) | 1,981 $\to$ 1,983 (+0.1%) |
 
-#### Table 5.3 — Large 3D Mixed-Grid (`Hex8 + Tet4`) GPU Scaling (`box_mixed_tet_hex`)
+#### Table 5.3 — Small-to-Moderate 3D Mixed-Grid (`Hex8 + Tet4`) GPU Scaling (`box_mixed_tet_hex`)
 
 | Mixed 3D Mesh | Same-Shape Element Batches | DOFs | Operator / Preconditioner | Cold [s] | Steady [s] | CG Iters | Peak JAX VRAM [MiB] |
 | :--- | :--- | ---: | :--- | ---: | ---: | ---: | ---: |

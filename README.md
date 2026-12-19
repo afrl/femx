@@ -155,9 +155,9 @@ solve_u = problem.differentiable_solve()
 grad_params = jax.grad(lambda p: jnp.sum(solve_u(p) ** 2))(physics.default_params())
 ```
 
-## Examples Gallery & Large-Mesh GPU Scaling
+## Examples Gallery & Single-GPU Scaling
 
-See [examples/README.md](examples/README.md) for a visual gallery of thirteen verified, self-contained multi-physics demonstrations and isolated-process GPU scaling benchmarks:
+See [examples/README.md](examples/README.md) for a visual gallery of thirteen verified, self-contained multi-physics demonstrations and isolated-process single-GPU scaling benchmarks *(note: `< 1M` DOFs are small-to-moderate scale; **large** meshes refer to tens of millions of DOFs)*:
 
 - [`01_cantilever_2d`](examples/01_cantilever_2d/README.md) — 2D Timoshenko cantilever beam (plane-stress Q2 quads, $O(h^3)$/$O(h^2)$ convergence)
 - [`02_plate_hole_orthotropic`](examples/02_plate_hole_orthotropic/README.md) — Plate with circular hole: isotropic Kirsch vs orthotropic composite Lekhnitskii stress concentration
@@ -169,7 +169,7 @@ See [examples/README.md](examples/README.md) for a visual gallery of thirteen ve
 - [`08_heterogeneous_ml_mechanics`](examples/08_heterogeneous_ml_mechanics/README.md) — Halpin–Tsai steered-fiber composite plate, `MLConstitutiveModel`, `MLSolverInitializer`, & Petrov–Galerkin `MockLearnedBasis` / `BubbleMLPBasis`
 - [`09_composite_damage_cohesive`](examples/09_composite_damage_cohesive/README.md) — `ChennieMatrixDamage` event-resolved AD, `SunChenCompositePlasticity`, `CompositeContinuumDamage`, & cohesive zone delamination (`Bilinear`, `Exponential`, `Trapezoidal`, `MockML`)
 - [`10_structural_beams_and_trusses`](examples/10_structural_beams_and_trusses/README.md) — 3D variational corotational beam $150^\circ$ elastica roll-up, nonlinear pre-tensioned `TrussPhysics` cable net, & 3D arch snap-through via `Problem.update_bcs`
-- [`11_large_mesh_gpu_scaling`](examples/11_large_mesh_gpu_scaling/README.md) — Isolated-process single-GPU scaling up to $64^3$ `Hex8` (`823,875` `float64` DOFs) and 3D ML-initialized hyperelasticity (`151,959` DOFs)
+- [`11_single_gpu_scaling`](examples/11_single_gpu_scaling/README.md) — Isolated-process moderate-scale single-GPU scaling up to $64^3$ `Hex8` (`823,875` `float64` DOFs on a 6 GiB laptop GPU) and 3D ML-initialized hyperelasticity (`151,959` DOFs)
 - [`12_ml_learned_quadrature`](examples/12_ml_learned_quadrature/README.md) — Differentiable & machine-learned quadrature (`MockLearnedQuadrature`, `ParameterizedQuadrature`, & element-adaptive `AdaptiveMLPQuadrature` with exact centroid projection)
 - [`13_mixed_grids_and_top_level_jit`](examples/13_mixed_grids_and_top_level_jit/README.md) — Bulk 2D/3D mixed-element grids (`Q2+P2` `QUAD+TRI`, `Hex8+Tet4`, lossless multi-block VTU I/O), direct `@jax.jit(Problem.solve)` with dynamic traced geometry/BCs & shape AD, `jax.lax.scan` `solve_load_steps()` with JIT AMG, & pure-JAX sparse `PeriodicBC`+MPC RVE
 

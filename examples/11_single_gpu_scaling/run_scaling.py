@@ -1,13 +1,14 @@
-"""Isolated-Process Large-Mesh GPU Scaling Orchestrator (Example 11).
+"""Isolated-Process Single-GPU Scaling Orchestrator (Example 11).
 
-Spawns each scaling benchmark and mesh resolution in a fresh, strictly sequential
-isolated Python subprocess with ``XLA_PYTHON_CLIENT_PREALLOCATE=false``, honoring
-``XLA_PYTHON_CLIENT_MEM_FRACTION`` from the environment when set (or ``--mem-fraction``,
+Spawns each small-to-moderate 3D scaling benchmark (< 1M DOFs on a 6 GiB laptop GPU;
+note that truly "large" meshes are on the order of tens of millions of DOFs) in a
+fresh, strictly sequential isolated Python subprocess with ``XLA_PYTHON_CLIENT_PREALLOCATE=false``,
+honoring ``XLA_PYTHON_CLIENT_MEM_FRACTION`` from the environment when set (or ``--mem-fraction``,
 defaulting to ``0.45`` under ``--quick`` and ``0.92`` for standalone full-scale runs).
 
 Outputs (full mode or when ``--json-out`` / ``--fig-out`` are explicitly specified):
-  - ``examples/11_large_mesh_gpu_scaling/scaling_results.json``
-  - ``examples/11_large_mesh_gpu_scaling/figures/scaling_summary.png``
+  - ``examples/11_single_gpu_scaling/scaling_results.json``
+  - ``examples/11_single_gpu_scaling/figures/scaling_summary.png``
 """
 
 from __future__ import annotations
@@ -272,7 +273,7 @@ def main() -> None:
     t0 = time.perf_counter()
     print("=" * 88)
     print(
-        f"Example 11: Isolated-Process Large-Mesh GPU Scaling Suite (mode={'quick' if args.quick else 'full'})"
+        f"Example 11: Isolated-Process Single-GPU Scaling Suite (mode={'quick' if args.quick else 'full'})"
     )
     print(
         f"Each case executes sequentially in a fresh subprocess (XLA_PYTHON_CLIENT_MEM_FRACTION={mem_fraction})"
@@ -309,7 +310,7 @@ def main() -> None:
 
     elapsed = time.perf_counter() - t0
     payload = {
-        "suite": "femx_11_large_mesh_gpu_scaling",
+        "suite": "femx_11_single_gpu_scaling",
         "mode": "quick" if args.quick else "full",
         "total_wall_time_s": round(elapsed, 3),
         "isolated_subprocess_env": {

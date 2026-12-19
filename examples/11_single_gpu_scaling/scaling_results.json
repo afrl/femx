@@ -1,5 +1,5 @@
 {
-  "suite": "femx_11_large_mesh_gpu_scaling",
+  "suite": "femx_11_single_gpu_scaling",
   "mode": "full",
   "total_wall_time_s": 859.787,
   "isolated_subprocess_env": {

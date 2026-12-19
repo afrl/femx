@@ -62,7 +62,7 @@ def _closed_form_3x3_compliance_inv(
 
 
 class OrthotropicComposite3D(fx.PhysicsModel):
-    """Memory-lean 3D rotated orthotropic elasticity for large-scale Halpin-Tsai FGM solves.
+    """Memory-lean 3D rotated orthotropic elasticity for 3D Halpin-Tsai FGM scaling solves.
 
     Evaluates ``residual_integrand`` directly in local 3x3 material coordinates
     (zero 4th-order ``(E, Q, 3, 3, 3, 3)`` allocation inside matrix-free CG matvecs!)

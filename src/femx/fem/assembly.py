@@ -10,7 +10,7 @@ Supports:
 - Auxiliary interface/contact :class:`ElementContribution` coupling
 - Petrov-Galerkin spaces with learned (a-priori or solution-dependent) trial bases,
   shifted nodal Partition-of-Unity enrichments, and local Schur static condensation
-- Memory-lean nodal diagonal block assembly for large-mesh 3D matrix-free solves
+- Memory-lean nodal diagonal block assembly for 3D matrix-free solves (scaling from moderate grids up to tens-of-millions-of-DOFs large meshes)
 """
 
 from __future__ import annotations

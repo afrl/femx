@@ -1,11 +1,13 @@
-# Example 11: Isolated-Process Large-Mesh Single-GPU Scaling Suite
+# Example 11: Isolated-Process Single-GPU Scaling Suite
 
-This benchmark suite demonstrates **`femx`'s large-mesh `float64` GPU scaling** on a single 6,144 MiB NVIDIA RTX A3000 Laptop GPU across two core 3D continuum and machine-learned multi-physics problem classes:
+This benchmark suite measures **`femx`'s `float64` single-GPU memory and throughput scaling across small-to-moderate 3D meshes (`6.6k` to `823,875` DOFs)** on a 6,144 MiB NVIDIA RTX A3000 Laptop GPU across two core 3D continuum and machine-learned multi-physics problem classes:
+
+> **Mesh-Scale Convention:** Meshes with **`< 1M` DOFs** (including the $64^3$ `Hex8` / `823,875`-DOF ceiling of a 6 GiB laptop GPU) are **small-to-moderate scale**, *not* "large" meshes. In `femx`, a **large** mesh is on the order of **tens of millions of DOFs ($\ge 10^7$ DOFs)**, targeted on datacenter GPUs (e.g., 80 GB H100) using `operator="matrix_free"`.
 
 1. **[`scale_3d_heterogeneous_composite.py`](scale_3d_heterogeneous_composite.py):** 3D Halpin–Tsai functionally graded steered-fiber orthotropic `Hex8` elasticity comparing assembled `operator="csr"` ELLPACK Block-Jacobi PCG (up to $40^3$, `206,763` DOFs) against memory-lean `operator="matrix_free"` Block-Jacobi PCG (up to $64^3$, **`823,875` `float64` DOFs**).
 2. **[`scale_nonlinear_ml_initialized_hyperelastic.py`](scale_nonlinear_ml_initialized_hyperelastic.py):** 3D finite-strain `MockMLConstitutiveModel` (compressible Neo-Hookean strain-energy potential differentiated via `jax.grad` and matrix-free `jax.jvp`) comparing zero initialization against `MockMLSolverInitializer.from_linear_surrogate` up to $36^3$ (`151,959` DOFs).
 
-*(Note: Large-scale 3D multi-tow fiber network and GPU spatial-hash contact scaling lives in the companion `texmechx` repository under `examples/03_gpu_fiber_network_scaling/`.)*
+*(Note: 3D multi-tow fiber network and GPU spatial-hash contact scaling lives in the companion `texmechx` repository under `examples/03_gpu_fiber_network_scaling/`.)*
 
 ---
 
@@ -16,7 +18,7 @@ This benchmark suite demonstrates **`femx`'s large-mesh `float64` GPU scaling** 
 - `XLA_PYTHON_CLIENT_MEM_FRACTION` inherited from `os.environ` when set (or configured via `--mem-fraction`, defaulting to `0.45` under `--quick` for shared-GPU safety and `0.92` for standalone full-scale runs).
 - Under `--quick`, tracked `scaling_results.json` and `figures/scaling_summary.png` are preserved untouched unless `--json-out` / `--fig-out` are explicitly passed.
 
-![Large-Mesh GPU Scaling Summary](figures/scaling_summary.png)
+![Single-GPU Scaling Summary](figures/scaling_summary.png)
 
 ---
 
@@ -58,10 +60,10 @@ All figures below are recorded directly in [`scaling_results.json`](scaling_resu
 ```bash
 # Fast smoke check (--quick) with shared-GPU 45% VRAM cap
 XLA_PYTHON_CLIENT_PREALLOCATE=false XLA_PYTHON_CLIENT_MEM_FRACTION=0.45 MPLBACKEND=Agg \
-  /home/ballarmk/dev/femx-improved/.venv/bin/python \
-  examples/11_large_mesh_gpu_scaling/run_scaling.py --quick
+  .venv/bin/python \
+  examples/11_single_gpu_scaling/run_scaling.py --quick
 
 # Full 11-subprocess GPU scaling benchmark suite (standalone GPU)
-MPLBACKEND=Agg /home/ballarmk/dev/femx-improved/.venv/bin/python \
-  examples/11_large_mesh_gpu_scaling/run_scaling.py
+MPLBACKEND=Agg .venv/bin/python \
+  examples/11_single_gpu_scaling/run_scaling.py
 ```
