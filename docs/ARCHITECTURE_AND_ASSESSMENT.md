@@ -1,6 +1,6 @@
 # `femx` Architecture Assessment, Branch Audit, & Production API Guide
 
-This document records the comprehensive engineering assessment of `femx` (`0.2.0`), the technical audit and unification of unmerged research branches, the architectural improvements introduced for production multi-physics and machine-learned finite element workflows, the restoration of bulk mixed-element grids and end-to-end top-level JAX JIT compilation, and single-GPU memory/scaling guidelines.
+This document records the comprehensive engineering assessment of `femx` (`0.2.0`), the technical audit and unification of unmerged research branches, the architectural improvements introduced for production multi-physics and machine-learned finite element workflows, the restoration of bulk mixed-element grids and end-to-end top-level JAX JIT compilation, single-GPU memory/scaling guidelines, and multi-rank distributed GPU domain decomposition (`femx.distributed`).
 
 ---
 
@@ -93,6 +93,7 @@ A foundational architectural invariant of `femx` (enforced statically by `tests/
 | `femx.ml` | `MLConstitutiveModel`, `MockMLConstitutiveModel`, `init_strain_energy_mlp`, `SolverInitializer`, `MLSolverInitializer`, `MockMLSolverInitializer` | Pure-JAX ICNN/stress/stateful neural constitutive laws & physics-informed/surrogate solver initializers |
 | `femx.cohesive` | `TractionSeparationLaw`, `BilinearCohesiveLaw`, `ExponentialCohesiveLaw`, `TrapezoidalCohesiveLaw`, `MLTractionSeparationLaw`, `MockMLTractionSeparationLaw`, `CohesiveInterface`, `insert_cohesive_interface` | 2D/3D zero-thickness cohesive zone elements, mesh interface splitting, & standard/ML TSLs |
 | `femx.problem` | `Problem`, `SolverConfig`, `Solution` (JAX PyTree), `LoadStepSolutions` (JAX PyTree) | Directly `@jax.jit`-traceable top-level solves, `jax.lax.scan` load continuation, dynamic geometry/BCs, & Symbolic-Numeric JIT AMG |
+| `femx.distributed` | `PartitionMethod`, `SubdomainMesh`, `DomainDecomposition`, `partition_cells`, `decompose_mesh`, `subdomains_from_cell_partition`, `negotiate_subdomain_mesh`, `exterior_boundary_vertices`, `exterior_boundary_facet_blocks`, `match_periodic_boundaries_distributed`, `DistributedFunctionSpace`, `DistributedConstraintPlan`, `DistributedSolverConfig`, `DistributedProblem`, `DistributedSolution`, `DistributedLoadStepSolutions`, `DistributedFieldOutput` | Multi-rank GPU domain decomposition (startup full-mesh & pre-decomposed subdomains), pure-JAX & PETSc backends, top-level `@jax.jit` (`traces == 1`), & SPMD IFT AD |
 
 ---
 
@@ -203,3 +204,27 @@ Measured in isolated sequential subprocesses on the same **NVIDIA RTX A3000 Lapt
 | `20³` Mixed 3D | `4,000 Hex8` + `24,000 Tet4` | 27,783 | `csr` / `block_jacobi` | 9.47 | 0.701 | 484 | 182.8 |
 | `32³` Mixed 3D | `16,384 Hex8` + `98,304 Tet4` | 107,811 | `csr` / `block_jacobi` | 30.46 | **3.724** | 793 | 772.1 |
 | `32³` Mixed 3D | `16,384 Hex8` + `98,304 Tet4` | 107,811 | `matrix_free` / `block_jacobi` | 39.28 | 16.240 | 793 | **496.1** |
+
+---
+
+## 6. Distributed GPU Domain Decomposition & Multi-Rank Top-Level JAX JIT (`femx.distributed`)
+
+Full architectural details, subdomain data layouts, collective SPMD AD/JIT rules, and an explicit contributor checklist live in **[`docs/DISTRIBUTED_DOMAIN_DECOMPOSITION.md`](DISTRIBUTED_DOMAIN_DECOMPOSITION.md)**. Below is a high-level summary of how distributed GPU domain decomposition integrates across `femx` without perturbing single-process codepaths:
+
+1. **Strict `femx.distributed` $\to$ `jetsci.distributed` Encapsulation**:
+   - `src/femx/distributed/{partition,space,assembly,problem,__init__}.py` preserves **100%** of `femx`'s static AST and runtime invariants (`tests/test_multiphysics_architecture.py`): zero solver/preconditioner definitions, zero `.linalg.solve` / `custom_linear_solve` calls, zero concrete physics names in core/distributed FEA, and zero imports of `mpi4py`, `petsc4py`, `cupy`, `flax`, `jaxopt`, `numba`, `basix`, or `igl`. All CUDA-aware MPI device pointer transfers, stream-ordered `xla_buffer_python_gpu_callback` primitives, distributed Krylov/Newton/Picard/Schwarz solvers, and distributed `PETSc.KSP`/`PETSc.SNES` bindings reside in `jetsci.distributed`.
+   - Single-process `Mesh`, `FunctionSpace`, `Problem`, and solver workflows remain 100% untouched.
+
+2. **Dual Ingestion Modes (`from_problem` & `from_subdomain`) Across All Mesh & Physics Types**:
+   - **Startup Full-Mesh Decomposition (`decompose_mesh`, `DistributedProblem.from_problem`)**: Pure-NumPy first-principles multi-block element dual-graph partitioner (`"graph"` with Fiduccia–Mattheyses refinement, `"inertial"`, `"rcb"`, and `"greedy"`) with `ElementContribution` interface coupling edges and strict $\det\mathbf{J} > 0$ intra-cell vertex orientation preservation.
+   - **Pre-Decomposed Subdomains (`SubdomainMesh.from_predecomposed`, `negotiate_subdomain_mesh`, `DistributedProblem.from_subdomain`)**: Negotiates canonical vertex ownership and `[owned_vertices..., halo_vertices...]` ordering without any global `Mesh` in memory, extends halos for `CohesiveInterface` `+/-` faces, cancels inter-rank partition cuts in `exterior_boundary_facet_blocks` (including conforming 3D `Hex8`-quad vs two-`Tet4`-tri cuts), and matches cross-rank periodic boundaries via `match_periodic_boundaries_distributed`.
+
+3. **Universal `DistributedFunctionSpace`, Subdomain Adapters, & Pure-JAX `DistributedConstraintPlan`**:
+   - Supports 1D/2D/3D, degrees 1 & 2, $P < D$ manifolds (`TrussPhysics`, `Beam3DPhysics`, shells), mixed `TRI+QUAD` & `TET+HEX` meshes (including 1-shape ranks unwrapped via `active_global_block_indices` and `0`-cell subdomains), PU nodal enrichments, condensed interior bubbles, uncondensed bubble DOF bijections (`[owned_nodal, owned_bubbles, halo_nodal]`), and `LearnedQuadrature` `cell_features` slicing.
+   - Adapts `RegionPhysics` (preserving invariant `(0, Q, ...)` state `treedef`s on `0`-cell regions), `HeterogeneousPhysics` (`_ACTIVE_SUB_XQ_CTX` + global output slicing), `CohesiveInterface` (owner-unique assembly + `-`/`+` halo DOFs), parent-element-owned `NeumannBC` facets, peer-transferred last-BC-wins `DirichletBC`s, and pure-JAX GPU `DistributedConstraintPlan` ($K_{\mathrm{red}} = T^\top K T$ with bounded `weakref` cache).
+
+4. **Collective Lockstep Top-Level `@jax.jit` (`traces == 1`), `jax.lax.scan`, & Single-Reduction SPMD AD**:
+   - Synchronizes all problem dispatch flags (`effective_is_linear`, `effective_is_symmetric`, `effective_is_stateful`, `_has_nonzero_dirichlet`, `_has_condensed_interior`, `_has_body_force`, `_has_stateful_contributions`) collectively across `comm` and fails fast on single-process-only solver configurations.
+   - Compiles `DistributedProblem.solve(...)` and `jax.lax.scan`-based `solve_load_steps(...)` in a **single XLA trace (`traces == 1`)** across dynamic `params`, `load_scale`, `vertices`, `dirichlet_values`, `neumann_values`, `basis_params`, `quad_params`, and `contrib_params` on **both** `backend="jax"` and `backend="petsc"`.
+   - Applies `mark_replicated(..., comm)` exactly once per `_solve_core` (preventing factor-of-$P$ gradient over-reduction) and threads cotangent/HLO lockstep anchors across `0`-element stateful ranks so `jax.grad` and `jax.jacfwd` (JITted and un-JITted) match single-process sensitivities across all ranks.
+   - Provides PyTree `DistributedSolution`, `DistributedLoadStepSolutions`, and `DistributedFieldOutput` with collective $L^2$/$H^1$ norms, cross-rank `lumped_l2` & `consistent_l2` nodal projections, per-rank subdomain `.vtu` (`export_subdomain_vtu`) & rank-0 gathered global `.vtu` (`export_vtu`) export, and pre-decomposed `to_global_solution(global_problem=None)`.

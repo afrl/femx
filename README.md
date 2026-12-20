@@ -20,6 +20,9 @@
   - Unidirectional PMC plasticity (`SunChenCompositePlasticity`), tension–compression asymmetric `TsaiWuPlasticity`, Hill 1948 `OrthotropicPlasticity`, Chennie's event-resolved epoxy continuum damage (`ChennieMatrixDamage`), intralaminar Hashin/MLT ply damage (`CompositeContinuumDamage`), and Simo–Ju `IsotropicContinuumDamage`.
   - 2D/3D zero-thickness cohesive zone interface elements (`CohesiveInterface`, `insert_cohesive_interface`) with `BilinearCohesiveLaw` (Benzeggagh–Kenane mixed-mode), `ExponentialCohesiveLaw`, `TrapezoidalCohesiveLaw`, and `MLTractionSeparationLaw` / `MockMLTractionSeparationLaw`.
   - Embedded 1D/2D/3D nonlinear structural trusses (`TrussPhysics`, `TrussStrainMeasure`) and 3D linear, Bhamidipati frozen-frame, and variational geodesic corotational structural beams (`Beam3DPhysics`, `BeamSection`, `BeamDof`, `BeamFormulation`) in `femx.physics` (with textile/tow mechanics and filament contact layered in the companion [`texmechx`](https://github.com/afrl/texmechx) package).
+- **Distributed GPU Domain Decomposition (`femx.distributed`)**:
+  - Supports both **startup full-mesh decomposition** (`decompose_mesh`, `DistributedProblem.from_problem`) via first-principles multi-block graph/inertial/RCB/greedy partitioning and **pre-decomposed subdomain ingestion** (`SubdomainMesh.from_predecomposed`, `negotiate_subdomain_mesh`, `DistributedProblem.from_subdomain`) with inter-rank cut cancellation (`exterior_boundary_facet_blocks`) and cross-rank periodic matching (`match_periodic_boundaries_distributed`) across all 1D/2D/3D/mixed/manifold/Petrov–Galerkin meshes and physics models.
+  - Delegates 100% of CUDA-aware MPI communication, distributed Krylov/Newton/Picard + Additive Schwarz/RAS/Block-Jacobi solvers (`backend="jax"`), and distributed `PETSc.KSP`/`PETSc.SNES` (`backend="petsc"`) to `jetsci.distributed`, retaining single-trace top-level `@jax.jit` (`traces == 1`), `jax.lax.scan` load continuation, exact single-reduction SPMD automatic differentiation (`jax.grad`, `jax.jacfwd`), and collective post-processing / subdomain & gathered global `.vtu` export.
 
 ## Package Structure
 
@@ -31,6 +34,7 @@ src/femx/
 ├── physics/     # PhysicsModel, Elasticity, Heat, TrussPhysics, Beam3DPhysics, Heterogeneous, Plasticity, & Damage
 ├── ml/          # MLConstitutiveModel, MockMLConstitutiveModel, MLSolverInitializer, MockMLSolverInitializer
 ├── cohesive/    # CohesiveInterface, insert_cohesive_interface, Standard & ML TractionSeparationLaws
+├── distributed/ # SubdomainMesh, decompose_mesh, DistributedFunctionSpace, DistributedConstraintPlan, DistributedProblem
 ├── problem.py   # SolverConfig, Problem, PyTree Solution & LoadStepSolutions (top-level JIT solve, scan load steps, AD via jetsci)
 └── __init__.py  # Authoritative top-level public API
 ```
@@ -155,6 +159,44 @@ solve_u = problem.differentiable_solve()
 grad_params = jax.grad(lambda p: jnp.sum(solve_u(p) ** 2))(physics.default_params())
 ```
 
+### Distributed GPU Domain Decomposition (`from_problem` & `from_subdomain` under `@jax.jit`)
+
+```python
+import jax
+import jax.numpy as jnp
+import femx as fx
+from jetsci.distributed import InProcessCommGroup, MPICommunicator, distributed_dot
+
+# Use MPICommunicator() under mpirun, or InProcessCommGroup locally on 1+ GPUs
+group = InProcessCommGroup(size=4, cuda_aware=True)
+dd = fx.decompose_mesh(mesh, 4, method="graph")
+
+def spmd_worker(comm):
+    # (a) Startup full-mesh decomposition:
+    dp = fx.DistributedProblem.from_problem(problem, comm=comm)
+
+    # (b) Or pre-decomposed subdomain ingestion (no global Mesh required on rank):
+    sub = fx.negotiate_subdomain_mesh(dd.subdomain(comm.rank), comm)
+    left_nodes = fx.exterior_boundary_vertices(sub, comm, lambda x: jnp.isclose(x[:, 0], 0.0))
+    dp_sub = fx.DistributedProblem.from_subdomain(
+        sub, physics, comm=comm, n_components=2,
+        dirichlet_bcs=[fx.DirichletBC(nodes=left_nodes, value=[0.0, 0.0])],
+        bcs_are_global=False,
+    )
+
+    cfg = fx.DistributedSolverConfig(backend="jax", method="cg", preconditioner="ras")
+    jit_solve = jax.jit(lambda p: dp.solve(cfg, params=p))
+    dsol = jit_solve(physics.default_params())  # traces == 1
+
+    dsolve_owned = dp.differentiable_solve(cfg, gather=False)
+    grad_p = jax.jit(jax.grad(lambda p: distributed_dot(dsolve_owned(p), dsolve_owned(p), comm)))(
+        physics.default_params()
+    )
+    return dsol.gather_u_flat(), grad_p, dp_sub.n_dofs_global
+
+results = group.run_spmd(spmd_worker)
+```
+
 ## Examples Gallery & Single-GPU Scaling
 
 See [examples/README.md](examples/README.md) for a visual gallery of thirteen verified, self-contained multi-physics demonstrations and isolated-process single-GPU scaling benchmarks *(note: `< 1M` DOFs are small-to-moderate scale; **large** meshes refer to tens of millions of DOFs)*:
@@ -182,6 +224,7 @@ XLA_PYTHON_CLIENT_PREALLOCATE=false XLA_PYTHON_CLIENT_MEM_FRACTION=0.45 pytest t
 ## Architecture, Theory, & Implementation
 
 - [docs/ARCHITECTURE_AND_ASSESSMENT.md](docs/ARCHITECTURE_AND_ASSESSMENT.md) — Comprehensive library assessment, branch audit, production API guide, and single-GPU scaling recommendations.
+- [docs/DISTRIBUTED_DOMAIN_DECOMPOSITION.md](docs/DISTRIBUTED_DOMAIN_DECOMPOSITION.md) — Distributed GPU domain decomposition architecture, subdomain/SPMD algorithms, top-level `@jax.jit` & autodiff design, and non-negotiable invariants for contributors and coding agents.
 - [docs/theory.md](docs/theory.md) — Mathematical conventions, weak-form formulations, boundary condition elimination, derived-quantity projection, and implicit differentiation details.
 
 ## Public Release Information
