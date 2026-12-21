@@ -190,12 +190,16 @@ class FunctionSpace:
         validate_basis: bool = True,
         validate_quadrature: bool = True,
         hessian_tol: float = 1e-8,
+        enforce_hanging_constraints: bool = True,
+        hierarchy: Any = None,
     ) -> None:
         if int(n_components) < 1:
             raise ValueError(f"n_components must be >= 1, got {n_components}.")
         self._mesh = mesh
         self._n_components = int(n_components)
         self._hessian_tol: float = float(hessian_tol)
+        self._enforce_hanging_constraints: bool = bool(enforce_hanging_constraints)
+        self._hierarchy: Any = hierarchy
         self._vertices_jax: jax.Array = jnp.asarray(mesh.vertices, dtype=jnp.float64)
 
         blocks = mesh.cell_blocks
@@ -565,6 +569,28 @@ class FunctionSpace:
         self._consistent_mass_diag: jax.Array | None = None
         self._has_positive_lumped_mass: bool | None = None
         self._projection_cache: dict[str, Any] = {}
+        self._hanging_constraints: tuple[Any, ...] | None = (
+            None if self._enforce_hanging_constraints else ()
+        )
+
+    @property
+    def enforce_hanging_constraints(self) -> bool:
+        return self._enforce_hanging_constraints
+
+    @property
+    def hierarchy(self) -> Any:
+        return self._hierarchy
+
+    @property
+    def hanging_constraints(self) -> tuple[Any, ...]:
+        """Lazily computed :class:`MultiPointConstraint`s for hanging and mixed-$p$ interfaces."""
+        if self._hanging_constraints is None:
+            from .hanging import build_hp_constraints
+
+            with jax.ensure_compile_time_eval():
+                hc = build_hp_constraints(self, hierarchy=self._hierarchy)
+            self._hanging_constraints = hc
+        return self._hanging_constraints
 
     def _single_batch(self, attr_name: str) -> ElementBatch:
         if len(self._batches) != 1:

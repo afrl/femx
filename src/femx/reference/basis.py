@@ -15,13 +15,23 @@ from __future__ import annotations
 from abc import ABC, abstractmethod
 from dataclasses import dataclass
 import inspect
+import math
 from typing import Any, Callable, Literal, Mapping, Sequence
 
 import jax
 import jax.numpy as jnp
 import numpy as np
 
-from .elements import CellType, ReferenceElement, get_reference_element
+from .elements import (
+    CellType,
+    ReferenceElement,
+    _get_1d_vandermonde_inv,
+    _get_hex_node_indices,
+    _get_quad_node_indices,
+    _get_simplex_vandermonde_inv,
+    _homogenized_jacobi_coeffs,
+    get_reference_element,
+)
 from .quadrature import make_quadrature
 
 
@@ -36,6 +46,97 @@ def _lagrange_1d_p1_pt(t: jax.Array) -> jax.Array:
 def _lagrange_1d_p2_pt(t: jax.Array) -> jax.Array:
     # VTK ordering: [-1, +1, 0]
     return jnp.stack([0.5 * t * (t - 1.0), 0.5 * t * (t + 1.0), 1.0 - t * t])
+
+
+def _lagrange_1d_general_pt(t: jax.Array, degree: int) -> jax.Array:
+    p = int(degree)
+    if p == 1:
+        return _lagrange_1d_p1_pt(t)
+    if p == 2:
+        return _lagrange_1d_p2_pt(t)
+    vals: list[jax.Array] = [
+        jnp.asarray(math.sqrt(0.5), dtype=t.dtype),
+        t * math.sqrt(1.5),
+    ]
+    p_prev2 = jnp.asarray(1.0, dtype=t.dtype)
+    p_prev1 = t
+    for k in range(2, p + 1):
+        c1 = (2.0 * k - 1.0) / k
+        c2 = (k - 1.0) / k
+        p_cur = c1 * t * p_prev1 - c2 * p_prev2
+        vals.append(p_cur * math.sqrt((2.0 * k + 1.0) * 0.5))
+        p_prev2, p_prev1 = p_prev1, p_cur
+    V_pt = jnp.stack(vals)
+    C_np = _get_1d_vandermonde_inv(p)
+    return jnp.dot(V_pt, jnp.asarray(C_np, dtype=t.dtype))
+
+
+def _eval_homogenized_jacobi_pt_jax(
+    a: jax.Array, b: jax.Array, max_deg: int, alpha: int, beta: int = 0
+) -> list[jax.Array]:
+    m = int(max_deg)
+    one = jnp.asarray(1.0, dtype=a.dtype)
+    if m == 0:
+        return [one]
+    c_a = 0.5 * (alpha + beta + 2.0)
+    c_b = 0.5 * (alpha - beta)
+    p1 = c_a * a + c_b * b
+    out: list[jax.Array] = [one, p1]
+    b2 = b * b
+    for idx, (ka, kb, kc) in enumerate(_homogenized_jacobi_coeffs(m, alpha, beta), start=1):
+        p_next = (ka * a + kb * b) * out[idx] - kc * b2 * out[idx - 1]
+        out.append(p_next)
+    return out
+
+
+def _eval_pkd_triangle_pt_jax(xi: jax.Array, degree: int) -> jax.Array:
+    p = int(degree)
+    r, s = xi[0], xi[1]
+    a1 = 2.0 * r + s - 1.0
+    b1 = 1.0 - s
+    a2 = 2.0 * s - 1.0
+    one = jnp.asarray(1.0, dtype=xi.dtype)
+
+    P1 = _eval_homogenized_jacobi_pt_jax(a1, b1, p, 0, 0)
+    modes: list[jax.Array] = []
+    for i in range(p + 1):
+        max_j = p - i
+        P2 = _eval_homogenized_jacobi_pt_jax(a2, one, max_j, 2 * i + 1, 0)
+        p1_i = P1[i]
+        for j in range(max_j + 1):
+            norm = math.sqrt(2.0 * (2 * i + 1) * (i + j + 1))
+            modes.append(norm * p1_i * P2[j])
+    return jnp.stack(modes)
+
+
+def _eval_pkd_tet_pt_jax(xi: jax.Array, degree: int) -> jax.Array:
+    p = int(degree)
+    r, s, t = xi[0], xi[1], xi[2]
+    a1 = 2.0 * r + s + t - 1.0
+    b1 = 1.0 - s - t
+    a2 = 2.0 * s + t - 1.0
+    b2 = 1.0 - t
+    a3 = 2.0 * t - 1.0
+    one = jnp.asarray(1.0, dtype=xi.dtype)
+
+    P1 = _eval_homogenized_jacobi_pt_jax(a1, b1, p, 0, 0)
+    P3_by_sum = [
+        _eval_homogenized_jacobi_pt_jax(a3, one, p - m, 2 * m + 2, 0)
+        for m in range(p + 1)
+    ]
+    modes: list[jax.Array] = []
+    for i in range(p + 1):
+        max_jk = p - i
+        P2 = _eval_homogenized_jacobi_pt_jax(a2, b2, max_jk, 2 * i + 1, 0)
+        p1_i = P1[i]
+        for j in range(max_jk + 1):
+            max_k = max_jk - j
+            P3 = P3_by_sum[i + j]
+            p12 = p1_i * P2[j]
+            for k in range(max_k + 1):
+                norm = math.sqrt(2.0 * (2 * i + 1) * (i + j + 1) * (2 * i + 2 * j + 2 * k + 3))
+                modes.append(norm * p12 * P3[k])
+    return jnp.stack(modes)
 
 
 _QUAD_P1_IX = (0, 1, 1, 0)
@@ -66,56 +167,74 @@ _HEX_P2_IZ = (
 
 def lagrange_phi_point_jax(cell_type: CellType, degree: int, xi: jax.Array) -> jax.Array:
     """Evaluate Lagrange shape functions at a single reference point ``xi`` of shape ``(P,)``."""
+    deg = int(degree)
+    if deg < 1:
+        raise ValueError(f"Expected degree >= 1, got {degree}.")
+
     if cell_type == CellType.INTERVAL:
-        t = xi[0]
-        return _lagrange_1d_p1_pt(t) if degree == 1 else _lagrange_1d_p2_pt(t)
+        return _lagrange_1d_general_pt(xi[0], deg)
 
     if cell_type == CellType.TRIANGLE:
-        r, s = xi[0], xi[1]
-        l0 = 1.0 - r - s
-        l1 = r
-        l2 = s
-        if degree == 1:
-            return jnp.stack([l0, l1, l2])
-        return jnp.stack([
-            l0 * (2.0 * l0 - 1.0),
-            l1 * (2.0 * l1 - 1.0),
-            l2 * (2.0 * l2 - 1.0),
-            4.0 * l0 * l1,
-            4.0 * l1 * l2,
-            4.0 * l2 * l0,
-        ])
+        if deg == 1:
+            r, s = xi[0], xi[1]
+            return jnp.stack([1.0 - r - s, r, s])
+        if deg == 2:
+            r, s = xi[0], xi[1]
+            l0 = 1.0 - r - s
+            l1 = r
+            l2 = s
+            return jnp.stack([
+                l0 * (2.0 * l0 - 1.0),
+                l1 * (2.0 * l1 - 1.0),
+                l2 * (2.0 * l2 - 1.0),
+                4.0 * l0 * l1,
+                4.0 * l1 * l2,
+                4.0 * l2 * l0,
+            ])
+        V_pt = _eval_pkd_triangle_pt_jax(xi, deg)
+        C_np = _get_simplex_vandermonde_inv(CellType.TRIANGLE, deg)
+        return jnp.dot(V_pt, jnp.asarray(C_np, dtype=xi.dtype))
 
     if cell_type == CellType.QUAD:
-        if degree == 1:
+        if deg == 1:
             px = _lagrange_1d_p1_pt(xi[0])
             py = _lagrange_1d_p1_pt(xi[1])
             return px[jnp.asarray(_QUAD_P1_IX)] * py[jnp.asarray(_QUAD_P1_IY)]
-        px = _lagrange_1d_p2_pt(xi[0])
-        py = _lagrange_1d_p2_pt(xi[1])
-        return px[jnp.asarray(_QUAD_P2_IX)] * py[jnp.asarray(_QUAD_P2_IY)]
+        if deg == 2:
+            px = _lagrange_1d_p2_pt(xi[0])
+            py = _lagrange_1d_p2_pt(xi[1])
+            return px[jnp.asarray(_QUAD_P2_IX)] * py[jnp.asarray(_QUAD_P2_IY)]
+        ix, iy, _, _, _ = _get_quad_node_indices(deg)
+        px = _lagrange_1d_general_pt(xi[0], deg)
+        py = _lagrange_1d_general_pt(xi[1], deg)
+        return px[jnp.asarray(ix)] * py[jnp.asarray(iy)]
 
     if cell_type == CellType.TETRAHEDRON:
-        r, s, t = xi[0], xi[1], xi[2]
-        l0 = 1.0 - r - s - t
-        l1, l2, l3 = r, s, t
-        if degree == 1:
-            return jnp.stack([l0, l1, l2, l3])
-        return jnp.stack([
-            l0 * (2.0 * l0 - 1.0),
-            l1 * (2.0 * l1 - 1.0),
-            l2 * (2.0 * l2 - 1.0),
-            l3 * (2.0 * l3 - 1.0),
-            4.0 * l0 * l1,
-            4.0 * l1 * l2,
-            4.0 * l2 * l0,
-            4.0 * l0 * l3,
-            4.0 * l1 * l3,
-            4.0 * l2 * l3,
-        ])
+        if deg == 1:
+            r, s, t = xi[0], xi[1], xi[2]
+            return jnp.stack([1.0 - r - s - t, r, s, t])
+        if deg == 2:
+            r, s, t = xi[0], xi[1], xi[2]
+            l0 = 1.0 - r - s - t
+            l1, l2, l3 = r, s, t
+            return jnp.stack([
+                l0 * (2.0 * l0 - 1.0),
+                l1 * (2.0 * l1 - 1.0),
+                l2 * (2.0 * l2 - 1.0),
+                l3 * (2.0 * l3 - 1.0),
+                4.0 * l0 * l1,
+                4.0 * l1 * l2,
+                4.0 * l2 * l0,
+                4.0 * l0 * l3,
+                4.0 * l1 * l3,
+                4.0 * l2 * l3,
+            ])
+        V_pt = _eval_pkd_tet_pt_jax(xi, deg)
+        C_np = _get_simplex_vandermonde_inv(CellType.TETRAHEDRON, deg)
+        return jnp.dot(V_pt, jnp.asarray(C_np, dtype=xi.dtype))
 
     if cell_type == CellType.HEXAHEDRON:
-        if degree == 1:
+        if deg == 1:
             px = _lagrange_1d_p1_pt(xi[0])
             py = _lagrange_1d_p1_pt(xi[1])
             pz = _lagrange_1d_p1_pt(xi[2])
@@ -124,13 +243,23 @@ def lagrange_phi_point_jax(cell_type: CellType, degree: int, xi: jax.Array) -> j
                 * py[jnp.asarray(_HEX_P1_IY)]
                 * pz[jnp.asarray(_HEX_P1_IZ)]
             )
-        px = _lagrange_1d_p2_pt(xi[0])
-        py = _lagrange_1d_p2_pt(xi[1])
-        pz = _lagrange_1d_p2_pt(xi[2])
+        if deg == 2:
+            px = _lagrange_1d_p2_pt(xi[0])
+            py = _lagrange_1d_p2_pt(xi[1])
+            pz = _lagrange_1d_p2_pt(xi[2])
+            return (
+                px[jnp.asarray(_HEX_P2_IX)]
+                * py[jnp.asarray(_HEX_P2_IY)]
+                * pz[jnp.asarray(_HEX_P2_IZ)]
+            )
+        ix, iy, iz, _, _, _, _ = _get_hex_node_indices(deg)
+        px = _lagrange_1d_general_pt(xi[0], deg)
+        py = _lagrange_1d_general_pt(xi[1], deg)
+        pz = _lagrange_1d_general_pt(xi[2], deg)
         return (
-            px[jnp.asarray(_HEX_P2_IX)]
-            * py[jnp.asarray(_HEX_P2_IY)]
-            * pz[jnp.asarray(_HEX_P2_IZ)]
+            px[jnp.asarray(ix)]
+            * py[jnp.asarray(iy)]
+            * pz[jnp.asarray(iz)]
         )
 
     raise ValueError(f"Unsupported cell_type={cell_type}, degree={degree}.")
@@ -158,10 +287,18 @@ def reference_bubble_jax(cell_type: CellType, xi: jax.Array) -> jax.Array:
 
 
 def nodal_bubble_jax(cell_type: CellType, degree: int, xi: jax.Array) -> jax.Array:
-    """Bubble vanishing on ``dK_hat`` AND at any interior reference node (P2 interval, Q2 quad, Hex27)."""
+    """Bubble vanishing on ``dK_hat`` AND at any interior reference node."""
     b = reference_bubble_jax(cell_type, xi)
     if degree == 2 and cell_type in (CellType.INTERVAL, CellType.QUAD, CellType.HEXAHEDRON):
         return b * jnp.sum(xi * xi)
+    if degree >= 3:
+        ref = get_reference_element(cell_type, degree)
+        if ref.cell_interior_local_nodes:
+            int_pts = jnp.asarray(
+                ref.reference_nodes[list(ref.cell_interior_local_nodes)], dtype=xi.dtype
+            )
+            diff_sq = jnp.sum((xi[None, :] - int_pts) ** 2, axis=-1)
+            return b * jnp.prod(diff_sq)
     return b
 
 

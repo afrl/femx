@@ -1,7 +1,19 @@
-"""Distributed GPU domain decomposition, spaces, constraints, and problem solves for ``femx``."""
+"""Distributed GPU domain decomposition, spaces, constraints, adaptivity, XFEM, and problem solves."""
 
 from __future__ import annotations
 
+from .adaptivity import (
+    DistributedAdaptiveProblem,
+    DistributedIncrementalProblem,
+    DistributedXFEMProblem,
+    DistributedXFEMSpace,
+    distributed_estimate_hp_smoothness,
+    distributed_kelly_error_estimator,
+    distributed_zz_error_estimator,
+    mark_elements_distributed,
+    mark_hp_elements_distributed,
+    transfer_distributed_solution,
+)
 from .assembly import DistributedConstraintPlan
 from .partition import (
     DomainDecomposition,
@@ -42,4 +54,14 @@ __all__ = [
     "DistributedSolution",
     "DistributedLoadStepSolutions",
     "DistributedProblem",
+    "DistributedXFEMSpace",
+    "DistributedXFEMProblem",
+    "DistributedAdaptiveProblem",
+    "DistributedIncrementalProblem",
+    "distributed_kelly_error_estimator",
+    "distributed_zz_error_estimator",
+    "distributed_estimate_hp_smoothness",
+    "mark_elements_distributed",
+    "mark_hp_elements_distributed",
+    "transfer_distributed_solution",
 ]

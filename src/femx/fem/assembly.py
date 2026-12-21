@@ -157,6 +157,105 @@ def _resolve_batch_state(
     )
 
 
+def _region_slices_for_batch(
+    physics: RegionPhysics,
+    space: FunctionSpace,
+    b_idx: int,
+    batch: Any,
+) -> tuple[tuple[Any, np.ndarray, jax.Array, np.ndarray | None], ...]:
+    """Return ``((rb, loc_np, loc_jax, rb_pos_np), ...)`` active on ``batch``."""
+    if not hasattr(batch, "global_cell_indices"):
+        return tuple(
+            (rb, loc_np, loc_jax, None)
+            for rb, loc_np, loc_jax in physics.blocks_for_batch(b_idx)
+        )
+
+    g_cells = np.asarray(batch.global_cell_indices, dtype=np.int64)
+    if g_cells.size == 0:
+        return ()
+    tags_all = np.asarray(space.mesh.cell_tags, dtype=np.int32)
+    b_tags = tags_all[g_cells]
+    items: list[tuple[Any, np.ndarray, jax.Array, np.ndarray | None]] = []
+    with jax.ensure_compile_time_eval():
+        for rb in physics.blocks:
+            loc_np = np.flatnonzero(b_tags == rb.tag).astype(np.int32)
+            if loc_np.size > 0:
+                rb_pos_np = np.searchsorted(
+                    rb.elem_idx_np, g_cells[loc_np]
+                ).astype(np.int32)
+                loc_jax = jnp.asarray(loc_np, dtype=jnp.int32)
+                items.append((rb, loc_np, loc_jax, rb_pos_np))
+    return tuple(items)
+
+
+def _slice_region_block_params(
+    rb: Any,
+    p_rb: Any,
+    rb_pos_np: np.ndarray | None,
+    n_quad: int,
+) -> Any:
+    """Slice per-element ``RegionBlock`` parameters to ``rb_pos_np`` when needed."""
+    if rb_pos_np is None or p_rb is None:
+        return p_rb
+    if rb_pos_np.shape[0] == rb.n_elements and np.array_equal(
+        rb_pos_np, np.arange(rb.n_elements, dtype=np.int32)
+    ):
+        return p_rb
+    axes = rb.physics.param_element_axes(p_rb, rb.n_elements, n_quad)
+    has_elem = any(
+        ax == 0
+        for ax in jax.tree_util.tree_leaves(axes, is_leaf=lambda x: x is None)
+    )
+    if not has_elem:
+        return p_rb
+    with jax.ensure_compile_time_eval():
+        pos_j = jnp.asarray(rb_pos_np, dtype=jnp.int32)
+    return jax.tree_util.tree_map(
+        lambda leaf, ax: leaf[pos_j] if ax == 0 else leaf,
+        p_rb,
+        axes,
+        is_leaf=lambda x: x is None,
+    )
+
+
+def _unpack_region_batch_state(
+    physics: RegionPhysics,
+    state: Any,
+    space: FunctionSpace,
+    b_idx: int,
+    batch: Any,
+    rb: Any,
+    n_local_elem: int,
+    n_quad: int,
+) -> Any:
+    """Extract state for ``(rb, b_idx)`` across standard and XFEM spaces."""
+    if not rb.physics.is_stateful:
+        return None
+    if not hasattr(batch, "global_cell_indices"):
+        return physics._unpack_batch_block_state(
+            state, space, b_idx, rb, n_local_elem, n_quad
+        )
+    if state is None:
+        return rb.physics.init_state(n_local_elem, n_quad)
+    if not isinstance(state, Mapping):
+        raise TypeError(
+            f"RegionPhysics state must be a mapping keyed by region {physics.region_keys}, "
+            f"got {type(state).__name__}."
+        )
+    reg_st = state[rb.key]
+    if reg_st is None:
+        return rb.physics.init_state(n_local_elem, n_quad)
+    if isinstance(reg_st, Mapping) and b_idx in reg_st:
+        st_b = reg_st[b_idx]
+        return rb.physics.init_state(n_local_elem, n_quad) if st_b is None else st_b
+    if not space.is_mixed:
+        return reg_st
+    raise KeyError(
+        f"Mixed-space RegionPhysics state for region {rb.key!r} is missing "
+        f"batch index {b_idx}."
+    )
+
+
 def _resolve_batch_body_force(
     body_force: Any,
     b_idx: int,
@@ -818,12 +917,15 @@ def _pg_full_element_stiffness_batch(
     if isinstance(physics, RegionPhysics):
         p_map = physics._unpack_block_params(params)
         K_e = jnp.zeros((n_elem, n_edofs, n_edofs), dtype=jnp.float64)
-        for rb, loc_np, loc_jax in physics.blocks_for_batch(b_idx):
+        for rb, loc_np, loc_jax, rb_pos_np in _region_slices_for_batch(
+            physics, space, b_idx, batch
+        ):
             phi_tr_b = phi_tr[loc_jax] if phi_tr.ndim == 3 else phi_tr
             phi_te_b = test_phi[loc_jax] if test_phi.ndim == 3 else test_phi
-            st_rb = physics._unpack_batch_block_state(
-                state, space, b_idx, rb, int(loc_np.shape[0]), n_quad
+            st_rb = _unpack_region_batch_state(
+                physics, state, space, b_idx, batch, rb, int(loc_np.shape[0]), n_quad
             )
+            p_rb = _slice_region_block_params(rb, p_map[rb.key], rb_pos_np, n_quad)
             K_eb = _pg_block_element_stiffness(
                 rb.physics,
                 phi_te_b,
@@ -833,7 +935,7 @@ def _pg_full_element_stiffness_batch(
                 geom.JxW[loc_jax],
                 geom.x_q[loc_jax],
                 u_e_full[loc_jax],
-                p_map[rb.key],
+                p_rb,
                 state_b=st_rb,
             )
             K_e = K_e.at[loc_jax].set(K_eb)
@@ -876,22 +978,25 @@ def _pg_full_element_residual_batch(
     if isinstance(physics, RegionPhysics):
         p_map = physics._unpack_block_params(params)
         r_e = jnp.zeros_like(u_e_full)
-        for rb, loc_np, loc_jax in physics.blocks_for_batch(b_idx):
+        for rb, loc_np, loc_jax, rb_pos_np in _region_slices_for_batch(
+            physics, space, b_idx, batch
+        ):
             phi_tr_b = phi_tr[loc_jax] if phi_tr.ndim == 3 else phi_tr
             phi_te_b = test_phi[loc_jax] if test_phi.ndim == 3 else test_phi
             u_eb = u_e_full[loc_jax]
             u_q = _contract_phi_u(phi_tr_b, u_eb)
             grad_u_q = jnp.einsum("eqnd,enu->equd", dphi_dx_tr[loc_jax], u_eb)
+            p_rb = _slice_region_block_params(rb, p_map[rb.key], rb_pos_np, n_quad)
             if rb.physics.is_stateful:
-                st_rb = physics._unpack_batch_block_state(
-                    state, space, b_idx, rb, int(loc_np.shape[0]), n_quad
+                st_rb = _unpack_region_batch_state(
+                    physics, state, space, b_idx, batch, rb, int(loc_np.shape[0]), n_quad
                 )
                 vf, gf, _ = rb.physics.constitutive_update(
-                    u_q, grad_u_q, geom.x_q[loc_jax], st_rb, p_map[rb.key]
+                    u_q, grad_u_q, geom.x_q[loc_jax], st_rb, p_rb
                 )
             else:
                 vf, gf = rb.physics.residual_integrand(
-                    u_q, grad_u_q, geom.x_q[loc_jax], p_map[rb.key]
+                    u_q, grad_u_q, geom.x_q[loc_jax], p_rb
                 )
             r_eb = jnp.einsum("eqnd,equd,eq->enu", test_dphi_dx[loc_jax], gf, geom.JxW[loc_jax])
             if vf is not None:
@@ -1163,16 +1268,19 @@ def _assemble_bulk_internal_residual(
             if isinstance(physics, RegionPhysics):
                 p_map = physics._unpack_block_params(params)
                 r_e = jnp.zeros_like(u_e)
-                for rb, loc_np, loc_jax in physics.blocks_for_batch(b_idx):
+                for rb, loc_np, loc_jax, rb_pos_np in _region_slices_for_batch(
+                    physics, space, b_idx, batch
+                ):
                     phi_b = geom.phi[loc_jax] if geom.phi.ndim == 3 else geom.phi
                     x_eb = (
                         verts_eff[batch.cells[loc_jax]]
                         if rb.physics.uses_element_kernel
                         else None
                     )
-                    st_rb = physics._unpack_batch_block_state(
-                        state, space, b_idx, rb, int(loc_np.shape[0]), n_quad
+                    st_rb = _unpack_region_batch_state(
+                        physics, state, space, b_idx, batch, rb, int(loc_np.shape[0]), n_quad
                     )
+                    p_rb = _slice_region_block_params(rb, p_map[rb.key], rb_pos_np, n_quad)
                     r_eb = _block_element_residual(
                         rb.physics,
                         phi_b,
@@ -1180,7 +1288,7 @@ def _assemble_bulk_internal_residual(
                         geom.JxW[loc_jax],
                         geom.x_q[loc_jax],
                         u_e[loc_jax],
-                        p_map[rb.key],
+                        p_rb,
                         state_b=st_rb,
                         x_e_b=x_eb,
                     )
@@ -1333,7 +1441,9 @@ def update_quadrature_state(
 
     if isinstance(physics, RegionPhysics):
         p_map = physics._unpack_block_params(params)
-        if not is_mixed:
+        has_gci = any(hasattr(b, "global_cell_indices") for b in batches)
+        use_batch_dict = is_mixed or has_gci
+        if not use_batch_dict:
             new_state_single: dict[str | int, Any] = {b.key: None for b in physics.blocks}
         else:
             new_state_mixed: dict[str | int, Any] = {
@@ -1388,30 +1498,33 @@ def update_quadrature_state(
                 else:
                     u_e = space.extract_batch_dofs(batch, u_flat)
 
-            for rb, loc_np, loc_jax in physics.blocks_for_batch(b_idx):
+            for rb, loc_np, loc_jax, rb_pos_np in _region_slices_for_batch(
+                physics, space, b_idx, batch
+            ):
                 if not rb.physics.is_stateful:
                     continue
-                st_in = physics._unpack_batch_block_state(
-                    state_old, space, b_idx, rb, int(loc_np.shape[0]), n_quad
+                st_in = _unpack_region_batch_state(
+                    physics, state_old, space, b_idx, batch, rb, int(loc_np.shape[0]), n_quad
                 )
+                p_rb = _slice_region_block_params(rb, p_map[rb.key], rb_pos_np, n_quad)
                 u_eb = u_e[loc_jax]
                 if rb.physics.uses_element_kernel:
                     _, st_b = rb.physics.element_residual(
-                        u_eb, verts_eff[batch.cells[loc_jax]], p_map[rb.key], st_in
+                        u_eb, verts_eff[batch.cells[loc_jax]], p_rb, st_in
                     )
                 else:
                     phi_b = phi_tr[loc_jax] if phi_tr.ndim == 3 else phi_tr
                     u_qb = _contract_phi_u(phi_b, u_eb)
                     grad_u_qb = jnp.einsum("eqnd,enu->equd", dphi_dx_tr[loc_jax], u_eb)
                     _, _, st_b = rb.physics.constitutive_update(
-                        u_qb, grad_u_qb, geom.x_q[loc_jax], st_in, p_map[rb.key]
+                        u_qb, grad_u_qb, geom.x_q[loc_jax], st_in, p_rb
                     )
-                if not is_mixed:
+                if not use_batch_dict:
                     new_state_single[rb.key] = st_b
                 else:
                     new_state_mixed[rb.key][b_idx] = st_b
 
-        return new_state_single if not is_mixed else new_state_mixed
+        return new_state_single if not use_batch_dict else new_state_mixed
 
     # Homogeneous stateful physics across batches:
     u_int_all = (
@@ -1673,16 +1786,19 @@ def assemble_element_stiffness_blocks(
         if isinstance(physics, RegionPhysics):
             p_map = physics._unpack_block_params(params)
             K_e = jnp.zeros((n_elem, n_edofs, n_edofs), dtype=jnp.float64)
-            for rb, loc_np, loc_jax in physics.blocks_for_batch(b_idx):
+            for rb, loc_np, loc_jax, rb_pos_np in _region_slices_for_batch(
+                physics, space, b_idx, batch
+            ):
                 phi_b = geom.phi[loc_jax] if geom.phi.ndim == 3 else geom.phi
                 x_eb = (
                     verts_eff[batch.cells[loc_jax]]
                     if rb.physics.uses_element_kernel
                     else None
                 )
-                st_rb = physics._unpack_batch_block_state(
-                    state, space, b_idx, rb, int(loc_np.shape[0]), n_quad
+                st_rb = _unpack_region_batch_state(
+                    physics, state, space, b_idx, batch, rb, int(loc_np.shape[0]), n_quad
                 )
+                p_rb = _slice_region_block_params(rb, p_map[rb.key], rb_pos_np, n_quad)
                 K_eb = _assemble_block_stiffness(
                     rb.physics,
                     phi_b,
@@ -1690,7 +1806,7 @@ def assemble_element_stiffness_blocks(
                     geom.JxW[loc_jax],
                     geom.x_q[loc_jax],
                     None if u_e is None else u_e[loc_jax],
-                    p_map[rb.key],
+                    p_rb,
                     state_b=st_rb,
                     x_e_b=x_eb,
                 )
@@ -2029,15 +2145,18 @@ def assemble_nodal_diagonal_blocks(
 
             if isinstance(physics, RegionPhysics):
                 p_map = physics._unpack_block_params(params)
-                for rb, loc_np, loc_jax in physics.blocks_for_batch(b_idx):
+                for rb, loc_np, loc_jax, rb_pos_np in _region_slices_for_batch(
+                    physics, space, b_idx, batch
+                ):
                     phi_b = geom.phi[loc_jax] if geom.phi.ndim == 3 else geom.phi
+                    p_rb = _slice_region_block_params(rb, p_map[rb.key], rb_pos_np, n_quad)
                     diag_eb = _block_material_tangent_nodal_diag(
                         rb.physics,
                         phi_b,
                         geom.dphi_dx[loc_jax],
                         geom.JxW[loc_jax],
                         geom.x_q[loc_jax],
-                        p_map[rb.key],
+                        p_rb,
                     )
                     if diag_eb is None:
                         x_eb = (
@@ -2045,8 +2164,8 @@ def assemble_nodal_diagonal_blocks(
                             if rb.physics.uses_element_kernel
                             else None
                         )
-                        st_rb = physics._unpack_batch_block_state(
-                            state, space, b_idx, rb, int(loc_np.shape[0]), n_quad
+                        st_rb = _unpack_region_batch_state(
+                            physics, state, space, b_idx, batch, rb, int(loc_np.shape[0]), n_quad
                         )
                         K_eb = _assemble_block_stiffness(
                             rb.physics,
@@ -2055,7 +2174,7 @@ def assemble_nodal_diagonal_blocks(
                             geom.JxW[loc_jax],
                             geom.x_q[loc_jax],
                             None if u_e is None else u_e[loc_jax],
-                            p_map[rb.key],
+                            p_rb,
                             state_b=st_rb,
                             x_e_b=x_eb,
                         )

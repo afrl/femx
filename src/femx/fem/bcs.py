@@ -753,21 +753,101 @@ def _resolve_neumann_facet_blocks(
 ) -> tuple[FacetBlock, ...]:
     """Resolve a boundary :class:`NeumannBC` to its tuple of :class:`FacetBlock`s."""
     if bc.facet_blocks is not None:
-        return bc.facet_blocks
-    assert bc._facets is not None
-    facets = bc._facets
-    if facets.ndim == 1:
-        facets = facets[:, None]
-    if facets.shape[0] == 0:
-        return ()
-    if not space.mesh.is_mixed:
-        fct = space.mesh.cell_type.facet_cell_type
-        fdeg = space.mesh.degree
+        raw_blocks: tuple[FacetBlock, ...] = bc.facet_blocks
     else:
-        fct, fdeg = _infer_facet_type_and_degree(
-            space.mesh.topological_dim, int(facets.shape[1])
+        assert bc._facets is not None
+        facets = bc._facets
+        if facets.ndim == 1:
+            facets = facets[:, None]
+        if facets.shape[0] == 0:
+            return ()
+        allowed_ft = {
+            b.cell_type.facet_cell_type
+            for b in space.mesh.cell_blocks
+            if b.cell_type.facet_cell_type is not None
+        }
+        default_deg = (
+            space.mesh.cell_blocks[0].degree
+            if len({b.degree for b in space.mesh.cell_blocks}) == 1
+            else 1
         )
-    return (FacetBlock(cell_type=fct, degree=fdeg, facets=facets),)
+        fct, fdeg = _infer_facet_type_and_degree(
+            space.mesh.topological_dim,
+            int(facets.shape[1]),
+            default_degree=default_deg,
+            allowed_facet_types=allowed_ft or None,
+        )
+        raw_blocks = (FacetBlock(cell_type=fct, degree=fdeg, facets=facets),)
+
+    has_deg1_fb = any(
+        fb.cell_type is not None and fb.degree == 1 and fb.n_facets > 0
+        for fb in raw_blocks
+    )
+    has_ho_cells = any(
+        cb.degree > 1 and cb.n_cells > 0 for cb in space.mesh.cell_blocks
+    )
+    if not (has_deg1_fb and has_ho_cells):
+        return raw_blocks
+
+    # Promote corner-only (degree=1) facet rows to their owning cell's full degree-p
+    # facet node tuple so Neumann integration matches higher-order boundary test functions.
+    corner_lookup: dict[tuple[Any, ...], tuple[int, tuple[int, ...]]] = {}
+    for cb in space.mesh.cell_blocks:
+        if cb.degree <= 1 or cb.n_cells == 0:
+            continue
+        fct_c = cb.cell_type.facet_cell_type
+        if fct_c is None:
+            continue
+        nc = fct_c.n_vertices
+        floc = get_reference_element(cb.cell_type, cb.degree).facet_local_nodes
+        for e_idx in range(cb.n_cells):
+            row = cb.cells[e_idx]
+            for lnodes in floc:
+                full_f = tuple(int(row[k]) for k in lnodes)
+                ckey: tuple[Any, ...] = (fct_c, *sorted(full_f[:nc]))
+                prev = corner_lookup.get(ckey)
+                if prev is None or cb.degree < prev[0]:
+                    corner_lookup[ckey] = (cb.degree, full_f)
+
+    promoted: list[FacetBlock] = []
+    for fb in raw_blocks:
+        if fb.cell_type is None or fb.degree > 1 or fb.n_facets == 0:
+            promoted.append(fb)
+            continue
+        grouped_rows: dict[int, list[tuple[int, ...]]] = {}
+        grouped_tags: dict[int, list[int]] = {}
+        deg_order: list[int] = []
+        has_tags = fb.tags is not None
+        for r_i in range(fb.n_facets):
+            c_row = tuple(int(v) for v in fb.facets[r_i])
+            hit = corner_lookup.get((fb.cell_type, *sorted(c_row)))
+            if hit is not None:
+                deg_p, full_row = hit
+            else:
+                deg_p, full_row = 1, c_row
+            if deg_p not in grouped_rows:
+                deg_order.append(deg_p)
+                grouped_rows[deg_p] = []
+                if has_tags:
+                    grouped_tags[deg_p] = []
+            grouped_rows[deg_p].append(full_row)
+            if has_tags:
+                assert fb.tags is not None
+                grouped_tags[deg_p].append(int(fb.tags[r_i]))
+        for deg_p in deg_order:
+            arr_p = np.asarray(grouped_rows[deg_p], dtype=np.int32)
+            tags_p = (
+                np.asarray(grouped_tags[deg_p], dtype=np.int32) if has_tags else None
+            )
+            promoted.append(
+                FacetBlock(
+                    cell_type=fb.cell_type,
+                    degree=deg_p,
+                    facets=arr_p,
+                    tags=tags_p,
+                )
+            )
+    return tuple(promoted)
 
 
 def _split_multi_block_neumann_value(
@@ -1464,17 +1544,38 @@ class ConstraintSystem:
         space: FunctionSpace,
         dirichlet_bcs: Sequence[DirichletBC] = (),
         constraints: Sequence[MultiPointConstraint | PeriodicBC] = (),
+        *,
+        hanging_constraints: Sequence[MultiPointConstraint] = (),
     ) -> ConstraintSystem:
         """Build a consolidated ``ConstraintSystem`` from Dirichlet BCs and MPC/Periodic BCs.
 
         Tracks linear propagation of Dirichlet values ``M_dir`` alongside constant MPC
         offsets ``g_mpc`` through Gaussian elimination so dynamic Dirichlet overrides
         satisfy ``g(dir_vals) = M_dir @ dir_vals + g_mpc`` inside ``jax.jit``.
+        When a DOF is a dependent DOF of ``hanging_constraints`` AND also appears in
+        ``dirichlet_bcs``, direct Dirichlet clamping is skipped on that hanging DOF so
+        it inherits its boundary value continuously from its master DOFs.
         """
         n_full = space.n_dofs
         # Mapping: dep_dof -> (terms: dict[other_dof, coeff], mpc_off: float, dir_terms: dict[dir_dof, coeff])
         # representing u[dep_dof] = sum_k terms[k]*u[k] + mpc_off + sum_d dir_terms[d]*dir_full[d].
         rules: dict[int, tuple[dict[int, float], float, dict[int, float]]] = {}
+
+        hang_list: list[MultiPointConstraint] = []
+        for hm in hanging_constraints:
+            if not isinstance(hm, MultiPointConstraint):
+                raise TypeError(
+                    f"hanging_constraints entries must be MultiPointConstraint, got {type(hm).__name__}."
+                )
+            hang_list.append(hm)
+
+        if not hang_list:
+            space_hang = getattr(space, "hanging_constraints", ())
+            if space_hang:
+                space_hang_set = set(space_hang)
+                for item in constraints:
+                    if isinstance(item, MultiPointConstraint) and item in space_hang_set:
+                        hang_list.append(item)
 
         compiled_dir = compile_dirichlet_bcs(space, dirichlet_bcs)
         dir_full_np = np.asarray(compiled_dir.full_values, dtype=np.float64)
@@ -1567,25 +1668,52 @@ class ConstraintSystem:
                             t_map[k] = nv
                     rules[dep] = (t_map, t_mpc, t_dir)
 
-        # 1. Insert compiled Dirichlet BCs first (last-wins deduplicated).
+        # 1. Eliminate hanging_constraints first so the exact dependent DOFs of the
+        # C^0-conforming subspace (including multi-face/multi-level chains) are known
+        # before clamping remaining free boundary DOFs via DirichletBC.
+        for hm in hang_list:
+            rhs_map: dict[int, float] = {}
+            for ind_dof, w in zip(hm.independent_dofs, hm.weights):
+                rhs_map[ind_dof] = rhs_map.get(ind_dof, 0.0) + w
+            _add_equation(hm.dependent_dof, rhs_map, hm.offset)
+
+        hang_reduced_deps = tuple(rules.keys())
+        hang_reduced_set = set(hang_reduced_deps)
+
+        # 2. Insert compiled Dirichlet BCs on non-hanging-dependent DOFs and back-substitute
+        # into hanging rules so dynamic Dirichlet propagation (M_dir) stays exact in jax.jit.
         for dof in np.asarray(compiled_dir.dep_dofs, dtype=np.int32):
             d_int = int(dof)
+            if d_int in hang_reduced_set:
+                continue
             rules[d_int] = ({}, 0.0, {d_int: 1.0})
+            for dep in hang_reduced_deps:
+                t_map, t_mpc, t_dir = rules[dep]
+                if d_int in t_map:
+                    w = t_map.pop(d_int)
+                    nv_d = t_dir.get(d_int, 0.0) + w
+                    if abs(nv_d) <= 1e-15:
+                        t_dir.pop(d_int, None)
+                    else:
+                        t_dir[d_int] = nv_d
+                    rules[dep] = (t_map, t_mpc, t_dir)
 
-        # 2. Expand PeriodicBC and MultiPointConstraint items and eliminate.
-        all_mpcs: list[MultiPointConstraint] = []
+        # 3. Expand user PeriodicBC and MultiPointConstraint items and eliminate.
+        user_mpcs: list[MultiPointConstraint] = []
+        hang_exact_set = set(hang_list)
         for item in constraints:
             if isinstance(item, PeriodicBC):
-                all_mpcs.extend(item.to_mpcs(space))
+                user_mpcs.extend(item.to_mpcs(space))
             elif isinstance(item, MultiPointConstraint):
-                all_mpcs.append(item)
+                if item not in hang_exact_set:
+                    user_mpcs.append(item)
             else:
                 raise TypeError(
                     f"Expected MultiPointConstraint or PeriodicBC, got {type(item).__name__}."
                 )
 
-        for mpc in all_mpcs:
-            rhs_map: dict[int, float] = {}
+        for mpc in user_mpcs:
+            rhs_map = {}
             for ind_dof, w in zip(mpc.independent_dofs, mpc.weights):
                 rhs_map[ind_dof] = rhs_map.get(ind_dof, 0.0) + w
             _add_equation(mpc.dependent_dof, rhs_map, mpc.offset)

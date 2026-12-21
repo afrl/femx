@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import builtins
+import subprocess
 import sys
 from pathlib import Path
 
@@ -59,14 +60,14 @@ def _compute_boundary_measure(mesh: Mesh) -> float:
 
 
 def test_meshio_is_not_eagerly_imported() -> None:
-    """Importing femx.mesh must not import optional meshio or forbidden FEA libs."""
-    assert "jetsci" in sys.modules
-    assert "meshio" not in sys.modules
-    assert "basix" not in sys.modules
-    assert "fenics_basix" not in sys.modules
-    assert "igl" not in sys.modules
-    assert "libigl" not in sys.modules
-    assert "petsc4py" not in sys.modules
+    """Importing femx and its submodules in a fresh process must not import optional meshio or forbidden FEA libs."""
+    code = (
+        "import sys, femx, femx.mesh, femx.amr, femx.xfem, femx.distributed\n"
+        "assert 'jetsci' in sys.modules\n"
+        "for mod in ('meshio', 'basix', 'fenics_basix', 'igl', 'libigl', 'petsc4py', 'mpi4py'):\n"
+        "    assert mod not in sys.modules, f'Unexpected eager import: {mod}'\n"
+    )
+    subprocess.run([sys.executable, "-c", code], check=True)
 
 
 def test_aliases_match_constructors() -> None:
@@ -254,10 +255,20 @@ def test_uniform_refinement_preserves_geometry_and_tags(builder, factor: int, de
         np.testing.assert_allclose(JxW2.sum(), vol_coarse, rtol=1e-13, atol=1e-13)
 
 
-def test_tet_refine_raises_not_implemented() -> None:
-    m = box_tet(1, 1, 1)
-    with pytest.raises(NotImplementedError, match="box_tet"):
-        m.refine(1)
+def test_tet_refine_preserves_geometry_and_positive_jacobians() -> None:
+    for deg in (1, 2, 3):
+        m = box_tet(1, 1, 1, bounds=((0.0, 2.0), (0.0, 3.0), (0.0, 1.5)), degree=deg)
+        _, JxW_coarse = _compute_jacobians(m)
+        vol_coarse = float(JxW_coarse.sum())
+        bmeas_coarse = _compute_boundary_measure(m)
+
+        fine = m.refine(1)
+        assert fine.degree == deg
+        assert fine.n_cells == 8 * m.n_cells
+        det_fine, JxW_fine = _compute_jacobians(fine)
+        assert np.all(det_fine > 0.0)
+        np.testing.assert_allclose(JxW_fine.sum(), vol_coarse, rtol=1e-13, atol=1e-13)
+        np.testing.assert_allclose(_compute_boundary_measure(fine), bmeas_coarse, rtol=1e-13)
 
 
 @pytest.mark.parametrize("degree", [1, 2])
@@ -320,8 +331,9 @@ def test_mesh_validation_errors() -> None:
         unit_interval(0)
     with pytest.raises(ValueError):
         unit_interval(2, x0=1.0, x1=0.0)
+    assert rectangle_quad(2, 2, degree=3).degree == 3
     with pytest.raises(ValueError):
-        rectangle_quad(2, 2, degree=3)
+        rectangle_quad(2, 2, degree=0)
     with pytest.raises(ValueError):
         Mesh(np.zeros((3, 2)), np.array([[0, 1]]), CellType.TRIANGLE)
     with pytest.raises(ValueError):

@@ -4,13 +4,20 @@ from __future__ import annotations
 
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
+import math
 from typing import Any, Literal
 
 import numpy as np
 from scipy.spatial import cKDTree
 
 from ..fem.bcs import PeriodicBC
-from ..mesh.mesh import CellBlock, FacetBlock, Mesh
+from ..mesh.mesh import (
+    CellBlock,
+    FacetBlock,
+    Mesh,
+    _cancel_nonconforming_facets_2d,
+    _cancel_nonconforming_facets_3d,
+)
 from ..reference.elements import CellType, get_reference_element
 
 PartitionMethod = Literal["graph", "inertial", "rcb", "greedy"]
@@ -48,14 +55,29 @@ def _extract_contribution_vertex_groups(
     if n_verts == 0 or not contributions:
         return []
 
-    groups: list[np.ndarray] = []
+    expanded_contribs: list[Any] = []
     for c in contributions:
+        if c is None:
+            continue
+        if hasattr(c, "to_batch_contributions"):
+            expanded_contribs.extend(c.to_batch_contributions())
+        else:
+            expanded_contribs.append(c)
+
+    groups: list[np.ndarray] = []
+    for c in expanded_contribs:
         if c is None:
             continue
         if hasattr(c, "interface_cells"):
             ic = np.asarray(c.interface_cells, dtype=np.int32)
             if ic.ndim == 2 and ic.size > 0:
                 groups.append(ic)
+            continue
+        c_batch = getattr(c, "batch", None)
+        if c_batch is not None and hasattr(c_batch, "cells_np"):
+            bc = np.asarray(c_batch.cells_np, dtype=np.int32)
+            if bc.ndim == 2 and bc.size > 0:
+                groups.append(bc)
             continue
         if hasattr(c, "cells_np"):
             cn = np.asarray(c.cells_np, dtype=np.int32)
@@ -79,6 +101,288 @@ def _extract_contribution_vertex_groups(
             v_arr = np.clip(v_arr, 0, n_verts - 1)
             groups.append(v_arr)
     return groups
+
+
+def _discover_nonconforming_dual_edges(
+    mesh: Mesh,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Discover parent-vs-child non-conforming cell pairs (including 0-shared-corner sub-cells)."""
+    td = mesh.topological_dim
+    if td not in (2, 3) or mesh.n_cells <= 1:
+        e = np.empty((0,), dtype=np.int32)
+        return e, e, e
+
+    verts = mesh.vertices
+    by_nc: dict[int, list[tuple[int, tuple[int, ...]]]] = {}
+    for b_idx, blk in enumerate(mesh.cell_blocks):
+        if blk.n_cells == 0:
+            continue
+        off = mesh.block_offsets[b_idx]
+        ref = get_reference_element(blk.cell_type, blk.degree)
+        floc = ref.facet_local_nodes
+        fct = blk.cell_type.facet_cell_type
+        n_fc = 1 if fct is None else fct.n_vertices
+        lst = by_nc.setdefault(n_fc, [])
+        cells = blk.cells
+        for e_loc in range(blk.n_cells):
+            row = cells[e_loc]
+            g_cid = off + e_loc
+            for ln in floc:
+                lst.append((g_cid, tuple(int(row[ln[i]]) for i in range(n_fc))))
+
+    unmatched: dict[int, list[tuple[int, tuple[int, ...]]]] = {}
+    for n_fc, items in by_nc.items():
+        grouped: dict[tuple[int, ...], list[tuple[int, tuple[int, ...]]]] = {}
+        for cid, corners in items:
+            grouped.setdefault(tuple(sorted(corners)), []).append((cid, corners))
+        rem = [grp[0] for grp in grouped.values() if len(grp) == 1]
+        if rem:
+            unmatched[n_fc] = rem
+
+    pair_a: list[int] = []
+    pair_b: list[int] = []
+    pair_w: list[int] = []
+
+    if td == 2 and len(unmatched.get(2, ())) >= 3:
+        rem2 = unmatched[2]
+        n_r = len(rem2)
+        keep2 = np.ones((n_r,), dtype=bool)
+        edges_c = np.asarray([c for _, c in rem2], dtype=np.int32)
+        adj_from: dict[int, list[int]] = {}
+        for idx_r in range(n_r):
+            adj_from.setdefault(int(edges_c[idx_r, 0]), []).append(idx_r)
+
+        vecs = verts[edges_c[:, 1]] - verts[edges_c[:, 0]]
+        lens_sq = np.sum(vecs * vecs, axis=1)
+        tol2 = 1e-9
+
+        for rc_raw in np.argsort(-lens_sq):
+            rc = int(rc_raw)
+            if not keep2[rc] or lens_sq[rc] <= 0.0:
+                continue
+            a = int(edges_c[rc, 0])
+            b = int(edges_c[rc, 1])
+            if b not in adj_from:
+                continue
+            xa = verts[a]
+            u = vecs[rc]
+            h_sq = float(lens_sq[rc])
+            dist_tol_sq = (tol2 * math.sqrt(h_sq)) ** 2
+
+            cur = b
+            s_cur = 1.0
+            path: list[int] = []
+            visited_v: set[int] = {b}
+            found = False
+            while True:
+                nxt_edge = -1
+                nxt_v = -1
+                nxt_s = 0.0
+                for er in adj_from.get(cur, ()):
+                    if er == rc or not keep2[er]:
+                        continue
+                    cand_v = int(edges_c[er, 1])
+                    if cand_v in visited_v:
+                        continue
+                    d = verts[cand_v] - xa
+                    s = float(np.dot(d, u)) / h_sq
+                    if s < -tol2 or s >= s_cur - tol2:
+                        continue
+                    perp = d - s * u
+                    if float(np.dot(perp, perp)) <= dist_tol_sq:
+                        nxt_edge = er
+                        nxt_v = cand_v
+                        nxt_s = s
+                        break
+                if nxt_edge < 0:
+                    break
+                path.append(nxt_edge)
+                if nxt_v == a and abs(nxt_s) <= tol2 and len(path) >= 2:
+                    found = True
+                    break
+                visited_v.add(nxt_v)
+                cur = nxt_v
+                s_cur = nxt_s
+
+            if found:
+                keep2[rc] = False
+                c_coarse = rem2[rc][0]
+                for er in path:
+                    keep2[er] = False
+                    c_fine = rem2[er][0]
+                    if c_fine != c_coarse:
+                        pair_a.extend((c_coarse, c_fine))
+                        pair_b.extend((c_fine, c_coarse))
+                        pair_w.extend((4, 4))
+
+    elif td == 3:
+        # Remove 3D quad-to-2-tri stitched conforming pairs first
+        if 3 in unmatched and 4 in unmatched:
+            tri_rem = unmatched[3]
+            quad_rem = unmatched[4]
+            tri_map: dict[tuple[int, int, int], int] = {
+                tuple(sorted(c)): ti  # type: ignore[misc]
+                for ti, (_, c) in enumerate(tri_rem)
+            }
+            tk = np.ones((len(tri_rem),), dtype=bool)
+            qk = np.ones((len(quad_rem),), dtype=bool)
+            for qi, (qc_id, (c0, c1, c2, c3)) in enumerate(quad_rem):
+                for t1k, t2k in (
+                    (tuple(sorted((c0, c1, c2))), tuple(sorted((c0, c2, c3)))),
+                    (tuple(sorted((c0, c1, c3))), tuple(sorted((c1, c2, c3)))),
+                ):
+                    i1 = tri_map.get(t1k)  # type: ignore[arg-type]
+                    i2 = tri_map.get(t2k)  # type: ignore[arg-type]
+                    if i1 is not None and i2 is not None and tk[i1] and tk[i2]:
+                        qk[qi] = False
+                        tk[i1] = False
+                        tk[i2] = False
+                        for tc_id in (tri_rem[i1][0], tri_rem[i2][0]):
+                            if tc_id != qc_id:
+                                pair_a.extend((qc_id, tc_id))
+                                pair_b.extend((tc_id, qc_id))
+                                pair_w.extend((4, 4))
+                        break
+            unmatched[3] = [r for r, k in zip(tri_rem, tk) if k]
+            unmatched[4] = [r for r, k in zip(quad_rem, qk) if k]
+
+        rem3d = unmatched.get(3, []) + unmatched.get(4, [])
+        n_f = len(rem3d)
+        if n_f >= 3:
+            keep3 = np.ones((n_f,), dtype=bool)
+            normals = np.zeros((n_f, 3), dtype=np.float64)
+            areas = np.zeros((n_f,), dtype=np.float64)
+            diams = np.zeros((n_f,), dtype=np.float64)
+            centroids = np.zeros((n_f, 3), dtype=np.float64)
+            vert_to_faces: dict[int, list[int]] = {}
+
+            for fid, (_, c_tup) in enumerate(rem3d):
+                for v in c_tup:
+                    vert_to_faces.setdefault(v, []).append(fid)
+                pts = verts[list(c_tup)]
+                if len(c_tup) == 3:
+                    e1 = pts[1] - pts[0]
+                    e2 = pts[2] - pts[0]
+                    w = np.cross(e1, e2)
+                    area = 0.5 * float(np.linalg.norm(w))
+                    diam = float(
+                        max(
+                            np.linalg.norm(e1),
+                            np.linalg.norm(e2),
+                            np.linalg.norm(pts[2] - pts[1]),
+                        )
+                    )
+                else:
+                    e01 = pts[1] - pts[0]
+                    e02 = pts[2] - pts[0]
+                    e03 = pts[3] - pts[0]
+                    w1 = np.cross(e01, e02)
+                    w2 = np.cross(e02, e03)
+                    w = w1 + w2
+                    area = 0.5 * (float(np.linalg.norm(w1)) + float(np.linalg.norm(w2)))
+                    diam = float(max(np.linalg.norm(e02), np.linalg.norm(pts[3] - pts[1])))
+                wn = float(np.linalg.norm(w))
+                if wn > 0.0:
+                    normals[fid] = w / wn
+                areas[fid] = area
+                diams[fid] = diam
+                centroids[fid] = pts.mean(axis=0)
+
+            tol3 = 1e-8
+            for fc_raw in np.argsort(-areas):
+                fc = int(fc_raw)
+                if not keep3[fc] or areas[fc] <= 0.0 or diams[fc] <= 0.0:
+                    continue
+                area_c = float(areas[fc])
+                hc = float(diams[fc])
+                c_corners = rem3d[fc][1]
+                n_c = normals[fc]
+
+                seeds = [
+                    f
+                    for f in vert_to_faces.get(c_corners[0], ())
+                    if f != fc
+                    and keep3[f]
+                    and areas[f] < area_c * (1.0 - 1e-6)
+                    and float(np.dot(normals[f], n_c)) <= -1.0 + 1e-5
+                ]
+                if not seeds:
+                    continue
+
+                nc_len = len(c_corners)
+                pts_c = verts[list(c_corners)]
+                x0_c = pts_c[0]
+                inward = [
+                    (
+                        pts_c[m],
+                        np.cross(n_c, pts_c[(m + 1) % nc_len] - pts_c[m]),
+                        float(np.linalg.norm(pts_c[(m + 1) % nc_len] - pts_c[m])),
+                    )
+                    for m in range(nc_len)
+                ]
+
+                def _inside(fid_cand: int) -> bool:
+                    if abs(float(np.dot(centroids[fid_cand] - x0_c, n_c))) > tol3 * hc:
+                        return False
+                    cf = centroids[fid_cand]
+                    for pm, in_n, eml in inward:
+                        if float(np.dot(cf - pm, in_n)) <= 1e-7 * hc * eml:
+                            return False
+                    for vf in rem3d[fid_cand][1]:
+                        pv = verts[vf]
+                        if abs(float(np.dot(pv - x0_c, n_c))) > tol3 * hc:
+                            return False
+                        for pm, in_n, eml in inward:
+                            if float(np.dot(pv - pm, in_n)) < -tol3 * hc * eml:
+                                return False
+                    return True
+
+                valid_seeds = [f for f in seeds if _inside(f)]
+                if not valid_seeds:
+                    continue
+
+                comp: list[int] = []
+                visited: set[int] = set(valid_seeds)
+                queue = list(valid_seeds)
+                while queue:
+                    cur_f = queue.pop()
+                    comp.append(cur_f)
+                    for vf in rem3d[cur_f][1]:
+                        for nb_f in vert_to_faces.get(vf, ()):
+                            if (
+                                nb_f == fc
+                                or nb_f in visited
+                                or not keep3[nb_f]
+                                or areas[nb_f] >= area_c * (1.0 - 1e-6)
+                                or float(np.dot(normals[nb_f], n_c)) > -1.0 + 1e-5
+                            ):
+                                continue
+                            visited.add(nb_f)
+                            if _inside(nb_f):
+                                queue.append(nb_f)
+
+                if len(comp) >= 2:
+                    cov = {v for f in comp for v in rem3d[f][1]}
+                    if all(cv in cov for cv in c_corners):
+                        if abs(float(np.sum(areas[comp])) - area_c) <= 1e-5 * area_c:
+                            keep3[fc] = False
+                            c_coarse = rem3d[fc][0]
+                            for f in comp:
+                                keep3[f] = False
+                                c_fine = rem3d[f][0]
+                                if c_fine != c_coarse:
+                                    pair_a.extend((c_coarse, c_fine))
+                                    pair_b.extend((c_fine, c_coarse))
+                                    pair_w.extend((6, 6))
+
+    if not pair_a:
+        e = np.empty((0,), dtype=np.int32)
+        return e, e, e
+    return (
+        np.asarray(pair_a, dtype=np.int32),
+        np.asarray(pair_b, dtype=np.int32),
+        np.asarray(pair_w, dtype=np.int32),
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -173,7 +477,14 @@ def _build_cell_dual_graph(
             v_chunks.append(np.concatenate([cb_d, ca_d]))
             w_chunks.append(np.ones((2 * ca_d.shape[0],), dtype=np.int32))
 
-    # 2. Inject strong coupling edges across paired contribution vertices (e.g. cohesive faces).
+    # 2. Inject strong coupling edges across non-conforming parent-child facets.
+    nc_u, nc_v, nc_w = _discover_nonconforming_dual_edges(mesh)
+    if nc_u.size > 0:
+        u_chunks.append(nc_u)
+        v_chunks.append(nc_v)
+        w_chunks.append(nc_w)
+
+    # 3. Inject strong coupling edges across paired contribution vertices (e.g. cohesive faces).
     for v_grp in _extract_contribution_vertex_groups(mesh, contributions):
         for e_c in range(v_grp.shape[0]):
             v_row = np.unique(v_grp[e_c])
@@ -797,6 +1108,7 @@ class SubdomainMesh:
     n_global_blocks: int
     _owner_provided: bool = True
     _cell_ids_provided: bool = True
+    _block_indices_provided: bool = True
     _block_cell_ids_normalized: bool = True
     _negotiated: bool = False
 
@@ -1079,6 +1391,7 @@ class SubdomainMesh:
             else int(n_global_cells)
         )
 
+        block_indices_provided = active_global_block_indices is not None
         return cls(
             rank=rk,
             n_parts=parts,
@@ -1094,6 +1407,7 @@ class SubdomainMesh:
             n_global_blocks=n_gb,
             _owner_provided=owner_provided,
             _cell_ids_provided=cell_ids_provided,
+            _block_indices_provided=block_indices_provided,
             _block_cell_ids_normalized=block_ids_norm,
             _negotiated=(parts == 1 and owner_provided and cell_ids_provided and block_ids_norm),
         )
@@ -1124,6 +1438,8 @@ def _assign_balanced_vertex_owners(
     n_verts: int,
     n_parts: int,
     rank_vertex_sets: Sequence[np.ndarray],
+    *,
+    vertex_owner_hint: np.ndarray | None = None,
 ) -> np.ndarray:
     """Assign each global vertex ``0 .. n_verts-1`` to a unique incident owner rank."""
     v_owner = np.full((n_verts,), -1, dtype=np.int32)
@@ -1155,9 +1471,19 @@ def _assign_balanced_vertex_owners(
             v_owner[interior_vs] = owners_int
             np.add.at(owned_counts, owners_int, 1)
 
-        # Pass 2: shared interface vertices assigned to least-loaded incident rank.
+        # Pass 2: shared interface vertices preserve valid vertex_owner_hint when provided,
+        # else assigned to least-loaded incident rank.
         shared_vs = np.flatnonzero(counts > 1)
+        if vertex_owner_hint is not None:
+            for v in shared_vs:
+                inc_rs = r_s[indptr[v] : indptr[v + 1]]
+                h_r = int(vertex_owner_hint[v])
+                if 0 <= h_r < n_parts and np.any(inc_rs == h_r):
+                    v_owner[v] = h_r
+                    owned_counts[h_r] += 1
         for v in shared_vs:
+            if v_owner[v] >= 0:
+                continue
             inc_rs = r_s[indptr[v] : indptr[v + 1]]
             best_r = int(inc_rs[int(np.argmin(owned_counts[inc_rs]))])
             v_owner[v] = best_r
@@ -1179,6 +1505,8 @@ def subdomains_from_cell_partition(
     n_parts: int | None = None,
     *,
     contributions: Sequence[Any] = (),
+    vertex_owner_hint: Sequence[int] | np.ndarray | None = None,
+    vertex_order_key: Sequence[int] | np.ndarray | None = None,
 ) -> tuple[SubdomainMesh, ...]:
     """Construct ``n_parts`` :class:`SubdomainMesh` instances from ``cell_owner``."""
     if not isinstance(mesh, Mesh):
@@ -1227,7 +1555,14 @@ def subdomains_from_cell_partition(
         else np.empty((0,), dtype=np.int32)
         for vlist in per_rank_bulk_verts
     ]
-    global_v_owner = _assign_balanced_vertex_owners(n_gverts, parts, rank_bulk_sets)
+    v_hint_arr = (
+        None
+        if vertex_owner_hint is None
+        else np.asarray(vertex_owner_hint, dtype=np.int32).ravel()
+    )
+    global_v_owner = _assign_balanced_vertex_owners(
+        n_gverts, parts, rank_bulk_sets, vertex_owner_hint=v_hint_arr
+    )
 
     # Contribution elements e_c are owned by global_v_owner[v_first]; add all vertices of e_c to that rank's halo.
     per_rank_extra_verts: list[list[np.ndarray]] = [[] for _ in range(parts)]
@@ -1243,6 +1578,7 @@ def subdomains_from_cell_partition(
     # Assign tagged mesh.facet_blocks uniquely to the owner of each facet's parent bulk cell.
     facet_parent_owner: list[np.ndarray] = []
     if mesh.facet_blocks:
+        deg_corner_to_owner: dict[tuple[int, tuple[int, ...]], int] = {}
         corner_to_cell_owner: dict[tuple[int, ...], int] = {}
         for b_idx, blk in enumerate(mesh.cell_blocks):
             if blk.n_cells == 0:
@@ -1257,6 +1593,8 @@ def subdomains_from_cell_partition(
                 r_cell = int(owners[off + e_loc])
                 for lf in range(floc.shape[0]):
                     key = tuple(sorted(int(v) for v in all_f[e_loc, lf, :n_fc]))
+                    if (blk.degree, key) not in deg_corner_to_owner:
+                        deg_corner_to_owner[(blk.degree, key)] = r_cell
                     if key not in corner_to_cell_owner:
                         corner_to_cell_owner[key] = r_cell
 
@@ -1266,10 +1604,12 @@ def subdomains_from_cell_partition(
             for f_i in range(fb.n_facets):
                 row = fb.facets[f_i]
                 key = tuple(sorted(int(v) for v in row[:n_fc]))
-                r_f = corner_to_cell_owner.get(key)
+                r_f = deg_corner_to_owner.get((fb.degree, key))
+                if r_f is None:
+                    r_f = corner_to_cell_owner.get(key)
                 if r_f is None:
                     r_f = int(global_v_owner[int(row[0])])
-                    per_rank_extra_verts[r_f].append(row)
+                per_rank_extra_verts[r_f].append(row)
                 fb_owners[f_i] = r_f
             facet_parent_owner.append(fb_owners)
 
@@ -1277,11 +1617,25 @@ def subdomains_from_cell_partition(
     g2l = np.full((n_gverts,), -1, dtype=np.int32)
     subdomains: list[SubdomainMesh] = []
 
+    v_order_arr = (
+        None
+        if vertex_order_key is None
+        else np.asarray(vertex_order_key, dtype=np.int64).ravel()
+    )
     for r in range(parts):
         owned_gverts = np.flatnonzero(global_v_owner == r).astype(np.int32)
         needed_parts = [owned_gverts, rank_bulk_sets[r], *per_rank_extra_verts[r]]
         all_needed = np.unique(np.concatenate(needed_parts)).astype(np.int32)
         halo_gverts = all_needed[global_v_owner[all_needed] != r]
+        if v_order_arr is not None:
+            if owned_gverts.size > 1:
+                owned_gverts = owned_gverts[
+                    np.argsort(v_order_arr[owned_gverts], kind="mergesort")
+                ]
+            if halo_gverts.size > 1:
+                halo_gverts = halo_gverts[
+                    np.argsort(v_order_arr[halo_gverts], kind="mergesort")
+                ]
         g_verts_r = np.concatenate([owned_gverts, halo_gverts]).astype(np.int32)
         n_owned_r = int(owned_gverts.shape[0])
         v_owner_r = global_v_owner.copy()
@@ -1443,6 +1797,10 @@ def negotiate_subdomain_mesh(
     if size == 1 and subdomain._negotiated and extra_req.size == 0:
         return subdomain
 
+    local_block_sigs = tuple(
+        (cb.cell_type, int(cb.degree), int(cb.n_cells))
+        for cb in subdomain.mesh.cell_blocks
+    )
     local_meta = (
         subdomain.global_vertex_ids,
         subdomain.vertex_owner[subdomain.global_vertex_ids],
@@ -1456,6 +1814,8 @@ def negotiate_subdomain_mesh(
         int(subdomain.n_global_vertices),
         int(subdomain.n_global_cells),
         extra_req,
+        bool(subdomain._block_indices_provided),
+        local_block_sigs,
     )
     all_meta = _allgather_pyobj(comm, local_meta)
 
@@ -1554,14 +1914,56 @@ def negotiate_subdomain_mesh(
         v_owner_cur = v_owner_cur[perm]
 
     # 2. Global block counts, global cell count, and normalized per-block cell IDs
-    n_gblocks = max(int(m_item[8]) for m_item in all_meta)
+    all_blocks_provided = all(bool(m_item[12]) for m_item in all_meta)
+    sig_by_gb: dict[int, tuple[CellType, int]] = {}
+    has_block_sig_conflict = False
     for m_item in all_meta:
-        if m_item[5]:
-            n_gblocks = max(n_gblocks, max(m_item[5]) + 1)
+        for bg_r, (ct_r, deg_r, nc_r) in zip(m_item[5], m_item[13]):
+            if nc_r == 0 and int(bg_r) in sig_by_gb:
+                continue
+            sig_r = (ct_r, int(deg_r))
+            prev_sig = sig_by_gb.get(int(bg_r))
+            if prev_sig is None:
+                sig_by_gb[int(bg_r)] = sig_r
+            elif prev_sig != sig_r:
+                has_block_sig_conflict = True
+                break
+        if has_block_sig_conflict:
+            break
+
+    reconcile_blocks = (not all_blocks_provided) or has_block_sig_conflict
+    if reconcile_blocks:
+        per_rank_keys: list[list[tuple[str, int, int]]] = []
+        all_keys_set: set[tuple[str, int, int]] = set()
+        for m_item in all_meta:
+            occ_counts: dict[tuple[str, int], int] = {}
+            r_keys: list[tuple[str, int, int]] = []
+            for ct_r, deg_r, _ in m_item[13]:
+                base_k = (str(ct_r.value), int(deg_r))
+                occ = occ_counts.get(base_k, 0)
+                occ_counts[base_k] = occ + 1
+                full_k = (base_k[0], base_k[1], occ)
+                r_keys.append(full_k)
+                all_keys_set.add(full_k)
+            per_rank_keys.append(r_keys)
+        canon_keys = sorted(all_keys_set)
+        key_to_gb = {k: idx for idx, k in enumerate(canon_keys)}
+        n_gblocks = max(1, len(canon_keys))
+        per_rank_act = [
+            tuple(key_to_gb[k] for k in r_keys) for r_keys in per_rank_keys
+        ]
+        act_local = per_rank_act[rk]
+    else:
+        n_gblocks = max(int(m_item[8]) for m_item in all_meta)
+        for m_item in all_meta:
+            if m_item[5]:
+                n_gblocks = max(n_gblocks, max(m_item[5]) + 1)
+        per_rank_act = [tuple(int(i) for i in m_item[5]) for m_item in all_meta]
+        act_local = subdomain.active_global_block_indices
 
     block_counts_matrix = np.zeros((size, n_gblocks), dtype=np.int64)
     for r_i, m_item in enumerate(all_meta):
-        act_r, gbc_r = m_item[5], m_item[6]
+        act_r, gbc_r = per_rank_act[r_i], m_item[6]
         for b_glob, arr_b in zip(act_r, gbc_r):
             block_counts_matrix[r_i, int(b_glob)] += int(arr_b.shape[0])
 
@@ -1571,9 +1973,8 @@ def negotiate_subdomain_mesh(
     total_cells = int(block_offsets[-1])
 
     all_cells_provided = all(m_item[4] for m_item in all_meta)
-    act_local = subdomain.active_global_block_indices
 
-    if all_cells_provided:
+    if all_cells_provided and not reconcile_blocks:
         n_gcells = max(total_cells, max(int(m_item[10]) for m_item in all_meta))
         g_cells_out = subdomain.global_cell_ids.copy()
         gb_cells_list: list[np.ndarray] = []
@@ -1584,12 +1985,48 @@ def negotiate_subdomain_mesh(
                 # Check across ranks whether block b_glob IDs were passed as mesh-wide [off_b, off_{b+1})
                 b_mins = [
                     int(arr_r.min())
-                    for m_item in all_meta
-                    for bg_r, arr_r in zip(m_item[5], m_item[6])
+                    for r_i, m_item in enumerate(all_meta)
+                    for bg_r, arr_r in zip(per_rank_act[r_i], m_item[6])
                     if bg_r == b_glob and arr_r.size > 0
                 ]
                 if b_mins and min(b_mins) >= off_b:
                     arr_loc = (arr_loc - off_b).astype(np.int32)
+            gb_cells_list.append(arr_loc)
+        gb_cells_out = tuple(gb_cells_list)
+    elif all_cells_provided and reconcile_blocks:
+        n_gcells = max(total_cells, max(int(m_item[10]) for m_item in all_meta))
+        g_cells_out = subdomain.global_cell_ids.copy()
+        gb_cells_list = []
+        for idx_loc, b_glob in enumerate(act_local):
+            cnt_loc = local_mesh.cell_blocks[idx_loc].n_cells
+            if cnt_loc == 0:
+                gb_cells_list.append(np.empty((0,), dtype=np.int32))
+                continue
+            s_loc = int(local_mesh.block_offsets[idx_loc])
+            e_loc = int(local_mesh.block_offsets[idx_loc + 1])
+            my_gc_b = g_cells_out[s_loc:e_loc]
+            # Gather all global cell IDs assigned to canonical block b_glob across ranks
+            all_gc_parts: list[np.ndarray] = []
+            for r_i, m_item in enumerate(all_meta):
+                gc_r = m_item[3]
+                cur_s = 0
+                for bg_r, (_, _, nc_r) in zip(per_rank_act[r_i], m_item[13]):
+                    if int(bg_r) == int(b_glob) and nc_r > 0:
+                        all_gc_parts.append(gc_r[cur_s : cur_s + nc_r])
+                    cur_s += nc_r
+            all_gc_b = (
+                np.sort(np.concatenate(all_gc_parts))
+                if all_gc_parts
+                else np.empty((0,), dtype=np.int32)
+            )
+            if (
+                all_gc_b.size == int(block_totals[b_glob])
+                and np.unique(all_gc_b).size == all_gc_b.size
+            ):
+                arr_loc = np.searchsorted(all_gc_b, my_gc_b).astype(np.int32)
+            else:
+                rank_start = int(block_counts_matrix[:rk, b_glob].sum())
+                arr_loc = np.arange(rank_start, rank_start + cnt_loc, dtype=np.int32)
             gb_cells_list.append(arr_loc)
         gb_cells_out = tuple(gb_cells_list)
     else:
@@ -1627,6 +2064,7 @@ def negotiate_subdomain_mesh(
         n_global_blocks=n_gblocks,
         _owner_provided=True,
         _cell_ids_provided=True,
+        _block_indices_provided=True,
         _block_cell_ids_normalized=True,
         _negotiated=True,
     )
@@ -1641,25 +2079,30 @@ def _true_exterior_facets_and_global_vertices(
     subdomain: SubdomainMesh,
     comm: Any,
 ) -> tuple[tuple[FacetBlock, ...], np.ndarray]:
-    """Cancel inter-rank cut facets (including 3D quad-to-2-tri cuts) across ``comm``.
+    """Cancel inter-rank cut facets (including 3D quad-to-2-tri and non-conforming cuts) across ``comm``.
 
     Returns ``(local_exterior_facet_blocks, all_global_exterior_vertex_ids)``.
     """
     local_fblocks = subdomain.mesh.boundary_facet_blocks()
     g_verts = subdomain.global_vertex_ids
+    td = subdomain.mesh.topological_dim
+    dim = subdomain.mesh.dim
 
-    # Build serializable facet corner descriptors per local FacetBlock:
-    # list of (n_fc, cyclic_global_corners)
-    local_desc: list[tuple[int, np.ndarray, np.ndarray]] = []
+    # Build serializable facet descriptors + candidate boundary vertex coordinates per rank:
+    # list of (fct, deg, n_fc, cyclic_global_corners, all_global_nodes)
+    local_desc: list[tuple[CellType | None, int, int, np.ndarray, np.ndarray]] = []
+    cand_loc_parts: list[np.ndarray] = []
     for fb in local_fblocks:
         n_fc = 1 if fb.cell_type is None else fb.cell_type.n_vertices
         cyc_g = g_verts[fb.facets[:, :n_fc]].astype(np.int32)
         all_g = g_verts[fb.facets].astype(np.int32)
-        local_desc.append((n_fc, cyc_g, all_g))
+        local_desc.append((fb.cell_type, int(fb.degree), n_fc, cyc_g, all_g))
+        if fb.facets.size > 0:
+            cand_loc_parts.append(fb.facets[:, :n_fc].ravel())
 
     if int(comm.size) == 1:
         all_g_nodes = (
-            np.unique(np.concatenate([d[2].ravel() for d in local_desc])).astype(
+            np.unique(np.concatenate([d[4].ravel() for d in local_desc])).astype(
                 np.int32
             )
             if local_desc
@@ -1667,27 +2110,35 @@ def _true_exterior_facets_and_global_vertices(
         )
         return local_fblocks, all_g_nodes
 
-    all_descs = _allgather_pyobj(comm, local_desc)
+    if cand_loc_parts:
+        uniq_loc_c = np.unique(np.concatenate(cand_loc_parts)).astype(np.int32)
+        cand_gids = g_verts[uniq_loc_c].astype(np.int32)
+        cand_xyz = subdomain.mesh.vertices[uniq_loc_c].astype(np.float64)
+    else:
+        cand_gids = np.empty((0,), dtype=np.int32)
+        cand_xyz = np.empty((0, dim), dtype=np.float64)
 
-    # Count occurrences of sorted corner-vertex tuples across all ranks per n_fc.
+    all_packets = _allgather_pyobj(comm, (local_desc, cand_gids, cand_xyz))
+    all_descs = [pkt[0] for pkt in all_packets]
+
+    # Count occurrences of sorted corner-vertex tuples across all ranks.
     key_counts: dict[tuple[int, ...], int] = {}
     for r_desc in all_descs:
-        for n_fc, cyc_g, _ in r_desc:
+        for _, _, _, cyc_g, _ in r_desc:
             s_keys = np.sort(cyc_g, axis=1)
             for row in s_keys:
                 k = tuple(int(v) for v in row)
                 key_counts[k] = key_counts.get(k, 0) + 1
 
-    # Surviving single-occurrence facets across all ranks for 3D quad-to-2-tri check.
     cancelled_keys: set[tuple[int, ...]] = {
         k for k, cnt in key_counts.items() if cnt > 1
     }
 
-    if subdomain.mesh.topological_dim == 3:
+    if td == 3:
         surviving_tris: set[tuple[int, int, int]] = set()
         surviving_quads: list[tuple[tuple[int, ...], tuple[int, int, int, int]]] = []
         for r_desc in all_descs:
-            for n_fc, cyc_g, _ in r_desc:
+            for _, _, n_fc, cyc_g, _ in r_desc:
                 if n_fc == 3:
                     for row in cyc_g:
                         k3 = tuple(sorted((int(row[0]), int(row[1]), int(row[2]))))
@@ -1725,10 +2176,88 @@ def _true_exterior_facets_and_global_vertices(
                     surviving_tris.discard(t3)  # type: ignore[arg-type]
                     surviving_tris.discard(t4)  # type: ignore[arg-type]
 
+    # Geometrically verified non-conforming parent-vs-child inter-rank cut facet cancellation!
+    if td in (2, 3):
+        coord_map: dict[int, np.ndarray] = {}
+        for _, cg_r, cx_r in all_packets:
+            for idx_k, gv in enumerate(cg_r.tolist()):
+                if gv not in coord_map:
+                    coord_map[gv] = cx_r[idx_k]
+
+        if coord_map:
+            sorted_gvs = sorted(coord_map.keys())
+            gv_to_comp = {gv: i for i, gv in enumerate(sorted_gvs)}
+            comp_verts = np.vstack([coord_map[gv] for gv in sorted_gvs])
+
+            if td == 2:
+                surv2_rows: list[np.ndarray] = []
+                surv2_keys: list[tuple[int, ...]] = []
+                for r_desc in all_descs:
+                    for _, _, n_fc, cyc_g, _ in r_desc:
+                        if n_fc != 2 or cyc_g.shape[0] == 0:
+                            continue
+                        for row in cyc_g:
+                            k2 = tuple(sorted((int(row[0]), int(row[1]))))
+                            if k2 not in cancelled_keys:
+                                surv2_keys.append(k2)
+                                surv2_rows.append(
+                                    np.array(
+                                        [gv_to_comp[int(row[0])], gv_to_comp[int(row[1])]],
+                                        dtype=np.int32,
+                                    )
+                                )
+                if len(surv2_rows) >= 3:
+                    all_c2 = np.vstack(surv2_rows)
+                    rem_e2 = _cancel_nonconforming_facets_2d(
+                        comp_verts, [(CellType.INTERVAL, 1, all_c2)]
+                    )
+                    kept_set_2d: set[tuple[int, int]] = set()
+                    for _, _, arr2 in rem_e2:
+                        for r2 in arr2:
+                            g0, g1 = sorted_gvs[int(r2[0])], sorted_gvs[int(r2[1])]
+                            kept_set_2d.add((min(g0, g1), max(g0, g1)))
+                    for k2 in surv2_keys:
+                        if k2 not in kept_set_2d:  # type: ignore[comparison-overlap]
+                            cancelled_keys.add(k2)
+            else:
+                surv3_by_nc: dict[int, list[np.ndarray]] = {}
+                surv3_keys: list[tuple[int, ...]] = []
+                for r_desc in all_descs:
+                    for _, _, n_fc, cyc_g, _ in r_desc:
+                        if n_fc not in (3, 4) or cyc_g.shape[0] == 0:
+                            continue
+                        for row in cyc_g:
+                            k34 = tuple(sorted(int(v) for v in row))
+                            if k34 not in cancelled_keys:
+                                surv3_keys.append(k34)
+                                surv3_by_nc.setdefault(n_fc, []).append(
+                                    np.array(
+                                        [gv_to_comp[int(v)] for v in row],
+                                        dtype=np.int32,
+                                    )
+                                )
+                if sum(len(v) for v in surv3_by_nc.values()) >= 3:
+                    in_nc: dict[int, list[tuple[CellType | None, int, np.ndarray]]] = {}
+                    if 3 in surv3_by_nc:
+                        in_nc[3] = [(CellType.TRIANGLE, 1, np.vstack(surv3_by_nc[3]))]
+                    if 4 in surv3_by_nc:
+                        in_nc[4] = [(CellType.QUAD, 1, np.vstack(surv3_by_nc[4]))]
+                    rem_nc = _cancel_nonconforming_facets_3d(comp_verts, in_nc)
+                    kept_set_3d: set[tuple[int, ...]] = set()
+                    for nc_k, entries_k in rem_nc.items():
+                        for _, _, arr_k in entries_k:
+                            for rk_row in arr_k[:, :nc_k]:
+                                kept_set_3d.add(
+                                    tuple(sorted(sorted_gvs[int(c)] for c in rk_row))
+                                )
+                    for k34 in surv3_keys:
+                        if k34 not in kept_set_3d:
+                            cancelled_keys.add(k34)
+
     # Collect global exterior boundary vertex IDs across all ranks.
     ext_gvert_parts: list[np.ndarray] = []
     for r_desc in all_descs:
-        for n_fc, cyc_g, all_g in r_desc:
+        for _, _, _, cyc_g, all_g in r_desc:
             if cyc_g.shape[0] == 0:
                 continue
             s_keys = np.sort(cyc_g, axis=1)
@@ -1747,7 +2276,7 @@ def _true_exterior_facets_and_global_vertices(
 
     # Filter this rank's local FacetBlocks.
     my_surviving: list[FacetBlock] = []
-    for fb, (n_fc, cyc_g, _) in zip(local_fblocks, local_desc):
+    for fb, (_, _, _, cyc_g, _) in zip(local_fblocks, local_desc):
         if cyc_g.shape[0] == 0:
             continue
         s_keys = np.sort(cyc_g, axis=1)

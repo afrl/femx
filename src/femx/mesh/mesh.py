@@ -3,11 +3,16 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+import math
 from typing import Any, Callable, Mapping, Sequence
 
 import numpy as np
 
-from ..reference.elements import CellType, get_reference_element
+from ..reference.elements import (
+    CellType,
+    _gll_weights_01,
+    get_reference_element,
+)
 
 
 def _unique_midpoints(
@@ -45,25 +50,44 @@ def _infer_facet_type_and_degree(
     topological_dim: int,
     n_nodes_per_facet: int,
     default_degree: int = 1,
+    *,
+    allowed_facet_types: set[CellType | None] | None = None,
 ) -> tuple[CellType | None, int]:
     """Infer ``(facet_cell_type, degree)`` from ``(topological_dim, n_nodes_per_facet)``."""
+    n_f = int(n_nodes_per_facet)
     if topological_dim == 1:
-        if n_nodes_per_facet == 1:
+        if n_f == 1:
             return None, int(default_degree)
     elif topological_dim == 2:
-        if n_nodes_per_facet == 2:
-            return CellType.INTERVAL, 1
-        if n_nodes_per_facet == 3:
-            return CellType.INTERVAL, 2
+        if n_f >= 2:
+            return CellType.INTERVAL, n_f - 1
     elif topological_dim == 3:
-        if n_nodes_per_facet == 3:
-            return CellType.TRIANGLE, 1
-        if n_nodes_per_facet == 6:
-            return CellType.TRIANGLE, 2
-        if n_nodes_per_facet == 4:
-            return CellType.QUAD, 1
-        if n_nodes_per_facet == 9:
-            return CellType.QUAD, 2
+        candidates: list[tuple[CellType, int]] = []
+        if n_f >= 3:
+            disc = 1 + 8 * n_f
+            s = int(round(math.isqrt(disc)))
+            if s * s == disc and (s - 3) >= 0 and (s - 3) % 2 == 0:
+                p_tri = (s - 3) // 2
+                if p_tri >= 1:
+                    candidates.append((CellType.TRIANGLE, p_tri))
+        if n_f >= 4:
+            sq = int(round(math.isqrt(n_f)))
+            if sq * sq == n_f and (sq - 1) >= 1:
+                candidates.append((CellType.QUAD, sq - 1))
+        if allowed_facet_types:
+            filtered = [c for c in candidates if c[0] in allowed_facet_types]
+            if filtered:
+                candidates = filtered
+        if len(candidates) == 1:
+            return candidates[0]
+        if len(candidates) > 1:
+            deg_matches = [c for c in candidates if c[1] == int(default_degree)]
+            if len(deg_matches) == 1:
+                return deg_matches[0]
+            raise ValueError(
+                f"Ambiguous 3D facet node count n_nodes_per_facet={n_f} "
+                f"(matches {candidates}); construct explicit FacetBlock instances instead."
+            )
     raise ValueError(
         f"Cannot infer facet (cell_type, degree) for topological_dim={topological_dim} "
         f"and n_nodes_per_facet={n_nodes_per_facet}."
@@ -136,6 +160,495 @@ _HEX_SUBCELLS = np.array(
     dtype=np.int32,
 )
 _REFINE_SUBCELLS[CellType.HEXAHEDRON] = _HEX_SUBCELLS
+
+# 1-to-8 TETRAHEDRON subdivision tables in Tet10 local numbering
+# (0..3 corners; 4=(0,1), 5=(1,2), 6=(2,0), 7=(0,3), 8=(1,3), 9=(2,3)).
+# Tie-breaking priority: (5, 7) < (4, 9) < (6, 8); every sub-tet has det(J_sub) = +1/8 det(J).
+_TET_SUBCELL_TABLES = np.array(
+    [
+        # 0: Diagonal (5, 7)
+        [
+            [0, 4, 6, 7],
+            [4, 1, 5, 8],
+            [6, 5, 2, 9],
+            [7, 8, 9, 3],
+            [5, 7, 4, 8],
+            [5, 7, 8, 9],
+            [5, 7, 9, 6],
+            [5, 7, 6, 4],
+        ],
+        # 1: Diagonal (4, 9)
+        [
+            [0, 4, 6, 7],
+            [4, 1, 5, 8],
+            [6, 5, 2, 9],
+            [7, 8, 9, 3],
+            [4, 9, 6, 7],
+            [4, 9, 7, 8],
+            [4, 9, 8, 5],
+            [4, 9, 5, 6],
+        ],
+        # 2: Diagonal (6, 8)
+        [
+            [0, 4, 6, 7],
+            [4, 1, 5, 8],
+            [6, 5, 2, 9],
+            [7, 8, 9, 3],
+            [6, 8, 4, 5],
+            [6, 8, 5, 9],
+            [6, 8, 9, 7],
+            [6, 8, 7, 4],
+        ],
+    ],
+    dtype=np.int32,
+)
+
+
+def _canonical_quad_corners(
+    c0: int, c1: int, c2: int, c3: int
+) -> tuple[int, int, int, int]:
+    """Return dihedral-invariant canonical cyclic corner tuple ``(q0, q1, q2, q3)``."""
+    cyc = (c0, c1, c2, c3)
+    m_idx = int(np.argmin(cyc))
+    nxt = cyc[(m_idx + 1) % 4]
+    prv = cyc[(m_idx - 1) % 4]
+    if nxt < prv:
+        return (
+            cyc[m_idx],
+            cyc[(m_idx + 1) % 4],
+            cyc[(m_idx + 2) % 4],
+            cyc[(m_idx + 3) % 4],
+        )
+    return (
+        cyc[m_idx],
+        cyc[(m_idx - 1) % 4],
+        cyc[(m_idx - 2) % 4],
+        cyc[(m_idx - 3) % 4],
+    )
+
+
+def _map_quad_face_interior_from_canonical(
+    canon_grid: np.ndarray,
+    canon_corners: tuple[int, int, int, int],
+    local_corners: tuple[int, int, int, int],
+) -> np.ndarray:
+    """Permute canonical ``(m, m)`` quad interior node IDs to match ``local_corners``."""
+    m = canon_grid.shape[0]
+    if m == 0:
+        return np.empty((0,), dtype=np.int32)
+    if m == 1:
+        return canon_grid.reshape(1)
+    q0, q1, q2, q3 = canon_corners
+    uv_map = {q0: (0, 0), q1: (1, 0), q2: (1, 1), q3: (0, 1)}
+    u0, v0 = uv_map[local_corners[0]]
+    u1, v1 = uv_map[local_corners[1]]
+    u3, v3 = uv_map[local_corners[3]]
+    n = m - 1
+    out = np.empty((m * m,), dtype=np.int32)
+    idx = 0
+    for i in range(m):
+        for j in range(m):
+            a = u0 * n + i * (u1 - u0) + j * (u3 - u0)
+            b = v0 * n + i * (v1 - v0) + j * (v3 - v0)
+            out[idx] = canon_grid[a, b]
+            idx += 1
+    return out
+
+
+def _cancel_nonconforming_facets_2d(
+    vertices: np.ndarray,
+    entries: list[tuple[CellType | None, int, np.ndarray]],
+    tol: float = 1e-9,
+) -> list[tuple[CellType | None, int, np.ndarray]]:
+    """Cancel 2D internal parent edges covered by >= 2 collinear opposite-oriented child sub-edges."""
+    total = sum(arr.shape[0] for _, _, arr in entries)
+    if total < 3:
+        return entries
+
+    edges_c = np.vstack([arr[:, :2] for _, _, arr in entries])
+    keep = np.ones((total,), dtype=bool)
+    adj_from: dict[int, list[int]] = {}
+    for r in range(total):
+        adj_from.setdefault(int(edges_c[r, 0]), []).append(r)
+
+    vecs = vertices[edges_c[:, 1]] - vertices[edges_c[:, 0]]
+    lens_sq = np.sum(vecs * vecs, axis=1)
+    order = np.argsort(-lens_sq)
+
+    for r_c_raw in order:
+        r_c = int(r_c_raw)
+        if not keep[r_c]:
+            continue
+        h_sq = float(lens_sq[r_c])
+        if h_sq <= 0.0:
+            continue
+        a = int(edges_c[r_c, 0])
+        b = int(edges_c[r_c, 1])
+        out_b = adj_from.get(b)
+        if not out_b:
+            continue
+        xa = vertices[a]
+        u = vecs[r_c]
+        h = math.sqrt(h_sq)
+        dist_tol_sq = (tol * h) ** 2
+
+        cur = b
+        s_cur = 1.0
+        path: list[int] = []
+        visited_v: set[int] = {b}
+        found = False
+        while True:
+            cands = adj_from.get(cur, ())
+            nxt_edge = -1
+            nxt_v = -1
+            nxt_s = 0.0
+            for er in cands:
+                if er == r_c or not keep[er]:
+                    continue
+                cand_v = int(edges_c[er, 1])
+                if cand_v in visited_v:
+                    continue
+                d = vertices[cand_v] - xa
+                s = float(np.dot(d, u)) / h_sq
+                if s < -tol or s >= s_cur - tol:
+                    continue
+                perp = d - s * u
+                if float(np.dot(perp, perp)) <= dist_tol_sq:
+                    nxt_edge = er
+                    nxt_v = cand_v
+                    nxt_s = s
+                    break
+            if nxt_edge < 0:
+                break
+            path.append(nxt_edge)
+            if nxt_v == a and abs(nxt_s) <= tol and len(path) >= 2:
+                found = True
+                break
+            visited_v.add(nxt_v)
+            cur = nxt_v
+            s_cur = nxt_s
+
+        if found:
+            keep[r_c] = False
+            for er in path:
+                keep[er] = False
+
+    if np.all(keep):
+        return entries
+
+    out: list[tuple[CellType | None, int, np.ndarray]] = []
+    pos = 0
+    for fct, deg, arr in entries:
+        n = arr.shape[0]
+        sel = keep[pos : pos + n]
+        if np.any(sel):
+            out.append((fct, deg, arr[sel]))
+        pos += n
+    return out
+
+
+def _cancel_nonconforming_facets_3d(
+    vertices: np.ndarray,
+    surviving_by_nc: dict[int, list[tuple[CellType | None, int, np.ndarray]]],
+    tol: float = 1e-8,
+) -> dict[int, list[tuple[CellType | None, int, np.ndarray]]]:
+    """Cancel 3D internal parent faces covered by >= 2 coplanar opposite-oriented child sub-faces."""
+    flat_meta: list[tuple[int, int, int]] = []
+    corners_list: list[tuple[int, ...]] = []
+    normals_list: list[np.ndarray] = []
+    areas_list: list[float] = []
+    diams_list: list[float] = []
+    centroids_list: list[np.ndarray] = []
+
+    for nc in (3, 4):
+        entries = surviving_by_nc.get(nc, ())
+        for e_i, (_, _, arr) in enumerate(entries):
+            for r_i in range(arr.shape[0]):
+                c_tup = tuple(int(v) for v in arr[r_i, :nc])
+                pts = vertices[list(c_tup)]
+                if nc == 3:
+                    e1 = pts[1] - pts[0]
+                    e2 = pts[2] - pts[0]
+                    w = np.cross(e1, e2)
+                    area = 0.5 * float(np.linalg.norm(w))
+                    diam = float(
+                        max(
+                            np.linalg.norm(e1),
+                            np.linalg.norm(e2),
+                            np.linalg.norm(pts[2] - pts[1]),
+                        )
+                    )
+                else:
+                    e01 = pts[1] - pts[0]
+                    e02 = pts[2] - pts[0]
+                    e03 = pts[3] - pts[0]
+                    w1 = np.cross(e01, e02)
+                    w2 = np.cross(e02, e03)
+                    w = w1 + w2
+                    area = 0.5 * (float(np.linalg.norm(w1)) + float(np.linalg.norm(w2)))
+                    diam = float(max(np.linalg.norm(e02), np.linalg.norm(pts[3] - pts[1])))
+                w_norm = float(np.linalg.norm(w))
+                n_vec = w / w_norm if w_norm > 0.0 else np.zeros((3,), dtype=np.float64)
+                flat_meta.append((nc, e_i, r_i))
+                corners_list.append(c_tup)
+                normals_list.append(n_vec)
+                areas_list.append(area)
+                diams_list.append(diam)
+                centroids_list.append(pts.mean(axis=0))
+
+    n_total = len(flat_meta)
+    if n_total < 3:
+        return surviving_by_nc
+
+    keep = np.ones((n_total,), dtype=bool)
+    areas = np.asarray(areas_list, dtype=np.float64)
+    normals = np.asarray(normals_list, dtype=np.float64)
+    centroids = np.asarray(centroids_list, dtype=np.float64)
+
+    vert_to_faces: dict[int, list[int]] = {}
+    for fid, c_tup in enumerate(corners_list):
+        for v in c_tup:
+            vert_to_faces.setdefault(v, []).append(fid)
+
+    order = np.argsort(-areas)
+    for fc_raw in order:
+        fc = int(fc_raw)
+        if not keep[fc]:
+            continue
+        area_c = float(areas[fc])
+        hc = diams_list[fc]
+        if area_c <= 0.0 or hc <= 0.0:
+            continue
+        c_corners = corners_list[fc]
+        n_c = normals[fc]
+
+        seed_candidates = [
+            f
+            for f in vert_to_faces.get(c_corners[0], ())
+            if f != fc
+            and keep[f]
+            and areas[f] < area_c * (1.0 - 1e-6)
+            and float(np.dot(normals[f], n_c)) <= -1.0 + 1e-5
+        ]
+        if not seed_candidates:
+            continue
+
+        nc_len = len(c_corners)
+        pts_c = vertices[list(c_corners)]
+        x0_c = pts_c[0]
+        inward_normals: list[tuple[np.ndarray, np.ndarray, float]] = []
+        for m in range(nc_len):
+            p_m = pts_c[m]
+            e_m = pts_c[(m + 1) % nc_len] - p_m
+            em_len = float(np.linalg.norm(e_m))
+            in_n = np.cross(n_c, e_m)
+            inward_normals.append((p_m, in_n, em_len))
+
+        def _inside_coarse(fid: int) -> bool:
+            if abs(float(np.dot(centroids[fid] - x0_c, n_c))) > tol * hc:
+                return False
+            cent_f = centroids[fid]
+            for p_m, in_n, em_len in inward_normals:
+                if float(np.dot(cent_f - p_m, in_n)) <= 1e-7 * hc * em_len:
+                    return False
+            for vf in corners_list[fid]:
+                pv = vertices[vf]
+                if abs(float(np.dot(pv - x0_c, n_c))) > tol * hc:
+                    return False
+                for p_m, in_n, em_len in inward_normals:
+                    if float(np.dot(pv - p_m, in_n)) < -tol * hc * em_len:
+                        return False
+            return True
+
+        valid_seeds = [f for f in seed_candidates if _inside_coarse(f)]
+        if not valid_seeds:
+            continue
+
+        comp: list[int] = []
+        visited: set[int] = set()
+        queue: list[int] = list(valid_seeds)
+        for s_id in valid_seeds:
+            visited.add(s_id)
+        while queue:
+            cur_f = queue.pop()
+            comp.append(cur_f)
+            for vf in corners_list[cur_f]:
+                for nb_f in vert_to_faces.get(vf, ()):
+                    if (
+                        nb_f == fc
+                        or nb_f in visited
+                        or not keep[nb_f]
+                        or areas[nb_f] >= area_c * (1.0 - 1e-6)
+                        or float(np.dot(normals[nb_f], n_c)) > -1.0 + 1e-5
+                    ):
+                        continue
+                    visited.add(nb_f)
+                    if _inside_coarse(nb_f):
+                        queue.append(nb_f)
+
+        if len(comp) >= 2:
+            covered_verts = {v for f in comp for v in corners_list[f]}
+            if all(cv in covered_verts for cv in c_corners):
+                area_sum = float(np.sum(areas[comp]))
+                if abs(area_sum - area_c) <= 1e-6 * area_c:
+                    keep[fc] = False
+                    for f in comp:
+                        keep[f] = False
+
+    # Also cancel pairs of surviving coplanar coarse TRIANGLE faces (T1, T2) sharing a
+    # diagonal edge whose convex macro-quadrilateral union is tiled by opposite-normal
+    # fine sub-faces (e.g. 3D mixed TETRAHEDRON + refined HEXAHEDRON interfaces).
+    dir_edge_to_tri: dict[tuple[int, int], list[tuple[int, int]]] = {}
+    for fid in range(n_total):
+        if keep[fid] and len(corners_list[fid]) == 3:
+            c_t = corners_list[fid]
+            for i_e in range(3):
+                dir_edge_to_tri.setdefault(
+                    (c_t[i_e], c_t[(i_e + 1) % 3]), []
+                ).append((fid, i_e))
+
+    macro_pairs: list[tuple[float, int, int, tuple[int, int, int, int], float]] = []
+    seen_t_pairs: set[tuple[int, int]] = set()
+    for fid1 in range(n_total):
+        if not (keep[fid1] and len(corners_list[fid1]) == 3):
+            continue
+        c1 = corners_list[fid1]
+        n1 = normals[fid1]
+        for i1 in range(3):
+            a_v, b_v = c1[i1], c1[(i1 + 1) % 3]
+            for fid2, i2 in dir_edge_to_tri.get((b_v, a_v), ()):
+                if fid2 <= fid1 or not keep[fid2]:
+                    continue
+                pair_key = (fid1, fid2)
+                if pair_key in seen_t_pairs:
+                    continue
+                seen_t_pairs.add(pair_key)
+                if float(np.dot(n1, normals[fid2])) < 1.0 - 1e-5:
+                    continue
+                c2 = corners_list[fid2]
+                q0 = b_v
+                q1 = c1[(i1 + 2) % 3]
+                q2 = a_v
+                q3 = c2[(i2 + 2) % 3]
+                if len({q0, q1, q2, q3}) != 4:
+                    continue
+                q_tup = (q0, q1, q2, q3)
+                pts_q = vertices[list(q_tup)]
+                hq = float(
+                    max(
+                        np.linalg.norm(pts_q[2] - pts_q[0]),
+                        np.linalg.norm(pts_q[3] - pts_q[1]),
+                    )
+                )
+                area_m = float(areas[fid1] + areas[fid2])
+                if hq <= 0.0 or area_m <= 0.0:
+                    continue
+                if abs(float(np.dot(pts_q[3] - pts_q[0], n1))) > tol * hq:
+                    continue
+                is_convex = True
+                for m in range(4):
+                    e_prev = pts_q[m] - pts_q[(m - 1) % 4]
+                    e_next = pts_q[(m + 1) % 4] - pts_q[m]
+                    if float(np.dot(np.cross(e_prev, e_next), n1)) <= 1e-6 * area_m:
+                        is_convex = False
+                        break
+                if is_convex:
+                    macro_pairs.append((area_m, fid1, fid2, q_tup, hq))
+
+    macro_pairs.sort(key=lambda item: -item[0])
+    for area_m, fid1, fid2, q_corners, hq in macro_pairs:
+        if not (keep[fid1] and keep[fid2]):
+            continue
+        n_m = normals[fid1]
+        pts_q = vertices[list(q_corners)]
+        x0_q = pts_q[0]
+        inward_q: list[tuple[np.ndarray, np.ndarray, float]] = []
+        for m in range(4):
+            p_m = pts_q[m]
+            e_m = pts_q[(m + 1) % 4] - p_m
+            em_len = float(np.linalg.norm(e_m))
+            inward_q.append((p_m, np.cross(n_m, e_m), em_len))
+
+        def _inside_macro_quad(fid: int) -> bool:
+            if abs(float(np.dot(centroids[fid] - x0_q, n_m))) > tol * hq:
+                return False
+            cent_f = centroids[fid]
+            for p_m, in_n, em_len in inward_q:
+                if float(np.dot(cent_f - p_m, in_n)) <= 1e-7 * hq * em_len:
+                    return False
+            for vf in corners_list[fid]:
+                pv = vertices[vf]
+                if abs(float(np.dot(pv - x0_q, n_m))) > tol * hq:
+                    return False
+                for p_m, in_n, em_len in inward_q:
+                    if float(np.dot(pv - p_m, in_n)) < -tol * hq * em_len:
+                        return False
+            return True
+
+        seeds_q = [
+            f
+            for f in vert_to_faces.get(q_corners[0], ())
+            if f not in (fid1, fid2)
+            and keep[f]
+            and areas[f] < area_m * (1.0 - 1e-6)
+            and float(np.dot(normals[f], n_m)) <= -1.0 + 1e-5
+            and _inside_macro_quad(f)
+        ]
+        if not seeds_q:
+            continue
+
+        comp_q: list[int] = []
+        visited_q: set[int] = set(seeds_q)
+        queue_q: list[int] = list(seeds_q)
+        while queue_q:
+            cur_f = queue_q.pop()
+            comp_q.append(cur_f)
+            for vf in corners_list[cur_f]:
+                for nb_f in vert_to_faces.get(vf, ()):
+                    if (
+                        nb_f in (fid1, fid2)
+                        or nb_f in visited_q
+                        or not keep[nb_f]
+                        or areas[nb_f] >= area_m * (1.0 - 1e-6)
+                        or float(np.dot(normals[nb_f], n_m)) > -1.0 + 1e-5
+                    ):
+                        continue
+                    visited_q.add(nb_f)
+                    if _inside_macro_quad(nb_f):
+                        queue_q.append(nb_f)
+
+        if len(comp_q) >= 2:
+            cov_q = {v for f in comp_q for v in corners_list[f]}
+            if all(cv in cov_q for cv in q_corners):
+                area_sum_q = float(np.sum(areas[comp_q]))
+                if abs(area_sum_q - area_m) <= 1e-6 * area_m:
+                    keep[fid1] = False
+                    keep[fid2] = False
+                    for f in comp_q:
+                        keep[f] = False
+
+    if np.all(keep):
+        return surviving_by_nc
+
+    keep_masks: dict[int, list[np.ndarray]] = {
+        nc: [np.ones((arr.shape[0],), dtype=bool) for _, _, arr in entries]
+        for nc, entries in surviving_by_nc.items()
+    }
+    for fid in range(n_total):
+        if not keep[fid]:
+            nc, e_i, r_i = flat_meta[fid]
+            keep_masks[nc][e_i][r_i] = False
+
+    out_dict: dict[int, list[tuple[CellType | None, int, np.ndarray]]] = {}
+    for nc, entries in surviving_by_nc.items():
+        new_e = [
+            (fct, deg, arr[km])
+            for (fct, deg, arr), km in zip(entries, keep_masks[nc])
+            if np.any(km)
+        ]
+        if new_e:
+            out_dict[nc] = new_e
+    return out_dict
 
 
 @dataclass(frozen=True)
@@ -416,8 +929,16 @@ class Mesh:
                 if len({b.degree for b in cell_blocks_tuple}) == 1
                 else 1
             )
+            allowed_ft = {
+                b.cell_type.facet_cell_type
+                for b in cell_blocks_tuple
+                if b.cell_type.facet_cell_type is not None
+            }
             fct, fdeg = _infer_facet_type_and_degree(
-                td, int(f_conn_arr.shape[1]), default_degree=default_deg
+                td,
+                int(f_conn_arr.shape[1]),
+                default_degree=default_deg,
+                allowed_facet_types=allowed_ft or None,
             )
             raw_fblocks = [
                 FacetBlock(cell_type=fct, degree=fdeg, facets=f_conn_arr, tags=f_ids_arr)
@@ -952,6 +1473,15 @@ class Mesh:
                 if np.any(keep)
             ]
 
+        if self._topological_dim == 2 and 2 in surviving_by_nc:
+            surviving_by_nc[2] = _cancel_nonconforming_facets_2d(
+                self._vertices, surviving_by_nc[2]
+            )
+        elif self._topological_dim == 3 and surviving_by_nc:
+            surviving_by_nc = _cancel_nonconforming_facets_3d(
+                self._vertices, surviving_by_nc
+            )
+
         # Group surviving facets by (fct, degree) in deterministic first-seen order.
         grouped_out: dict[tuple[CellType | None, int], list[np.ndarray]] = {}
         for entries in surviving_by_nc.values():
@@ -1090,18 +1620,476 @@ class Mesh:
         )
 
     # ------------------------------------------------------------------
-    # Quadratic elevation & uniform refinement (single-shape & mixed)
+    # Arbitrary-degree elevation, mixed-p, & uniform refinement
     # ------------------------------------------------------------------
 
-    def to_quadratic(self) -> Mesh:
-        """Elevate a linear (``degree=1``) single-shape or mixed mesh to quadratic (``degree=2``).
+    def _to_linear_skeleton(self) -> Mesh:
+        """Extract compact degree-1 corner skeleton preserving cell order and tags."""
+        if all(b.degree == 1 for b in self._cell_blocks) and all(
+            fb.degree == 1 for fb in self._facet_blocks
+        ):
+            return self
+        corner_arrays = [
+            b.cells[:, : b.cell_type.n_vertices] for b in self._cell_blocks
+        ]
+        non_empty = [ca.ravel() for ca in corner_arrays if ca.size > 0]
+        used = (
+            np.unique(np.concatenate(non_empty))
+            if non_empty
+            else np.empty((0,), dtype=np.int32)
+        )
+        lin_blocks = [
+            CellBlock(
+                cell_type=b.cell_type,
+                degree=1,
+                cells=np.searchsorted(used, ca).astype(np.int32),
+                cell_tags=None if b.cell_tags is None else b.cell_tags.copy(),
+            )
+            for b, ca in zip(self._cell_blocks, corner_arrays)
+        ]
+        lin_fblocks: list[FacetBlock] = []
+        for fb in self._facet_blocks:
+            n_fc = 1 if fb.cell_type is None else fb.cell_type.n_vertices
+            f_corners = fb.facets[:, :n_fc]
+            remapped = np.searchsorted(used, f_corners).astype(np.int32)
+            lin_fblocks.append(
+                FacetBlock(
+                    cell_type=fb.cell_type,
+                    degree=1,
+                    facets=remapped,
+                    tags=None if fb.tags is None else fb.tags.copy(),
+                )
+            )
+        return Mesh.from_blocks(
+            vertices=self._vertices[used].copy(),
+            cell_blocks=lin_blocks,
+            region_names=dict(self._region_names),
+            facet_blocks=lin_fblocks or None,
+            boundary_names=dict(self._boundary_names),
+        )
 
-        Deduplicates edge midpoints globally across all :attr:`cell_blocks` so
-        shared edges across element shapes share identical midpoint node IDs.
-        In 3D mixed ``HEXAHEDRON + TETRAHEDRON`` meshes, any hex quad face
-        sharing a diagonal edge with a tetrahedron reuses that tet diagonal
-        midpoint vertex ID as the quad face-center node.
+    def _elevate_tagged_facets(
+        self,
+        skel_facet_blocks: tuple[FacetBlock, ...],
+        new_blocks: Sequence[CellBlock],
+    ) -> list[FacetBlock]:
+        """Elevate linear tagged ``skel_facet_blocks`` to match ``new_blocks`` cell degrees."""
+        if not skel_facet_blocks:
+            return []
+        # Map (fct, sorted_corners) -> (degree, elevated_row); if shared across mixed-p, prefer min degree.
+        facet_lookup: dict[
+            tuple[CellType | None, tuple[int, ...]], tuple[int, np.ndarray]
+        ] = {}
+        for nb in new_blocks:
+            ref = get_reference_element(nb.cell_type, nb.degree)
+            floc = np.asarray(ref.facet_local_nodes, dtype=np.intp)
+            fct = nb.cell_type.facet_cell_type
+            n_fc = 1 if fct is None else fct.n_vertices
+            if nb.n_cells == 0:
+                continue
+            all_f = nb.cells[:, floc].reshape(-1, floc.shape[1])
+            for row in all_f:
+                key = (fct, tuple(sorted(int(v) for v in row[:n_fc])))
+                prev = facet_lookup.get(key)
+                if prev is None or nb.degree < prev[0]:
+                    facet_lookup[key] = (nb.degree, row)
+
+        grouped: dict[tuple[CellType | None, int], tuple[list[np.ndarray], list[int] | None]] = {}
+        has_any_tags = any(fb.tags is not None for fb in skel_facet_blocks)
+        for fb in skel_facet_blocks:
+            n_fc = 1 if fb.cell_type is None else fb.cell_type.n_vertices
+            for r_idx in range(fb.facets.shape[0]):
+                row = fb.facets[r_idx]
+                key = (fb.cell_type, tuple(sorted(int(v) for v in row[:n_fc])))
+                hit = facet_lookup.get(key)
+                if hit is None:
+                    continue
+                fdeg, erow = hit
+                gkey = (fb.cell_type, fdeg)
+                if gkey not in grouped:
+                    grouped[gkey] = ([], [] if has_any_tags else None)
+                grouped[gkey][0].append(erow)
+                if has_any_tags:
+                    assert grouped[gkey][1] is not None
+                    tid = -1 if fb.tags is None else int(fb.tags[r_idx])
+                    grouped[gkey][1].append(tid)
+
+        out: list[FacetBlock] = []
+        for (fct, fdeg), (rows, tids) in grouped.items():
+            n_fn = 1 if fct is None else get_reference_element(fct, fdeg).n_nodes
+            f_arr = (
+                np.asarray(rows, dtype=np.int32)
+                if rows
+                else np.empty((0, n_fn), dtype=np.int32)
+            )
+            t_arr = (
+                None
+                if tids is None
+                else np.asarray(tids, dtype=np.int32)
+            )
+            out.append(FacetBlock(cell_type=fct, degree=fdeg, facets=f_arr, tags=t_arr))
+        return out
+
+    def with_cell_degrees(
+        self, degrees: int | Sequence[int] | np.ndarray
+    ) -> Mesh:
+        """Return a new :class:`Mesh` with each cell elevated/coarsened to ``degrees``.
+
+        Conforming neighbors sharing an edge or 3D face with **equal** degree
+        share identical orientation-permuted global interior node IDs; neighbors
+        with **different** degrees allocate degree-specific entity interior nodes
+        coupled by ``build_hp_constraints``.
         """
+        if isinstance(degrees, (int, np.integer)) and not isinstance(degrees, bool):
+            deg_int = int(degrees)
+            if deg_int < 1:
+                raise ValueError(f"Polynomial degree must be >= 1, got {degrees}.")
+            deg_arr = np.full((self.n_cells,), deg_int, dtype=np.int32)
+        else:
+            deg_arr = np.asarray(degrees, dtype=np.int32).ravel()
+            if deg_arr.shape != (self.n_cells,):
+                raise ValueError(
+                    f"degrees must have shape ({self.n_cells},), got {deg_arr.shape}."
+                )
+            if deg_arr.size > 0 and int(deg_arr.min()) < 1:
+                raise ValueError(
+                    f"All cell polynomial degrees must be >= 1, got min={int(deg_arr.min())}."
+                )
+
+        skel = self._to_linear_skeleton()
+        if np.all(deg_arr == 1):
+            return skel
+        if np.all(deg_arr == 2):
+            return skel._elevate_linear_to_quadratic()
+
+        V0 = skel.vertices
+        dim = skel.dim
+        vert_chunks: list[np.ndarray] = [V0]
+        offset = int(V0.shape[0])
+
+        def _alloc(coords_2d: np.ndarray) -> np.ndarray:
+            nonlocal offset
+            k = int(coords_2d.shape[0])
+            if k == 0:
+                return np.empty((0,), dtype=np.int32)
+            vert_chunks.append(np.asarray(coords_2d, dtype=np.float64))
+            ids = np.arange(offset, offset + k, dtype=np.int32)
+            offset += k
+            return ids
+
+        gll_cache: dict[int, np.ndarray] = {}
+
+        def _get_g(p: int) -> np.ndarray:
+            g = gll_cache.get(p)
+            if g is None:
+                g = _gll_weights_01(p)
+                gll_cache[p] = g
+            return g
+
+        # Canonical caches keyed by (degree, canonical_corners...)
+        edge_cache: dict[tuple[int, int, int], np.ndarray] = {}
+        tri_face_cache: dict[tuple[int, int, int, int], dict[tuple[int, int, int], int]] = {}
+        quad_face_cache: dict[tuple[int, int, int, int, int], np.ndarray] = {}
+        tet_p2_edges: dict[tuple[int, int], int] = {}
+
+        def _get_edge_nodes(p: int, v0: int, v1: int) -> np.ndarray:
+            if p <= 1:
+                return np.empty((0,), dtype=np.int32)
+            u0, u1 = (v0, v1) if v0 < v1 else (v1, v0)
+            ekey = (p, u0, u1)
+            canon = edge_cache.get(ekey)
+            if canon is None:
+                g_int = _get_g(p)[1:-1]
+                coords = (
+                    (1.0 - g_int)[:, None] * V0[u0][None, :]
+                    + g_int[:, None] * V0[u1][None, :]
+                )
+                canon = _alloc(coords)
+                edge_cache[ekey] = canon
+            return canon if v0 < v1 else canon[::-1]
+
+        # Pre-populate tet_p2_edges if both TET(p=2) and HEX(p=2) exist.
+        has_hex_p2 = False
+        g_cursor = 0
+        for blk in skel.cell_blocks:
+            b_degs = deg_arr[g_cursor : g_cursor + blk.n_cells]
+            if blk.cell_type == CellType.HEXAHEDRON and np.any(b_degs == 2):
+                has_hex_p2 = True
+            g_cursor += blk.n_cells
+
+        if has_hex_p2:
+            g_cursor = 0
+            for blk in skel.cell_blocks:
+                b_degs = deg_arr[g_cursor : g_cursor + blk.n_cells]
+                if blk.cell_type == CellType.TETRAHEDRON:
+                    for e_loc in np.flatnonzero(b_degs == 2):
+                        c_row = blk.cells[int(e_loc)]
+                        for a_i, b_i in _CELL_EDGE_PAIRS[CellType.TETRAHEDRON]:
+                            va, vb = int(c_row[a_i]), int(c_row[b_i])
+                            en = _get_edge_nodes(2, va, vb)
+                            u0, u1 = (va, vb) if va < vb else (vb, va)
+                            tet_p2_edges[(u0, u1)] = int(en[0])
+                g_cursor += blk.n_cells
+
+        def _get_tri_face_nodes(p: int, c0: int, c1: int, c2: int) -> list[int]:
+            if p <= 2:
+                return []
+            u0, u1, u2 = sorted((c0, c1, c2))
+            u_tup = (u0, u1, u2)
+            fkey = (p, u0, u1, u2)
+            fmap = tri_face_cache.get(fkey)
+            if fmap is None:
+                g = _get_g(p)
+                pts_list: list[np.ndarray] = []
+                mi_keys: list[tuple[int, int, int]] = []
+                for I1 in range(1, p - 1):
+                    for I2 in range(1, p - I1):
+                        I0 = p - I1 - I2
+                        w0, w1, w2 = g[I0], g[I1], g[I2]
+                        pts_list.append(
+                            (w0 * V0[u0] + w1 * V0[u1] + w2 * V0[u2]) / (w0 + w1 + w2)
+                        )
+                        mi_keys.append((I0, I1, I2))
+                ids = _alloc(np.asarray(pts_list, dtype=np.float64))
+                fmap = {mk: int(nid) for mk, nid in zip(mi_keys, ids)}
+                tri_face_cache[fkey] = fmap
+
+            pos0 = u_tup.index(c0)
+            pos1 = u_tup.index(c1)
+            pos2 = u_tup.index(c2)
+            out_ids: list[int] = []
+            for j1 in range(1, p - 1):
+                for j2 in range(1, p - j1):
+                    j0 = p - j1 - j2
+                    I_arr = [0, 0, 0]
+                    I_arr[pos0] = j0
+                    I_arr[pos1] = j1
+                    I_arr[pos2] = j2
+                    out_ids.append(fmap[(I_arr[0], I_arr[1], I_arr[2])])
+            return out_ids
+
+        def _get_quad_face_nodes(
+            p: int, c0: int, c1: int, c2: int, c3: int
+        ) -> np.ndarray:
+            if p <= 1:
+                return np.empty((0,), dtype=np.int32)
+            canon_c = _canonical_quad_corners(c0, c1, c2, c3)
+            q0, q1, q2, q3 = canon_c
+            qkey = (p, q0, q1, q2, q3)
+            cgrid = quad_face_cache.get(qkey)
+            if cgrid is None:
+                if p == 2 and tet_p2_edges:
+                    d1 = (q0, q2) if q0 < q2 else (q2, q0)
+                    d2 = (q1, q3) if q1 < q3 else (q3, q1)
+                    if d1 in tet_p2_edges:
+                        cgrid = np.array([[tet_p2_edges[d1]]], dtype=np.int32)
+                    elif d2 in tet_p2_edges:
+                        cgrid = np.array([[tet_p2_edges[d2]]], dtype=np.int32)
+                if cgrid is None:
+                    g_int = _get_g(p)[1:-1]
+                    m = p - 1
+                    pts_list = []
+                    for a in range(m):
+                        ga = g_int[a]
+                        for b in range(m):
+                            gb = g_int[b]
+                            pts_list.append(
+                                (1.0 - ga) * (1.0 - gb) * V0[q0]
+                                + ga * (1.0 - gb) * V0[q1]
+                                + ga * gb * V0[q2]
+                                + (1.0 - ga) * gb * V0[q3]
+                            )
+                    ids = _alloc(np.asarray(pts_list, dtype=np.float64))
+                    cgrid = ids.reshape(m, m)
+                quad_face_cache[qkey] = cgrid
+            return _map_quad_face_interior_from_canonical(
+                cgrid, canon_c, (c0, c1, c2, c3)
+            )
+
+        block_Accumulator: dict[
+            tuple[CellType, int], tuple[list[np.ndarray], list[int] | None]
+        ] = {}
+        has_tags = skel.cell_tags is not None
+        tet_faces = ((0, 2, 1), (0, 1, 3), (1, 2, 3), (0, 3, 2))
+
+        g_cursor = 0
+        for blk in skel.cell_blocks:
+            ct = blk.cell_type
+            epairs = _CELL_EDGE_PAIRS[ct]
+            for e_loc in range(blk.n_cells):
+                p = int(deg_arr[g_cursor])
+                c_row = blk.cells[e_loc]
+                tag_val = (
+                    int(blk.cell_tags[e_loc]) if blk.cell_tags is not None else -1
+                )
+                g_cursor += 1
+
+                if p == 1:
+                    elev_row = c_row.astype(np.int32)
+                else:
+                    parts_row: list[np.ndarray] = [c_row.astype(np.int32)]
+                    for a_i, b_i in epairs:
+                        parts_row.append(
+                            _get_edge_nodes(p, int(c_row[a_i]), int(c_row[b_i]))
+                        )
+
+                    if ct == CellType.INTERVAL:
+                        pass
+                    elif ct == CellType.TRIANGLE:
+                        if p >= 3:
+                            g = _get_g(p)
+                            v0, v1, v2 = V0[int(c_row[0])], V0[int(c_row[1])], V0[int(c_row[2])]
+                            int_pts = []
+                            for i1 in range(1, p - 1):
+                                for i2 in range(1, p - i1):
+                                    i0 = p - i1 - i2
+                                    w0, w1, w2 = g[i0], g[i1], g[i2]
+                                    int_pts.append(
+                                        (w0 * v0 + w1 * v1 + w2 * v2) / (w0 + w1 + w2)
+                                    )
+                            parts_row.append(_alloc(np.asarray(int_pts, dtype=np.float64)))
+                    elif ct == CellType.QUAD:
+                        g_int = _get_g(p)[1:-1]
+                        v0, v1, v2, v3 = (
+                            V0[int(c_row[0])],
+                            V0[int(c_row[1])],
+                            V0[int(c_row[2])],
+                            V0[int(c_row[3])],
+                        )
+                        int_pts = []
+                        for a in range(p - 1):
+                            ga = g_int[a]
+                            for b in range(p - 1):
+                                gb = g_int[b]
+                                int_pts.append(
+                                    (1.0 - ga) * (1.0 - gb) * v0
+                                    + ga * (1.0 - gb) * v1
+                                    + ga * gb * v2
+                                    + (1.0 - ga) * gb * v3
+                                )
+                        parts_row.append(_alloc(np.asarray(int_pts, dtype=np.float64)))
+                    elif ct == CellType.TETRAHEDRON:
+                        if p >= 3:
+                            for f0, f1, f2 in tet_faces:
+                                fn = _get_tri_face_nodes(
+                                    p,
+                                    int(c_row[f0]),
+                                    int(c_row[f1]),
+                                    int(c_row[f2]),
+                                )
+                                parts_row.append(np.asarray(fn, dtype=np.int32))
+                        if p >= 4:
+                            g = _get_g(p)
+                            v0, v1, v2, v3 = (
+                                V0[int(c_row[0])],
+                                V0[int(c_row[1])],
+                                V0[int(c_row[2])],
+                                V0[int(c_row[3])],
+                            )
+                            int_pts = []
+                            for i1 in range(1, p - 2):
+                                for i2 in range(1, p - 1 - i1):
+                                    for i3 in range(1, p - i1 - i2):
+                                        i0 = p - i1 - i2 - i3
+                                        w0, w1, w2, w3 = g[i0], g[i1], g[i2], g[i3]
+                                        int_pts.append(
+                                            (w0 * v0 + w1 * v1 + w2 * v2 + w3 * v3)
+                                            / (w0 + w1 + w2 + w3)
+                                        )
+                            parts_row.append(_alloc(np.asarray(int_pts, dtype=np.float64)))
+                    elif ct == CellType.HEXAHEDRON:
+                        for fq0, fq1, fq2, fq3 in _HEX_FACE_QUADS:
+                            parts_row.append(
+                                _get_quad_face_nodes(
+                                    p,
+                                    int(c_row[fq0]),
+                                    int(c_row[fq1]),
+                                    int(c_row[fq2]),
+                                    int(c_row[fq3]),
+                                )
+                            )
+                        g_int = _get_g(p)[1:-1]
+                        vc = [V0[int(c_row[m])] for m in range(8)]
+                        int_pts = []
+                        for ix_i in range(p - 1):
+                            gx = g_int[ix_i]
+                            for iy_i in range(p - 1):
+                                gy = g_int[iy_i]
+                                bot = (
+                                    (1.0 - gx) * (1.0 - gy) * vc[0]
+                                    + gx * (1.0 - gy) * vc[1]
+                                    + gx * gy * vc[2]
+                                    + (1.0 - gx) * gy * vc[3]
+                                )
+                                top = (
+                                    (1.0 - gx) * (1.0 - gy) * vc[4]
+                                    + gx * (1.0 - gy) * vc[5]
+                                    + gx * gy * vc[6]
+                                    + (1.0 - gx) * gy * vc[7]
+                                )
+                                for iz_i in range(p - 1):
+                                    gz = g_int[iz_i]
+                                    int_pts.append((1.0 - gz) * bot + gz * top)
+                        parts_row.append(_alloc(np.asarray(int_pts, dtype=np.float64)))
+                    else:
+                        raise ValueError(f"Unsupported cell type: {ct}.")
+
+                    elev_row = np.concatenate(parts_row).astype(np.int32)
+
+                bkey = (ct, p)
+                if bkey not in block_Accumulator:
+                    block_Accumulator[bkey] = ([], [] if has_tags else None)
+                block_Accumulator[bkey][0].append(elev_row)
+                if has_tags:
+                    assert block_Accumulator[bkey][1] is not None
+                    block_Accumulator[bkey][1].append(tag_val)
+
+        new_blocks: list[CellBlock] = []
+        for (ct, p), (rows, tlist) in block_Accumulator.items():
+            cells_arr = np.vstack(rows).astype(np.int32)
+            tags_arr = None if tlist is None else np.asarray(tlist, dtype=np.int32)
+            new_blocks.append(
+                CellBlock(cell_type=ct, degree=p, cells=cells_arr, cell_tags=tags_arr)
+            )
+
+        # Preserve empty blocks if skel had 0 cells
+        if not new_blocks:
+            for blk in skel.cell_blocks:
+                new_blocks.append(blk)
+
+        new_fblocks = self._elevate_tagged_facets(skel.facet_blocks, new_blocks)
+        all_verts = (
+            np.vstack(vert_chunks)
+            if len(vert_chunks) > 1
+            else vert_chunks[0].copy()
+        )
+        return Mesh.from_blocks(
+            vertices=all_verts.reshape(-1, dim),
+            cell_blocks=new_blocks,
+            region_names=dict(self._region_names),
+            facet_blocks=new_fblocks or None,
+            boundary_names=dict(self._boundary_names),
+        )
+
+    def to_degree(self, degree: int) -> Mesh:
+        """Elevate or coarsen all cells of the mesh to uniform polynomial ``degree >= 1``."""
+        if isinstance(degree, bool) or not isinstance(degree, (int, np.integer)) or int(degree) < 1:
+            raise ValueError(f"Polynomial degree must be an integer >= 1, got {degree}.")
+        deg = int(degree)
+        cur_degrees = {b.degree for b in self._cell_blocks}
+        if cur_degrees == {deg}:
+            return self
+        if deg == 2 and cur_degrees == {1}:
+            return self._elevate_linear_to_quadratic()
+        skel = self._to_linear_skeleton()
+        if deg == 1:
+            return skel
+        if deg == 2:
+            return skel._elevate_linear_to_quadratic()
+        return skel.with_cell_degrees(deg)
+
+    def to_quadratic(self) -> Mesh:
+        """Elevate a linear (``degree=1``) single-shape or mixed mesh to quadratic (``degree=2``)."""
         degrees = {b.degree for b in self._cell_blocks}
         if degrees == {2}:
             return self
@@ -1110,7 +2098,10 @@ class Mesh:
                 f"Cannot elevate mesh with block degrees {sorted(degrees)} to quadratic; "
                 f"expected all blocks to have degree=1."
             )
+        return self._elevate_linear_to_quadratic()
 
+    def _elevate_linear_to_quadratic(self) -> Mesh:
+        """Fast vectorized ``degree=1 -> degree=2`` elevation preserving exact node ordering."""
         vert_blocks: list[np.ndarray] = [self._vertices]
         offset = self.n_vertices
 
@@ -1324,71 +2315,58 @@ class Mesh:
         if times == 0:
             return self
         for blk in self._cell_blocks:
-            if blk.cell_type == CellType.TETRAHEDRON:
-                raise NotImplementedError(
-                    "Use box_tet(nx, ny, nz) for refined 3D tetrahedral meshes."
-                )
-            if blk.cell_type not in _REFINE_SUBCELLS:
+            if (
+                blk.cell_type != CellType.TETRAHEDRON
+                and blk.cell_type not in _REFINE_SUBCELLS
+            ):
                 raise NotImplementedError(
                     f"Uniform refinement is not implemented for {blk.cell_type.value}."
                 )
 
         degrees = {b.degree for b in self._cell_blocks}
-        if degrees == {2}:
-            # Extract compact linear corner sub-mesh across all blocks jointly, refine, and re-elevate.
-            corner_arrays = [
-                b.cells[:, : b.cell_type.n_vertices] for b in self._cell_blocks
-            ]
-            all_corners = np.concatenate([ca.ravel() for ca in corner_arrays])
-            used = np.unique(all_corners)
-            lin_blocks = [
-                CellBlock(
-                    cell_type=b.cell_type,
-                    degree=1,
-                    cells=np.searchsorted(used, ca).astype(np.int32),
-                    cell_tags=b.cell_tags,
-                )
-                for b, ca in zip(self._cell_blocks, corner_arrays)
-            ]
-            lin_fblocks: list[FacetBlock] = []
-            for fb in self._facet_blocks:
-                n_fc = 1 if fb.cell_type is None else fb.cell_type.n_vertices
-                f_corners = fb.facets[:, :n_fc]
-                remapped = np.searchsorted(used, f_corners).astype(np.int32)
-                lin_fblocks.append(
-                    FacetBlock(
-                        cell_type=fb.cell_type,
-                        degree=1,
-                        facets=remapped,
-                        tags=None if fb.tags is None else fb.tags.copy(),
-                    )
-                )
-            linear_mesh = Mesh.from_blocks(
-                vertices=self._vertices[used],
-                cell_blocks=lin_blocks,
-                region_names=dict(self._region_names),
-                facet_blocks=lin_fblocks or None,
-                boundary_names=dict(self._boundary_names),
-            )
-            return linear_mesh.refine(times).to_quadratic()
-
-        if degrees != {1}:
+        if len(degrees) != 1:
             raise ValueError(
                 f"Cannot refine mesh with mixed polynomial degrees {sorted(degrees)}."
             )
+        target_deg = next(iter(degrees))
+        if target_deg >= 2:
+            linear_mesh = self._to_linear_skeleton()
+            return linear_mesh.refine(times).to_degree(target_deg)
 
         mesh = self
         for _ in range(times):
             q2 = mesh.to_quadratic()
             new_blocks: list[CellBlock] = []
             for b2 in q2.cell_blocks:
-                subcell_table = _REFINE_SUBCELLS[b2.cell_type]
-                n_sub = subcell_table.shape[0]
-                new_cells = (
-                    b2.cells[:, subcell_table]
-                    .reshape(-1, b2.cell_type.n_vertices)
-                    .astype(np.int32)
-                )
+                if b2.cell_type == CellType.TETRAHEDRON:
+                    n_sub = 8
+                    if b2.n_cells == 0:
+                        new_cells = np.empty((0, 4), dtype=np.int32)
+                    else:
+                        v = q2.vertices
+                        c = b2.cells
+                        d_57 = np.sum((v[c[:, 5]] - v[c[:, 7]]) ** 2, axis=1)
+                        d_49 = np.sum((v[c[:, 4]] - v[c[:, 9]]) ** 2, axis=1)
+                        d_68 = np.sum((v[c[:, 6]] - v[c[:, 8]]) ** 2, axis=1)
+                        d_min = np.minimum(d_57, np.minimum(d_49, d_68))
+                        tol_d = 1e-12 * np.maximum(d_min, 1e-30)
+                        choice = np.where(
+                            d_57 <= d_min + tol_d,
+                            0,
+                            np.where(d_49 <= d_min + tol_d, 1, 2),
+                        )
+                        sub_tables = _TET_SUBCELL_TABLES[choice]  # (E, 8, 4)
+                        new_cells = np.take_along_axis(
+                            c[:, None, :], sub_tables, axis=2
+                        ).reshape(-1, 4).astype(np.int32)
+                else:
+                    subcell_table = _REFINE_SUBCELLS[b2.cell_type]
+                    n_sub = subcell_table.shape[0]
+                    new_cells = (
+                        b2.cells[:, subcell_table]
+                        .reshape(-1, b2.cell_type.n_vertices)
+                        .astype(np.int32)
+                    )
                 new_tags = (
                     None
                     if b2.cell_tags is None
@@ -1503,6 +2481,12 @@ def _resolve_x_split(
     return ix_split, np.concatenate([xs_left, xs_right])
 
 
+def _validate_degree(degree: int) -> int:
+    if isinstance(degree, bool) or not isinstance(degree, (int, np.integer)) or int(degree) < 1:
+        raise ValueError(f"Polynomial degree must be an integer >= 1, got {degree}.")
+    return int(degree)
+
+
 def unit_interval(
     nx: int,
     x0: float = 0.0,
@@ -1513,14 +2497,13 @@ def unit_interval(
     _validate_positive_ints(nx)
     if not (float(x1) > float(x0)):
         raise ValueError(f"x1 ({x1}) must be greater than x0 ({x0}).")
-    if degree not in (1, 2):
-        raise ValueError(f"Supported degrees are 1 and 2, got {degree}.")
+    deg = _validate_degree(degree)
 
     verts = np.linspace(float(x0), float(x1), nx + 1, dtype=np.float64)[:, None]
     idx = np.arange(nx, dtype=np.int32)
     cells = np.column_stack([idx, idx + 1])
     mesh = Mesh(vertices=verts, cells=cells, cell_type=CellType.INTERVAL, degree=1)
-    return mesh.to_quadratic() if degree == 2 else mesh
+    return mesh.to_degree(deg) if deg > 1 else mesh
 
 
 def rectangle_quad(
@@ -1532,8 +2515,7 @@ def rectangle_quad(
     """Create a positively oriented structured 2D quadrilateral mesh."""
     _validate_positive_ints(nx, ny)
     (x0, x1), (y0, y1) = _validate_bounds(bounds, 2)
-    if degree not in (1, 2):
-        raise ValueError(f"Supported degrees are 1 and 2, got {degree}.")
+    deg = _validate_degree(degree)
 
     xs = np.linspace(x0, x1, nx + 1, dtype=np.float64)
     ys = np.linspace(y0, y1, ny + 1, dtype=np.float64)
@@ -1550,7 +2532,7 @@ def rectangle_quad(
     cells = np.column_stack([n00, n10, n11, n01])
 
     mesh = Mesh(vertices=verts, cells=cells, cell_type=CellType.QUAD, degree=1)
-    return mesh.to_quadratic() if degree == 2 else mesh
+    return mesh.to_degree(deg) if deg > 1 else mesh
 
 
 unit_square_quad = rectangle_quad
@@ -1565,8 +2547,7 @@ def rectangle_tri(
     """Create a positively oriented structured 2D triangular mesh."""
     _validate_positive_ints(nx, ny)
     (x0, x1), (y0, y1) = _validate_bounds(bounds, 2)
-    if degree not in (1, 2):
-        raise ValueError(f"Supported degrees are 1 and 2, got {degree}.")
+    deg = _validate_degree(degree)
 
     xs = np.linspace(x0, x1, nx + 1, dtype=np.float64)
     ys = np.linspace(y0, y1, ny + 1, dtype=np.float64)
@@ -1588,7 +2569,7 @@ def rectangle_tri(
     cells[1::2] = t2
 
     mesh = Mesh(vertices=verts, cells=cells, cell_type=CellType.TRIANGLE, degree=1)
-    return mesh.to_quadratic() if degree == 2 else mesh
+    return mesh.to_degree(deg) if deg > 1 else mesh
 
 
 unit_square_tri = rectangle_tri
@@ -1601,24 +2582,10 @@ def rectangle_mixed_tri_quad(
     degree: int = 1,
     split_x: int | float | None = None,
 ) -> Mesh:
-    """Create a conforming 2D mixed mesh with ``QUAD`` on the left and ``TRIANGLE`` on the right.
-
-    Parameters
-    ----------
-    nx, ny : int
-        Number of grid subdivisions in x (``nx >= 2``) and y (``ny >= 1``).
-    bounds : ((x0, x1), (y0, y1))
-        Rectangular domain bounds.
-    degree : int, default 1
-        Polynomial degree (1 or 2).
-    split_x : int or float, optional
-        Column index in ``[1, nx - 1]`` or physical x-coordinate in ``(x0, x1)``
-        where the quad/triangle interface is placed (defaults to ``nx // 2``).
-    """
+    """Create a conforming 2D mixed mesh with ``QUAD`` on the left and ``TRIANGLE`` on the right."""
     _validate_positive_ints(nx, ny)
     (x0, x1), (y0, y1) = _validate_bounds(bounds, 2)
-    if degree not in (1, 2):
-        raise ValueError(f"Supported degrees are 1 and 2, got {degree}.")
+    deg = _validate_degree(degree)
 
     ix_split, xs = _resolve_x_split(nx, x0, x1, split_x)
     ys = np.linspace(y0, y1, ny + 1, dtype=np.float64)
@@ -1653,7 +2620,7 @@ def rectangle_mixed_tri_quad(
             CellBlock(cell_type=CellType.TRIANGLE, degree=1, cells=tri_cells),
         ],
     )
-    return mesh.to_quadratic() if degree == 2 else mesh
+    return mesh.to_degree(deg) if deg > 1 else mesh
 
 
 def box_hex(
@@ -1666,13 +2633,11 @@ def box_hex(
     """Create a positively oriented structured 3D hexahedral mesh."""
     _validate_positive_ints(nx, ny, nz)
     (x0, x1), (y0, y1), (z0, z1) = _validate_bounds(bounds, 3)
-    if degree not in (1, 2):
-        raise ValueError(f"Supported degrees are 1 and 2, got {degree}.")
+    deg = _validate_degree(degree)
 
     xs = np.linspace(x0, x1, nx + 1, dtype=np.float64)
     ys = np.linspace(y0, y1, ny + 1, dtype=np.float64)
     zs = np.linspace(z0, z1, nz + 1, dtype=np.float64)
-    # Vertex index: (k * (ny + 1) + j) * (nx + 1) + i
     zz, yy, xx = np.meshgrid(zs, ys, xs, indexing="ij")
     verts = np.column_stack([xx.ravel(), yy.ravel(), zz.ravel()])
 
@@ -1695,7 +2660,7 @@ def box_hex(
     cells = np.column_stack([n000, n100, n110, n010, n001, n101, n111, n011])
 
     mesh = Mesh(vertices=verts, cells=cells, cell_type=CellType.HEXAHEDRON, degree=1)
-    return mesh.to_quadratic() if degree == 2 else mesh
+    return mesh.to_degree(deg) if deg > 1 else mesh
 
 
 unit_cube_hex = box_hex
@@ -1711,8 +2676,7 @@ def box_tet(
     """Create a conforming, positively oriented 3D tetrahedral mesh (6-tet Kuhn split)."""
     _validate_positive_ints(nx, ny, nz)
     (x0, x1), (y0, y1), (z0, z1) = _validate_bounds(bounds, 3)
-    if degree not in (1, 2):
-        raise ValueError(f"Supported degrees are 1 and 2, got {degree}.")
+    deg = _validate_degree(degree)
 
     xs = np.linspace(x0, x1, nx + 1, dtype=np.float64)
     ys = np.linspace(y0, y1, ny + 1, dtype=np.float64)
@@ -1737,7 +2701,6 @@ def box_tet(
     n111 = n110 + stride_z
     n011 = n010 + stride_z
 
-    # 6 positively oriented Kuhn simplices per hexahedron (all share consistent face diagonals).
     tets = np.stack(
         [
             np.column_stack([n000, n100, n110, n111]),
@@ -1745,13 +2708,13 @@ def box_tet(
             np.column_stack([n000, n001, n101, n111]),
             np.column_stack([n000, n100, n111, n101]),
             np.column_stack([n000, n010, n111, n110]),
-            np.column_stack([n000, n001, n111, n011]),
+            np.column_stack([n000, n001, t_n111 := n111, n011]),
         ],
         axis=1,
     ).reshape(-1, 4)
 
     mesh = Mesh(vertices=verts, cells=tets, cell_type=CellType.TETRAHEDRON, degree=1)
-    return mesh.to_quadratic() if degree == 2 else mesh
+    return mesh.to_degree(deg) if deg > 1 else mesh
 
 
 unit_cube_tet = box_tet
@@ -1765,15 +2728,10 @@ def box_mixed_tet_hex(
     degree: int = 1,
     split_x: int | float | None = None,
 ) -> Mesh:
-    """Create a 3D mixed mesh with ``HEXAHEDRON`` on the left x-slab and 6-tet ``TETRAHEDRON`` on the right.
-
-    Shares all corner vertices (and edge midpoints plus quad face-center / tet
-    diagonal-midpoint nodes for ``degree=2``) along the internal x-interface.
-    """
+    """Create a 3D mixed mesh with ``HEXAHEDRON`` on the left x-slab and 6-tet ``TETRAHEDRON`` on the right."""
     _validate_positive_ints(nx, ny, nz)
     (x0, x1), (y0, y1), (z0, z1) = _validate_bounds(bounds, 3)
-    if degree not in (1, 2):
-        raise ValueError(f"Supported degrees are 1 and 2, got {degree}.")
+    deg = _validate_degree(degree)
 
     ix_split, xs = _resolve_x_split(nx, x0, x1, split_x)
     ys = np.linspace(y0, y1, ny + 1, dtype=np.float64)
@@ -1835,4 +2793,4 @@ def box_mixed_tet_hex(
             CellBlock(cell_type=CellType.TETRAHEDRON, degree=1, cells=tet_cells),
         ],
     )
-    return mesh.to_quadratic() if degree == 2 else mesh
+    return mesh.to_degree(deg) if deg > 1 else mesh

@@ -70,6 +70,16 @@ EXPECTED_FEMX_DISTRIBUTED_ALL = {
     "DistributedSolution",
     "DistributedLoadStepSolutions",
     "DistributedProblem",
+    "DistributedXFEMSpace",
+    "DistributedXFEMProblem",
+    "DistributedAdaptiveProblem",
+    "DistributedIncrementalProblem",
+    "distributed_kelly_error_estimator",
+    "distributed_zz_error_estimator",
+    "distributed_estimate_hp_smoothness",
+    "mark_elements_distributed",
+    "mark_hp_elements_distributed",
+    "transfer_distributed_solution",
 }
 
 

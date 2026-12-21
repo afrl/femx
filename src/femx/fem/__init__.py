@@ -31,6 +31,8 @@ from .bcs import (
     integrate_neumann_bc_dofs,
 )
 from .fields import FieldOutput
+from .hanging import build_hp_constraints
+from .incremental import IncrementalProblem, ReuseStats
 from .geometry import (
     ElementGeometry,
     FacetGeometry,
@@ -72,6 +74,9 @@ __all__ = [
     "PeriodicBC",
     "ConstraintReductionPlan",
     "ConstraintSystem",
+    "build_hp_constraints",
+    "ReuseStats",
+    "IncrementalProblem",
     "compile_dirichlet_bcs",
     "compile_dirichlet_values_jax",
     "integrate_neumann_bc",

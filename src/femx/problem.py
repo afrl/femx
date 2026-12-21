@@ -38,6 +38,9 @@ from jetsci.jax_newton_raph import (
 
 from .fem.assembly import (
     ElementContribution,
+    _region_slices_for_batch,
+    _slice_region_block_params,
+    _unpack_region_batch_state,
     assemble_element_stiffness_blocks,
     assemble_external_load,
     assemble_interior_body_load,
@@ -60,7 +63,7 @@ from .fem.bcs import (
     compile_dirichlet_bcs,
     compile_dirichlet_values_jax,
 )
-from .fem.fields import FieldOutput
+from .fem.fields import FieldOutput, _batch_cells_in_region
 from .fem.space import ElementBatch, FunctionSpace
 from .fem.sparse import SparsityPattern, apply_dirichlet_csr, build_coupled_sparsity_pattern
 from .mesh.io import write_vtu
@@ -378,6 +381,13 @@ class Solution:
         self,
     ) -> tuple[tuple[jax.Array, jax.Array, Any], ...]:
         """Return per-batch ``(u_q_b, grad_u_q_b, geom_b)`` across all ``space.batches``."""
+        if hasattr(self.space, "quadrature_primary_fields_batches"):
+            return self.space.quadrature_primary_fields_batches(
+                self.u_flat,
+                vertices=self.vertices,
+                basis_params=self.basis_params,
+                quad_params=self.quad_params,
+            )
         batches = self.space.batches
         n_batches = len(batches)
         is_mixed = self.space.is_mixed
@@ -505,7 +515,7 @@ class Solution:
                 for b_idx, (batch, (u_q, grad_u_q, geom)) in enumerate(zip(batches, batch_fields))
             ]
             if region is not None:
-                reg_blocks = self.space.mesh.block_cells_in_region(region)
+                reg_blocks = _batch_cells_in_region(self.space, region)
                 b_vals_r: list[jax.Array] = []
                 b_coords_r: list[jax.Array] = []
                 b_jxw_r: list[jax.Array] = []
@@ -540,9 +550,6 @@ class Solution:
                         f"Unknown derived quantity {name!r} for region {region!r} "
                         f"({type(block.physics).__name__}). Available: {tuple(b_specs.keys())}."
                     )
-                slice_map = {
-                    b_idx: (loc_np, loc_jax) for b_idx, loc_np, loc_jax in block.batch_slices
-                }
                 raw_vals: list[jax.Array | None] = [None] * n_batches
                 b_coords_r = []
                 b_jxw_r = []
@@ -554,17 +561,34 @@ class Solution:
                     is not PhysicsModel.evaluate_element_derived
                 )
                 for b_idx, (batch, (u_q, grad_u_q, geom)) in enumerate(zip(batches, batch_fields)):
-                    if b_idx not in slice_map or slice_map[b_idx][0].size == 0:
+                    matched = [
+                        (loc_np, loc_jax, rb_pos_np)
+                        for rb, loc_np, loc_jax, rb_pos_np in _region_slices_for_batch(
+                            self.physics, self.space, b_idx, batch
+                        )
+                        if rb.tag == block.tag
+                    ]
+                    if not matched or matched[0][0].size == 0:
                         empty_np = np.empty((0,), dtype=np.int32)
                         empty_j = jnp.asarray(empty_np, dtype=jnp.int32)
                         b_elem_idx.append(empty_np)
                         b_coords_r.append(geom.x_q[empty_j])
                         b_jxw_r.append(geom.JxW[empty_j])
                         continue
-                    loc_np, loc_jax = slice_map[b_idx]
+                    loc_np, loc_jax, rb_pos_np = matched[0]
                     n_quad = int(geom.JxW.shape[1])
-                    st_rb = self.physics._unpack_batch_block_state(
-                        self.state, self.space, b_idx, block, int(loc_np.shape[0]), n_quad
+                    st_rb = _unpack_region_batch_state(
+                        self.physics,
+                        self.state,
+                        self.space,
+                        b_idx,
+                        batch,
+                        block,
+                        int(loc_np.shape[0]),
+                        n_quad,
+                    )
+                    p_rb = _slice_region_block_params(
+                        block, p_map[block.key], rb_pos_np, n_quad
                     )
                     if use_ek:
                         u_eb = self.u[batch.cells[loc_jax]]
@@ -573,7 +597,7 @@ class Solution:
                             name,
                             u_eb,
                             verts_eff[batch.cells[loc_jax]],
-                            p_map[block.key],
+                            p_rb,
                             st_rb,
                             n_quad,
                         )
@@ -582,7 +606,7 @@ class Solution:
                             u_q[loc_jax],
                             grad_u_q[loc_jax],
                             geom.x_q[loc_jax],
-                            p_map[block.key],
+                            p_rb,
                             st_rb,
                         )
                     raw_vals[b_idx] = vals_b
@@ -615,12 +639,24 @@ class Solution:
             val_dtype = jnp.float64
             for b_idx, (batch, (u_q, grad_u_q, geom)) in enumerate(zip(batches, batch_fields)):
                 n_quad = int(geom.JxW.shape[1])
-                for rb, loc_np, loc_jax in self.physics.blocks_for_batch(b_idx):
+                for rb, loc_np, loc_jax, rb_pos_np in _region_slices_for_batch(
+                    self.physics, self.space, b_idx, batch
+                ):
                     rb_specs = rb.physics.derived_quantities()
                     if name not in rb_specs:
                         continue
-                    st_rb = self.physics._unpack_batch_block_state(
-                        self.state, self.space, b_idx, rb, int(loc_np.shape[0]), n_quad
+                    st_rb = _unpack_region_batch_state(
+                        self.physics,
+                        self.state,
+                        self.space,
+                        b_idx,
+                        batch,
+                        rb,
+                        int(loc_np.shape[0]),
+                        n_quad,
+                    )
+                    p_rb = _slice_region_block_params(
+                        rb, p_map[rb.key], rb_pos_np, n_quad
                     )
                     if rb.physics.uses_element_kernel and (
                         type(rb.physics).evaluate_element_derived
@@ -631,7 +667,7 @@ class Solution:
                             name,
                             self.u[batch.cells[loc_jax]],
                             verts_eff[batch.cells[loc_jax]],
-                            p_map[rb.key],
+                            p_rb,
                             st_rb,
                             n_quad,
                         )
@@ -640,7 +676,7 @@ class Solution:
                             u_q[loc_jax],
                             grad_u_q[loc_jax],
                             geom.x_q[loc_jax],
-                            p_map[rb.key],
+                            p_rb,
                             st_rb,
                         )
                     b_val_shape = tuple(int(s) for s in vals_rb.shape[2:])
@@ -695,7 +731,7 @@ class Solution:
             for b_idx, (u_q, grad_u_q, geom) in enumerate(batch_fields)
         ]
         if region is not None:
-            reg_blocks = self.space.mesh.block_cells_in_region(region)
+            reg_blocks = _batch_cells_in_region(self.space, region)
             b_vals_r = []
             b_coords_r = []
             b_jxw_r = []
@@ -1204,6 +1240,7 @@ class Problem:
         *,
         contributions: Sequence[ElementContribution] = (),
         initializer: Any = None,
+        enforce_hanging_constraints: bool = True,
     ) -> None:
         if space.n_components != physics.n_components:
             raise ValueError(
@@ -1220,7 +1257,24 @@ class Problem:
         self.dirichlet_bcs = tuple(dirichlet_bcs)
         self.neumann_bcs = tuple(neumann_bcs)
         self.body_force = body_force
-        self.constraints = () if constraints is None else tuple(constraints)
+        self.enforce_hanging_constraints: bool = bool(enforce_hanging_constraints)
+        hang_mpcs: tuple[MultiPointConstraint, ...] = (
+            tuple(getattr(space, "hanging_constraints", ()))
+            if self.enforce_hanging_constraints
+            else ()
+        )
+        raw_user_c = () if constraints is None else tuple(constraints)
+        if hang_mpcs:
+            hang_set = set(hang_mpcs)
+            user_only = tuple(
+                c
+                for c in raw_user_c
+                if not (isinstance(c, MultiPointConstraint) and c in hang_set)
+            )
+            self.constraints = (*hang_mpcs, *user_only)
+        else:
+            user_only = raw_user_c
+            self.constraints = raw_user_c
         self.contributions: tuple[ElementContribution, ...] = tuple(contributions)
         self.initializer: Any = initializer
 
@@ -1228,7 +1282,12 @@ class Problem:
             space, self.dirichlet_bcs
         )
         self._constraint_system: ConstraintSystem | None = (
-            ConstraintSystem.from_bcs(space, self.dirichlet_bcs, self.constraints)
+            ConstraintSystem.from_bcs(
+                space,
+                self.dirichlet_bcs,
+                user_only,
+                hanging_constraints=hang_mpcs,
+            )
             if self.constraints
             else None
         )
@@ -1429,21 +1488,47 @@ class Problem:
                 and bool(jnp.any(self._dirichlet.values != 0.0))
             )
 
+        hang_mpcs = (
+            tuple(getattr(self.space, "hanging_constraints", ()))
+            if self.enforce_hanging_constraints
+            else ()
+        )
         constraints_changed = False
         if constraints is not None:
-            new_constraints = tuple(constraints)
-            if not _constraints_equal(new_constraints, self.constraints):
-                self.constraints = new_constraints
+            raw_new = tuple(constraints)
+            if hang_mpcs:
+                hang_set = set(hang_mpcs)
+                user_only = tuple(
+                    c
+                    for c in raw_new
+                    if not (isinstance(c, MultiPointConstraint) and c in hang_set)
+                )
+                merged_new = (*hang_mpcs, *user_only)
+            else:
+                merged_new = raw_new
+            if not _constraints_equal(merged_new, self.constraints):
+                self.constraints = merged_new
                 constraints_changed = True
 
         if constraints_changed or (self.constraints and dirichlet_updated):
-            self._constraint_system = (
-                ConstraintSystem.from_bcs(
-                    self.space, self.dirichlet_bcs, self.constraints
+            if self.constraints:
+                if hang_mpcs:
+                    hang_set = set(hang_mpcs)
+                    cur_user = tuple(
+                        c
+                        for c in self.constraints
+                        if not (isinstance(c, MultiPointConstraint) and c in hang_set)
+                    )
+                else:
+                    cur_user = self.constraints
+                self._constraint_system = ConstraintSystem.from_bcs(
+                    self.space,
+                    self.dirichlet_bcs,
+                    cur_user,
+                    hanging_constraints=hang_mpcs,
                 )
-                if self.constraints
-                else None
-            )
+            else:
+                self._constraint_system = None
             self._constraint_reduction_plan = None
             self._amg_hierarchy_cache.clear()
             self._jit_cache.clear()
@@ -1486,6 +1571,23 @@ class Problem:
         if not self.physics.is_stateful:
             return None
         if isinstance(self.physics, RegionPhysics):
+            if any(hasattr(b, "global_cell_indices") for b in self.space.batches):
+                out_st: dict[str | int, Any] = {}
+                for rb in self.physics.blocks:
+                    if not rb.physics.is_stateful:
+                        out_st[rb.key] = None
+                    else:
+                        st_b_map: dict[int, Any] = {}
+                        for b_idx, batch in enumerate(self.space.batches):
+                            for rb_i, loc_np, _, _ in _region_slices_for_batch(
+                                self.physics, self.space, b_idx, batch
+                            ):
+                                if rb_i.tag == rb.tag:
+                                    st_b_map[b_idx] = rb.physics.init_state(
+                                        int(loc_np.shape[0]), batch.n_quad_points
+                                    )
+                        out_st[rb.key] = st_b_map
+                return out_st
             return self.physics.init_state_for_space(self.space)
         if not self.space.is_mixed:
             return self.physics.init_state(

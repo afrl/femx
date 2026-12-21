@@ -352,9 +352,16 @@ def test_mixed_2d_refine_preserves_geometry_conformity_and_tags(degree: int) -> 
     left_tagged = fine.facets_with_tag("left")
     assert left_tagged.shape == (4, degree + 1)
 
-    # Tet+hex refine must raise NotImplementedError.
-    with pytest.raises(NotImplementedError):
-        box_mixed_tet_hex(2, 1, 1, degree=degree).refine(1)
+    # 3D Tet+hex refine subdivides 1-to-8 while preserving positive Jacobians and volume.
+    mixed_3d = box_mixed_tet_hex(2, 1, 1, degree=degree)
+    vol_3d_coarse, _ = _compute_mixed_volume_and_min_det(mixed_3d)
+    fine_3d = mixed_3d.refine(1)
+    assert fine_3d.is_mixed
+    assert fine_3d.degree == degree
+    assert fine_3d.n_cells == 8 * mixed_3d.n_cells
+    vol_3d_fine, min_det_3d = _compute_mixed_volume_and_min_det(fine_3d)
+    assert min_det_3d > 0.0
+    np.testing.assert_allclose(vol_3d_fine, vol_3d_coarse, rtol=1e-13)
 
 
 # ---------------------------------------------------------------------------

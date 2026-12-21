@@ -247,8 +247,9 @@ def test_quadrature_exactness_and_positivity(cell_type: CellType, degree: int) -
 
 
 def test_reference_validation_and_integrity() -> None:
+    assert get_reference_element(CellType.TRIANGLE, degree=3).n_nodes == 10
     with pytest.raises(ValueError):
-        get_reference_element(CellType.TRIANGLE, degree=3)
+        get_reference_element(CellType.TRIANGLE, degree=0)
     with pytest.raises(ValueError):
         make_quadrature(CellType.QUAD, degree=-1)
     with pytest.raises(ValueError):

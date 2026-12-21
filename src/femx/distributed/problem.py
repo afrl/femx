@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Iterator, Mapping, Sequence as ABCSequence
+import copy
 from dataclasses import dataclass
 import inspect
 import math
@@ -923,7 +924,7 @@ def _reconstruct_global_mesh_and_space(
         zip(
             sub.active_global_block_indices,
             sub.mesh.cell_blocks,
-            ls.batches,
+            space.base_batches,
             sub.global_block_cell_ids,
         )
     ):
@@ -1068,6 +1069,67 @@ def _reconstruct_global_mesh_and_space(
         tb_arg = tb_map if tb_map else None
         vb_arg = vb_map if vb_map else None
 
+    dyn_g_verts = (
+        jnp.asarray(g_verts_np, dtype=jnp.float64)
+        if local_vertices is not None
+        else None
+    )
+    if space.is_xfem:
+        g_xfem_cached = getattr(space, "_global_xfem_space", None)
+        if g_xfem_cached is not None and local_vertices is None:
+            return g_xfem_cached.mesh, g_xfem_cached, None  # type: ignore[return-value]
+        from ..xfem.enrichment import CustomEnrichment, RidgeEnrichment
+        from ..xfem.space import XFEMSpace
+
+        g_enrs = []
+        for e_i, enr_loc in enumerate(ls.enrichments):  # type: ignore[attr-defined]
+            enr_g = copy.copy(enr_loc)
+            enr_g._source_enrichment_id = getattr(
+                enr_loc, "_source_enrichment_id", id(enr_loc)
+            )
+            if isinstance(enr_g, RidgeEnrichment):
+                enr_g._cut_corner_mask = None
+                enr_g._active_elem_mask = None
+                enr_g._hex_split_map = {}
+            elif isinstance(enr_g, CustomEnrichment):
+                if enr_g.is_cell_local:
+                    act_e = [
+                        int(rec.element_id)
+                        for rec in space.global_enrichment_records
+                        if int(rec.enrichment_index) == e_i and int(rec.element_id) >= 0
+                    ]
+                    enr_g.elements = np.asarray(act_e, dtype=np.int32)
+                elif enr_g.node_selector is not None and not callable(enr_g.node_selector):
+                    act_v = [
+                        int(rec.node_id)
+                        for rec in space.global_enrichment_records
+                        if int(rec.enrichment_index) == e_i and int(rec.node_id) >= 0
+                    ]
+                    enr_g.node_selector = np.asarray(act_v, dtype=np.int32)
+                    enr_g.elements = None
+                elif enr_g.elements is not None:
+                    act_v = [
+                        int(rec.node_id)
+                        for rec in space.global_enrichment_records
+                        if int(rec.enrichment_index) == e_i and int(rec.node_id) >= 0
+                    ]
+                    enr_g.node_selector = np.asarray(act_v, dtype=np.int32)
+                    enr_g.elements = None
+            g_enrs.append(enr_g)
+
+        ls_list = ls.level_sets  # type: ignore[attr-defined]
+        g_xfem = XFEMSpace(
+            g_mesh,
+            n_components=space.n_components,
+            enrichments=g_enrs,
+            level_set=ls_list[0] if len(ls_list) == 1 else (ls_list[0] if ls_list else None),
+            n_subrefinements=ls.n_subrefinements,  # type: ignore[attr-defined]
+            snap_tol=ls._snap_tol,  # type: ignore[attr-defined]
+            enforce_hanging_constraints=space.enforce_hanging_constraints,
+            hierarchy=space.hierarchy,
+        )
+        return g_mesh, g_xfem, dyn_g_verts  # type: ignore[return-value]
+
     g_space = FunctionSpace(
         g_mesh,
         n_components=space.n_components,
@@ -1080,11 +1142,8 @@ def _reconstruct_global_mesh_and_space(
         validate_basis=False,
         validate_quadrature=False,
         hessian_tol=ls.hessian_tol,
-    )
-    dyn_g_verts = (
-        jnp.asarray(g_verts_np, dtype=jnp.float64)
-        if local_vertices is not None
-        else None
+        enforce_hanging_constraints=space.enforce_hanging_constraints,
+        hierarchy=space.hierarchy,
     )
     return g_mesh, g_space, dyn_g_verts
 
@@ -1095,6 +1154,20 @@ def _unwrap_global_physics_for_mesh(
     g_mesh: Mesh,
     g_space: FunctionSpace,
 ) -> PhysicsModel:
+    if type(adapted_physics).__name__ == "BimaterialPhysics":
+        from ..xfem.interface import BimaterialPhysics
+
+        orig_neg = getattr(orig_physics, "physics_neg", adapted_physics.physics_neg)  # type: ignore[attr-defined]
+        orig_pos = getattr(orig_physics, "physics_pos", adapted_physics.physics_pos)  # type: ignore[attr-defined]
+        return BimaterialPhysics(
+            _unwrap_global_physics_for_mesh(
+                adapted_physics.physics_neg, orig_neg, g_mesh, g_space  # type: ignore[attr-defined]
+            ),
+            _unwrap_global_physics_for_mesh(
+                adapted_physics.physics_pos, orig_pos, g_mesh, g_space  # type: ignore[attr-defined]
+            ),
+            adapted_physics.level_set,  # type: ignore[attr-defined]
+        )
     if isinstance(adapted_physics, SubdomainElementKernelPhysics):
         return adapted_physics.base_physics
     if isinstance(adapted_physics, SubdomainRegionPhysics):
@@ -1198,6 +1271,150 @@ def _reconstruct_global_state_and_interior(
     # Reconstruct quadrature state
     if state is None or not adapted_physics.is_stateful:
         return None, g_u_int
+
+    if space.is_xfem:
+        def _scatter_xfem_batch_state(
+            tmpl_tree: Any,
+            target_gcids: np.ndarray,
+            all_pkts: Sequence[Sequence[tuple[np.ndarray, Any]]],
+        ) -> Any:
+            tmpl_leaves, tmpl_def = jax.tree_util.tree_flatten(
+                tmpl_tree, is_leaf=lambda x: x is None
+            )
+            bufs = [
+                None if lf is None else np.zeros_like(np.asarray(lf))
+                for lf in tmpl_leaves
+            ]
+            gc_to_pos = {
+                int(gc): pos for pos, gc in enumerate(target_gcids.tolist())
+            }
+            for r_pkts in all_pkts:
+                for cids_r, st_r in r_pkts:
+                    hits = [
+                        (src_i, gc_to_pos[int(gc)])
+                        for src_i, gc in enumerate(cids_r.tolist())
+                        if int(gc) in gc_to_pos
+                    ]
+                    if not hits:
+                        continue
+                    s_idx = np.array([h[0] for h in hits], dtype=np.int32)
+                    d_idx = np.array([h[1] for h in hits], dtype=np.int32)
+                    src_leaves, _ = jax.tree_util.tree_flatten(
+                        st_r, is_leaf=lambda x: x is None
+                    )
+                    for k, dst_buf in enumerate(bufs):
+                        if dst_buf is None or src_leaves[k] is None:
+                            continue
+                        s_arr = np.asarray(src_leaves[k])[s_idx]
+                        if (
+                            dst_buf.ndim >= 2
+                            and s_arr.ndim == dst_buf.ndim
+                            and s_arr.shape[1] != dst_buf.shape[1]
+                        ):
+                            q_min = min(int(s_arr.shape[1]), int(dst_buf.shape[1]))
+                            dst_buf[d_idx, :q_min] = s_arr[:, :q_min]
+                        else:
+                            dst_buf[d_idx] = s_arr
+            return jax.tree_util.tree_unflatten(
+                tmpl_def, [None if b is None else jnp.asarray(b) for b in bufs]
+            )
+
+        ls_xfem = space.local_space
+        if isinstance(adapted_physics, SubdomainRegionPhysics) and isinstance(
+            g_physics, RegionPhysics
+        ):
+            g_state_reg_x: dict[str | int, Any] = {}
+            tags_g = (
+                np.asarray(g_space.mesh.cell_tags, dtype=np.int32)
+                if g_space.mesh.cell_tags is not None
+                else np.empty((0,), dtype=np.int32)
+            )
+            for rb_loc in adapted_physics.blocks:
+                rb_glob = g_physics.resolve_block(rb_loc.key)
+                if not rb_loc.physics.is_stateful:
+                    g_state_reg_x[rb_loc.key] = None
+                    continue
+                st_sub = state[rb_loc.key] if isinstance(state, Mapping) else None
+                my_r_pkts: list[tuple[np.ndarray, Any]] = []
+                if st_sub is not None:
+                    for b_i, loc_np, _ in rb_loc.batch_slices:
+                        if loc_np.size == 0:
+                            continue
+                        my_st_b = (
+                            (st_sub.get(b_i) if isinstance(st_sub, Mapping) else None)
+                            if ls_xfem.is_mixed
+                            else st_sub
+                        )
+                        if my_st_b is None:
+                            continue
+                        loc_b = ls_xfem.batches[b_i]
+                        gc_b = sub.global_cell_ids[
+                            np.asarray(loc_b.global_cell_indices, dtype=np.int32)[loc_np]
+                        ].astype(np.int32)
+                        host_st = jax.tree_util.tree_map(
+                            lambda x: None if x is None else np.asarray(x),
+                            my_st_b,
+                            is_leaf=lambda x: x is None,
+                        )
+                        my_r_pkts.append((gc_b, host_st))
+                all_r_pkts = _allgather_pyobj(comm, my_r_pkts)
+                if not g_space.is_mixed:
+                    q_g0 = g_space.batches[0].n_quad_points if g_space.batches else 1
+                    tmpl_r = rb_glob.physics.init_state(rb_glob.n_elements, q_g0)
+                    g_state_reg_x[rb_loc.key] = _scatter_xfem_batch_state(
+                        tmpl_r, rb_glob.elem_idx_np, all_r_pkts
+                    )
+                else:
+                    b_out_x: dict[int, Any] = {}
+                    for gb_idx, g_batch in enumerate(g_space.batches):
+                        gc_gb = np.asarray(g_batch.global_cell_indices, dtype=np.int32)
+                        gloc_np = (
+                            np.flatnonzero(tags_g[gc_gb] == rb_glob.tag).astype(np.int32)
+                            if tags_g.size > 0
+                            else np.empty((0,), dtype=np.int32)
+                        )
+                        tmpl_rb = rb_glob.physics.init_state(
+                            int(gloc_np.shape[0]), g_batch.n_quad_points
+                        )
+                        b_out_x[gb_idx] = _scatter_xfem_batch_state(
+                            tmpl_rb, gc_gb[gloc_np], all_r_pkts
+                        )
+                    g_state_reg_x[rb_loc.key] = b_out_x
+            return g_state_reg_x, g_u_int
+
+        my_xfem_pkts: list[tuple[np.ndarray, Any]] = []
+        for b_i, loc_b in enumerate(ls_xfem.batches):
+            if loc_b.n_elements == 0:
+                continue
+            st_b = (
+                state[b_i]
+                if (ls_xfem.is_mixed and isinstance(state, (tuple, list)))
+                else state
+            )
+            if st_b is None:
+                continue
+            gc_b = sub.global_cell_ids[
+                np.asarray(loc_b.global_cell_indices, dtype=np.int32)
+            ].astype(np.int32)
+            host_st = jax.tree_util.tree_map(
+                lambda x: None if x is None else np.asarray(x),
+                st_b,
+                is_leaf=lambda x: x is None,
+            )
+            my_xfem_pkts.append((gc_b, host_st))
+        all_xfem_pkts = _allgather_pyobj(comm, my_xfem_pkts)
+        g_xfem_states = [
+            _scatter_xfem_batch_state(
+                g_physics.init_state(g_batch.n_elements, g_batch.n_quad_points),
+                np.asarray(g_batch.global_cell_indices, dtype=np.int32),
+                all_xfem_pkts,
+            )
+            for g_batch in g_space.batches
+        ]
+        return (
+            (g_xfem_states[0] if not g_space.is_mixed else tuple(g_xfem_states)),
+            g_u_int,
+        )
 
     if isinstance(adapted_physics, SubdomainRegionPhysics) and isinstance(
         g_physics, RegionPhysics
@@ -1461,6 +1678,13 @@ class DistributedSolution:
         verts_loc = resolve_subdomain_vertices(self.vertices, self.space)
         bp_unwrapped = unwrap_subdomain_batch_pytree(self.basis_params, self.space)
         qp_unwrapped = unwrap_subdomain_batch_pytree(self.quad_params, self.space)
+        if hasattr(ls, "quadrature_primary_fields_batches"):
+            return u_nodal, ls.quadrature_primary_fields_batches(  # type: ignore[attr-defined]
+                u_ls,
+                vertices=verts_loc,
+                basis_params=bp_unwrapped,
+                quad_params=qp_unwrapped,
+            )
 
         out: list[tuple[jax.Array, jax.Array, Any]] = []
         for b_idx, batch in enumerate(batches):
@@ -2233,6 +2457,22 @@ def _adapt_surrogate_solver_config(
 
 def _extract_space_kwargs_from_global_space(g_space: FunctionSpace) -> dict[str, Any]:
     """Extract constructor kwargs reproducing ``g_space`` on a :class:`DistributedFunctionSpace`."""
+    if getattr(g_space, "is_xfem", False) or hasattr(g_space, "enrichment_records"):
+        base_kw = _extract_space_kwargs_from_global_space(g_space.base_space)  # type: ignore[attr-defined]
+        ls_list = g_space.level_sets  # type: ignore[attr-defined]
+        return {
+            **base_kw,
+            "enrichments": g_space.enrichments,  # type: ignore[attr-defined]
+            "level_set": ls_list[0] if len(ls_list) == 1 else (ls_list[0] if ls_list else None),
+            "n_subrefinements": g_space.n_subrefinements,  # type: ignore[attr-defined]
+            "snap_tol": g_space._snap_tol,  # type: ignore[attr-defined]
+            "enforce_hanging_constraints": getattr(
+                g_space, "enforce_hanging_constraints", True
+            ),
+            "hierarchy": getattr(g_space, "hierarchy", None),
+            "global_xfem_space": g_space,
+        }
+
     batches = g_space.batches
     is_mixed = g_space.is_mixed
     if not is_mixed:
@@ -2249,6 +2489,10 @@ def _extract_space_kwargs_from_global_space(g_space: FunctionSpace) -> dict[str,
             "validate_basis": False,
             "validate_quadrature": False,
             "hessian_tol": g_space.hessian_tol,
+            "enforce_hanging_constraints": getattr(
+                g_space, "enforce_hanging_constraints", True
+            ),
+            "hierarchy": getattr(g_space, "hierarchy", None),
         }
 
     elem_map: dict[tuple[CellType, int], Any] = {}
@@ -2283,6 +2527,10 @@ def _extract_space_kwargs_from_global_space(g_space: FunctionSpace) -> dict[str,
         "validate_basis": False,
         "validate_quadrature": False,
         "hessian_tol": g_space.hessian_tol,
+        "enforce_hanging_constraints": getattr(
+            g_space, "enforce_hanging_constraints", True
+        ),
+        "hierarchy": getattr(g_space, "hierarchy", None),
     }
 
 
@@ -2319,6 +2567,7 @@ class DistributedProblem:
         *,
         contributions: Sequence[ElementContribution] = (),
         initializer: Any = None,
+        enforce_hanging_constraints: bool = True,
         bcs_are_global: bool = False,
         constraints_are_global: bool | None = None,
         contributions_are_global: bool | None = None,
@@ -2345,9 +2594,28 @@ class DistributedProblem:
         self.dirichlet_bcs: tuple[DirichletBC, ...] = tuple(dirichlet_bcs)
         self.neumann_bcs: tuple[NeumannBC, ...] = tuple(neumann_bcs)
         self.body_force: Any = body_force
-        self.constraints: tuple[MultiPointConstraint | PeriodicBC, ...] = (
-            () if constraints is None else tuple(constraints)
+        self.enforce_hanging_constraints: bool = bool(enforce_hanging_constraints)
+        hang_mpcs: tuple[MultiPointConstraint, ...] = (
+            tuple(space.hanging_constraints)
+            if self.enforce_hanging_constraints
+            else ()
         )
+        raw_user_c = () if constraints is None else tuple(constraints)
+        if hang_mpcs:
+            hang_set = set(hang_mpcs)
+            user_only = tuple(
+                c
+                for c in raw_user_c
+                if not (isinstance(c, MultiPointConstraint) and c in hang_set)
+            )
+            self.constraints: tuple[MultiPointConstraint | PeriodicBC, ...] = (
+                *hang_mpcs,
+                *user_only,
+            )
+        else:
+            user_only = raw_user_c
+            self.constraints = raw_user_c
+        self._user_constraints: tuple[MultiPointConstraint | PeriodicBC, ...] = user_only
         self._orig_contributions: tuple[ElementContribution, ...] = tuple(contributions)
         self._adapted_contributions: tuple[ElementContribution, ...] = (
             adapt_contributions_for_subdomain(
@@ -2371,13 +2639,17 @@ class DistributedProblem:
 
         any_constraints = any(
             int(cnt) > 0
-            for cnt in _allgather_pyobj(self._comm, len(self.constraints))
+            for cnt in _allgather_pyobj(
+                self._comm,
+                len(self.constraints) + len(self._dirichlet.global_trace_mpcs),
+            )
         )
         self._constraint_plan: DistributedConstraintPlan | None = (
             DistributedConstraintPlan.from_bcs(
                 space,
                 self._dirichlet,
-                self.constraints,
+                self._user_constraints,
+                hanging_constraints=hang_mpcs,
                 constraints_are_global=self._constraints_are_global,
                 extra_part_dof_blocks=[c.elem_dofs_np for c in self._adapted_contributions],
             )
@@ -2443,12 +2715,17 @@ class DistributedProblem:
                 f"DistributedProblem.from_problem expected a femx.Problem, got {type(problem).__name__}."
             )
         if decomposition is not None:
-            if len(decomposition.subdomains) != int(comm.size):
+            subs_seq = (
+                decomposition.subdomains
+                if hasattr(decomposition, "subdomains")
+                else tuple(decomposition)
+            )
+            if len(subs_seq) != int(comm.size):
                 raise ValueError(
-                    f"DomainDecomposition has {len(decomposition.subdomains)} parts, "
+                    f"DomainDecomposition has {len(subs_seq)} parts, "
                     f"expected comm.size={comm.size}."
                 )
-            dd = decomposition
+            sub = subs_seq[int(comm.rank)]
         else:
             if int(comm.size) == 1:
                 dd = decompose_mesh(
@@ -2469,8 +2746,7 @@ class DistributedProblem:
                     else None
                 )
                 dd = comm.bcast_pyobj(dd_root, root=0)
-
-        sub = dd.subdomain(int(comm.rank))
+            sub = dd.subdomain(int(comm.rank))
         extra_v = collect_contribution_extra_halo_vertices(
             sub,
             problem.contributions,
@@ -2490,15 +2766,24 @@ class DistributedProblem:
             n_components=problem.space.n_components,
             **sp_kwargs,
         )
+        orig_hang = set(getattr(problem.space, "hanging_constraints", ()))
+        user_constraints = tuple(
+            c
+            for c in problem.constraints
+            if not (isinstance(c, MultiPointConstraint) and c in orig_hang)
+        )
         return cls(
             dspace,
             problem.physics,
             dirichlet_bcs=problem.dirichlet_bcs,
             neumann_bcs=problem.neumann_bcs,
             body_force=problem.body_force,
-            constraints=problem.constraints,
+            constraints=user_constraints,
             contributions=problem.contributions,
             initializer=problem.initializer,
+            enforce_hanging_constraints=getattr(
+                problem, "enforce_hanging_constraints", True
+            ),
             bcs_are_global=True,
             constraints_are_global=True,
             contributions_are_global=True,
@@ -2519,6 +2804,7 @@ class DistributedProblem:
         constraints: Sequence[MultiPointConstraint | PeriodicBC] | None = None,
         contributions: Sequence[ElementContribution] = (),
         initializer: Any = None,
+        enforce_hanging_constraints: bool = True,
         bcs_are_global: bool = False,
         constraints_are_global: bool | None = None,
         contributions_are_global: bool | None = None,
@@ -2543,6 +2829,13 @@ class DistributedProblem:
                     continue
                 if contributions_are_global is not None:
                     is_gc = bool(contributions_are_global)
+                elif hasattr(c_item, "to_batch_contributions"):
+                    c_sp = getattr(c_item, "space", None)
+                    is_gc = bool(
+                        c_sp is not None
+                        and c_sp.mesh is not subdomain.mesh
+                        and c_sp.mesh is not sub.mesh
+                    )
                 else:
                     c_mesh = getattr(c_item, "mesh", None)
                     if c_mesh is subdomain.mesh or c_mesh is sub.mesh:
@@ -2584,6 +2877,7 @@ class DistributedProblem:
                 )
 
         kw = dict(space_kwargs) if space_kwargs is not None else {}
+        kw.setdefault("enforce_hanging_constraints", enforce_hanging_constraints)
         dspace = DistributedFunctionSpace(sub, comm, n_components=u_comp, **kw)
         return cls(
             dspace,
@@ -2594,6 +2888,7 @@ class DistributedProblem:
             constraints=constraints,
             contributions=contributions,
             initializer=initializer,
+            enforce_hanging_constraints=enforce_hanging_constraints,
             bcs_are_global=bcs_are_global,
             constraints_are_global=constraints_are_global,
             contributions_are_global=contributions_are_global,
@@ -2613,7 +2908,9 @@ class DistributedProblem:
                 if b.learned_quadrature is None
                 else b.learned_quadrature.default_params(),
             )
-            for gb_idx, b in zip(sub.active_global_block_indices, self._space.batches)
+            for gb_idx, b in zip(
+                sub.active_global_block_indices, self._space.base_batches
+            )
         ]
         all_entries = _allgather_pyobj(self._comm, loc_entries)
         gb_keys: list[tuple[CellType, int] | None] = [None] * n_gb
@@ -2693,7 +2990,7 @@ class DistributedProblem:
                 b.trial_basis == b.test_basis
                 and not (b.trial_basis is not None and b.trial_basis.is_solution_dependent)
             )
-            for b in self._space.batches
+            for b in self._space.base_batches
         )
         loc_is_lin = bool(
             self._adapted_physics.is_linear
@@ -2713,7 +3010,7 @@ class DistributedProblem:
         loc_sol_dep = bool(self._space.has_solution_dependent_basis)
         loc_nz_dir = bool(self._dirichlet.has_nonzero_global)
         loc_cond_int = bool(self._space.has_condensed_interior)
-        loc_is_pg = bool(self._space.local_space.is_petrov_galerkin)
+        loc_is_pg = bool(self._space._base_local_space.is_petrov_galerkin)
         loc_n_glob = int(self._space.n_dofs_global)
         loc_n_red = (
             int(self._constraint_plan.n_reduced_global)
@@ -2887,8 +3184,8 @@ class DistributedProblem:
         return init_subdomain_physics_state(self._space, self._adapted_physics)
 
     def default_contrib_params(self) -> tuple[Any, ...]:
-        """Return replicated default parameter PyTrees for ``self.contributions``."""
-        return tuple(c.default_params() for c in self._orig_contributions)
+        """Return replicated default parameter PyTrees for ``self.adapted_contributions``."""
+        return tuple(c.default_params() for c in self._adapted_contributions)
 
     def init_contrib_states(self) -> tuple[Any, ...]:
         """Allocate initial rank-local internal states for ``self.adapted_contributions``."""
@@ -2923,13 +3220,29 @@ class DistributedProblem:
             return ()
         if contrib_params is None:
             return self.default_contrib_params()
+        if len(contrib_params) == len(self._orig_contributions) and len(
+            self._orig_contributions
+        ) != n_c:
+            exp_p: list[Any] = []
+            for c_orig, p_item in zip(self._orig_contributions, contrib_params):
+                if hasattr(c_orig, "to_batch_contributions"):
+                    sub_cs = c_orig.to_batch_contributions()  # type: ignore[attr-defined]
+                    exp_p.extend(
+                        [sc.default_params() if p_item is None else p_item for sc in sub_cs]
+                    )
+                else:
+                    exp_p.append(c_orig.default_params() if p_item is None else p_item)
+            while len(exp_p) < n_c:
+                exp_p.append(self._adapted_contributions[len(exp_p)].default_params())
+            if len(exp_p) == n_c:
+                return tuple(exp_p)
         if len(contrib_params) != n_c:
             raise ValueError(
                 f"Expected {n_c} contrib_params entries, got {len(contrib_params)}."
             )
         return tuple(
-            c_orig.default_params() if p is None else p
-            for c_orig, p in zip(self._orig_contributions, contrib_params)
+            c_ad.default_params() if p is None else p
+            for c_ad, p in zip(self._adapted_contributions, contrib_params)
         )
 
     def _resolve_contrib_states(
@@ -3357,18 +3670,38 @@ class DistributedProblem:
             )
 
         constraints_changed = False
+        hang_mpcs_upd: tuple[MultiPointConstraint, ...] = (
+            tuple(self._space.hanging_constraints)
+            if self.enforce_hanging_constraints
+            else ()
+        )
         if constraints is not None:
-            new_c = tuple(constraints)
+            raw_new_c = tuple(constraints)
+            if hang_mpcs_upd:
+                hang_set_u = set(hang_mpcs_upd)
+                new_user_c = tuple(
+                    c
+                    for c in raw_new_c
+                    if not (isinstance(c, MultiPointConstraint) and c in hang_set_u)
+                )
+                new_c = (*hang_mpcs_upd, *new_user_c)
+            else:
+                new_user_c = raw_new_c
+                new_c = raw_new_c
             loc_cc = not _constraints_equal(new_c, self.constraints)
             constraints_changed = any(
                 bool(f) for f in _allgather_pyobj(self._comm, loc_cc)
             )
             if constraints_changed:
+                self._user_constraints = new_user_c
                 self.constraints = new_c
 
         any_constraints = any(
             int(cnt) > 0
-            for cnt in _allgather_pyobj(self._comm, len(self.constraints))
+            for cnt in _allgather_pyobj(
+                self._comm,
+                len(self.constraints) + len(self._dirichlet.global_trace_mpcs),
+            )
         )
         had_constraints = self._constraint_plan is not None
         if constraints_changed or (any_constraints and dir_updated) or (had_constraints != any_constraints):
@@ -3377,7 +3710,8 @@ class DistributedProblem:
                 DistributedConstraintPlan.from_bcs(
                     self._space,
                     self._dirichlet,
-                    self.constraints,
+                    self._user_constraints,
+                    hanging_constraints=hang_mpcs_upd,
                     constraints_are_global=self._constraints_are_global,
                     extra_part_dof_blocks=[
                         c.elem_dofs_np for c in self._adapted_contributions
@@ -3544,6 +3878,7 @@ class DistributedProblem:
             )
             if (
                 not self._has_condensed_interior
+                and not self._has_contributions
                 and dirichlet_values is None
                 and not self._has_nonzero_dirichlet
             ):
@@ -4880,7 +5215,9 @@ class DistributedProblem:
                     u0_own,
                     verts_arr,
                     skip_dirichlet_lift=(
-                        dirichlet_values is None and not self._has_nonzero_dirichlet
+                        dirichlet_values is None
+                        and not self._has_nonzero_dirichlet
+                        and not self._has_contributions
                     ),
                 )
         else:

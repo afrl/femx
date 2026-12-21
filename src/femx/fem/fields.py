@@ -17,11 +17,44 @@ def _in_jax_trace() -> bool:
     return isinstance(jnp.zeros((), dtype=jnp.float32), jax.core.Tracer)
 
 
+def _has_batch_global_cell_indices(space: FunctionSpace) -> bool:
+    return any(hasattr(b, "global_cell_indices") for b in space.batches)
+
+
+def _batch_cells_in_region(
+    space: FunctionSpace, region: str | int
+) -> tuple[np.ndarray, ...]:
+    """Return per-batch local ``int32`` indices of elements belonging to ``region``."""
+    if not _has_batch_global_cell_indices(space):
+        return space.mesh.block_cells_in_region(region)
+    if space.mesh.cell_tags is None:
+        raise ValueError("Mesh has no cell_tags.")
+    tag = space.mesh.resolve_region_tag(region)
+    tags_all = np.asarray(space.mesh.cell_tags, dtype=np.int32)
+    return tuple(
+        np.flatnonzero(
+            tags_all[np.asarray(b.global_cell_indices, dtype=np.int64)] == tag
+        ).astype(np.int32)
+        for b in space.batches
+    )
+
+
 def _split_global_elem_indices(
     space: FunctionSpace, elem_indices: np.ndarray
 ) -> tuple[np.ndarray, ...]:
     """Split global element indices into per-batch local ``int32`` index arrays."""
     idx = np.asarray(elem_indices, dtype=np.int32).ravel()
+    if _has_batch_global_cell_indices(space):
+        idx_set = set(int(v) for v in idx.tolist())
+        out_xfem: list[np.ndarray] = []
+        for b in space.batches:
+            g_b = np.asarray(b.global_cell_indices, dtype=np.int32)
+            sel = np.asarray(
+                [loc_i for loc_i, g_val in enumerate(g_b.tolist()) if g_val in idx_set],
+                dtype=np.int32,
+            )
+            out_xfem.append(sel)
+        return tuple(out_xfem)
     offsets = space.mesh.block_offsets
     out: list[np.ndarray] = []
     for s, e in zip(offsets[:-1], offsets[1:]):
@@ -370,6 +403,8 @@ class FieldOutput:
 
         b_elem_idx: tuple[np.ndarray, ...] | None = None
         g_elem_idx: np.ndarray | None = None
+        cell_order: np.ndarray | None = None
+        has_gci = _has_batch_global_cell_indices(space)
         if block_element_indices is not None:
             if len(block_element_indices) != n_batches:
                 raise ValueError(
@@ -382,20 +417,57 @@ class FieldOutput:
                 else np.asarray(arr, dtype=np.int32).ravel()
                 for arr in block_element_indices
             )
-            offsets = space.mesh.block_offsets
-            g_parts = [
-                (loc + offsets[i]).astype(np.int32)
-                for i, loc in enumerate(b_elem_idx)
-                if loc.size > 0
-            ]
-            g_elem_idx = (
-                np.concatenate(g_parts).astype(np.int32)
-                if g_parts
-                else np.empty((0,), dtype=np.int32)
-            )
+            if has_gci:
+                g_parts = [
+                    np.asarray(space.batches[i].global_cell_indices, dtype=np.int32)[loc]
+                    for i, loc in enumerate(b_elem_idx)
+                    if loc.size > 0
+                ]
+                g_raw = (
+                    np.concatenate(g_parts).astype(np.int32)
+                    if g_parts
+                    else np.empty((0,), dtype=np.int32)
+                )
+                if g_raw.size > 1:
+                    perm = np.argsort(g_raw, kind="stable").astype(np.int32)
+                    g_elem_idx = g_raw[perm]
+                    if not np.array_equal(perm, np.arange(g_raw.size, dtype=np.int32)):
+                        cell_order = perm
+                else:
+                    g_elem_idx = g_raw
+            else:
+                offsets = space.mesh.block_offsets
+                g_parts = [
+                    (loc + offsets[i]).astype(np.int32)
+                    for i, loc in enumerate(b_elem_idx)
+                    if loc.size > 0
+                ]
+                g_elem_idx = (
+                    np.concatenate(g_parts).astype(np.int32)
+                    if g_parts
+                    else np.empty((0,), dtype=np.int32)
+                )
         elif element_indices is not None:
             g_elem_idx = np.asarray(element_indices, dtype=np.int32).ravel()
             b_elem_idx = _split_global_elem_indices(space, g_elem_idx)
+            if has_gci and block_values is not None:
+                g_parts = [
+                    np.asarray(space.batches[i].global_cell_indices, dtype=np.int32)[loc]
+                    for i, loc in enumerate(b_elem_idx)
+                    if loc.size > 0
+                ]
+                g_raw = (
+                    np.concatenate(g_parts).astype(np.int32)
+                    if g_parts
+                    else np.empty((0,), dtype=np.int32)
+                )
+                if g_raw.shape == g_elem_idx.shape and not np.array_equal(
+                    g_raw, g_elem_idx
+                ):
+                    pos_of = {int(g): k for k, g in enumerate(g_raw.tolist())}
+                    cell_order = np.asarray(
+                        [pos_of[int(g)] for g in g_elem_idx.tolist()], dtype=np.int32
+                    )
 
         object.__setattr__(self, "_name", str(name))
         object.__setattr__(self, "_space", space)
@@ -405,6 +477,7 @@ class FieldOutput:
         object.__setattr__(self, "_val_shape", val_shape)
         object.__setattr__(self, "_element_indices", g_elem_idx)
         object.__setattr__(self, "_block_element_indices", b_elem_idx)
+        object.__setattr__(self, "_cell_order", cell_order)
 
     def __setattr__(self, name: str, value: Any) -> None:
         raise AttributeError(f"FieldOutput is immutable; cannot set attribute {name!r}.")
@@ -494,9 +567,20 @@ class FieldOutput:
             num = jnp.sum(bv * w, axis=1)
             vol = jnp.sum(bjxw, axis=1).reshape((n_elem,) + extra)
             parts.append(num / vol)
-        if len(parts) == 1:
-            return parts[0]
-        return jnp.concatenate(parts, axis=0)
+        if self._element_indices is None and _has_batch_global_cell_indices(self._space):
+            out = jnp.zeros(
+                (self._space.mesh.n_cells,) + self._val_shape, dtype=jnp.float64
+            )
+            for b, part in zip(self._space.batches, parts):
+                if part.shape[0] == 0:
+                    continue
+                g_idx = jnp.asarray(b.global_cell_indices, dtype=jnp.int32)
+                out = out.at[g_idx].set(part)
+            return out
+        raw = parts[0] if len(parts) == 1 else jnp.concatenate(parts, axis=0)
+        if self._cell_order is not None:
+            return raw[jnp.asarray(self._cell_order, dtype=jnp.int32)]
+        return raw
 
     def nodal_values(
         self,
@@ -549,7 +633,7 @@ class FieldOutput:
             for tag_val in np.unique(tags_arr):
                 t_int = int(tag_val)
                 label: str | int = tag_to_name.get(t_int, t_int)
-                block_loc = mesh.block_cells_in_region(t_int)
+                block_loc = _batch_cells_in_region(self._space, t_int)
                 q_sub = tuple(
                     qf[jnp.asarray(loc, dtype=jnp.int32)]
                     for qf, loc in zip(q_flats, block_loc)
@@ -610,7 +694,7 @@ class FieldOutput:
             t_int = int(tag_val)
             label: str | int = tag_to_name.get(t_int, t_int)
             nodal_r = by_reg[label]
-            block_loc = mesh.block_cells_in_region(t_int)
+            block_loc = _batch_cells_in_region(self._space, t_int)
             for b_idx, (b, loc) in enumerate(zip(self._space.batches, block_loc)):
                 if loc.size == 0:
                     continue
@@ -623,11 +707,29 @@ class FieldOutput:
         method: Literal["lumped_l2", "consistent_l2"] = "consistent_l2",
     ) -> jax.Array:
         """Return discontinuous element-nodal values of shape ``(E, N, *val_shape)`` (single-shape)."""
-        if self._space.is_mixed:
+        if self._space.mesh.is_mixed:
             raise ValueError(
                 "FieldOutput spans multiple element shapes; use block_element_nodal_values() instead."
             )
-        return self.block_element_nodal_values(method=method)[0]
+        b_outs = self.block_element_nodal_values(method=method)
+        if len(b_outs) == 1:
+            return b_outs[0]
+        if self._element_indices is None and _has_batch_global_cell_indices(self._space):
+            n_nodes_cell = self._space.mesh.cell_blocks[0].n_nodes_per_cell
+            out = jnp.zeros(
+                (self._space.mesh.n_cells, n_nodes_cell) + self._val_shape,
+                dtype=jnp.float64,
+            )
+            for b, part in zip(self._space.batches, b_outs):
+                if part.shape[0] == 0:
+                    continue
+                g_idx = jnp.asarray(b.global_cell_indices, dtype=jnp.int32)
+                out = out.at[g_idx].set(part)
+            return out
+        raw = jnp.concatenate(b_outs, axis=0)
+        if self._cell_order is not None:
+            return raw[jnp.asarray(self._cell_order, dtype=jnp.int32)]
+        return raw
 
     def l2_error(self, exact_fn: Callable[[jax.Array], Any]) -> float:
         """Compute exact quadrature $L^2(\\Omega)$ error against ``exact_fn(x)`` (receiving ``(M, D)``)."""

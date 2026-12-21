@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Callable, Mapping, Sequence
+import copy
 from dataclasses import dataclass
 import inspect
 from typing import Any
@@ -34,7 +35,7 @@ from jetsci.distributed.primitives import (
     _raw_halo_exchange,
     _raw_halo_exchange_with_anchor,
 )
-from jetsci.jax_linear import CSRMatrix
+from jetsci.jax_linear import CSRMatrix, solve_direct as _jetsci_solve_direct
 
 from ..cohesive.elements import (
     CohesiveInterface,
@@ -75,7 +76,7 @@ from ..physics.heterogeneous import (
     _invoke_spatial_callable,
 )
 from ..physics.regions import RegionBlock, RegionPhysics
-from .partition import SubdomainMesh, _allgather_pyobj
+from .partition import SubdomainMesh, _allgather_pyobj, exterior_boundary_facet_blocks
 from .space import DistributedFunctionSpace, _collect_peer_coupled_halo_dofs
 
 
@@ -269,6 +270,21 @@ def unwrap_subdomain_body_force(
         n_glob_cells = space.subdomain.n_global_cells
         n_loc_cells = space.local_space.n_elements
         if (
+            space.is_xfem
+            and arr.ndim >= 2
+            and arr.shape[0] == n_glob_cells
+            and not (arr.ndim == 1 and arr.shape == (u_comp,))
+        ):
+            sliced_xfem = []
+            for xb in space.local_space.batches:
+                with jax.ensure_compile_time_eval():
+                    gc_j = jnp.asarray(
+                        space.subdomain.global_cell_ids[xb.global_cell_indices],
+                        dtype=jnp.int32,
+                    )
+                sliced_xfem.append(arr[gc_j])
+            return sliced_xfem[0] if len(sliced_xfem) == 1 else tuple(sliced_xfem)
+        if (
             not space.local_space.is_mixed
             and arr.ndim >= 1
             and arr.shape[0] == n_glob_cells
@@ -302,7 +318,17 @@ def collect_contribution_extra_halo_vertices(
     stride = max(1, int(n_dofs_per_node) * int(n_components))
 
     extra_parts: list[np.ndarray] = []
+    expanded_contribs: list[Any] = []
     for c in contributions:
+        if c is None:
+            continue
+        if hasattr(c, "to_batch_contributions"):
+            expanded_contribs.extend(c.to_batch_contributions())
+        else:
+            expanded_contribs.append(c)
+
+    extra_parts: list[np.ndarray] = []
+    for c in expanded_contribs:
         if c is None:
             continue
         if hasattr(c, "interface_cells"):
@@ -312,6 +338,19 @@ def collect_contribution_extra_halo_vertices(
                 sel = owners == rk
                 if np.any(sel):
                     extra_parts.append(ic[sel].ravel())
+            continue
+        c_batch = getattr(c, "batch", None)
+        if c_batch is not None and hasattr(c_batch, "cells_np"):
+            bc = np.asarray(c_batch.cells_np, dtype=np.int32)
+            if bc.ndim == 2 and bc.shape[0] > 0:
+                # Cells insubdomain.global_cell_ids belong to rk; include all their vertices
+                g_cids_b = getattr(c_batch, "global_cell_indices", None)
+                if g_cids_b is not None:
+                    sel = np.isin(np.asarray(g_cids_b, dtype=np.int32), subdomain.global_cell_ids)
+                else:
+                    sel = v_owner[bc[:, 0]] == rk
+                if np.any(sel):
+                    extra_parts.append(bc[sel].ravel())
             continue
         edofs = np.asarray(c.elem_dofs_np, dtype=np.int64)
         if edofs.ndim != 2 or edofs.shape[0] == 0:
@@ -377,14 +416,26 @@ class SubdomainRegionPhysics(RegionPhysics):
             local_slices: list[tuple[int, np.ndarray, jax.Array]] = []
             with jax.ensure_compile_time_eval():
                 idx_jax = jnp.asarray(idx_np, dtype=jnp.int32)
-                for b_idx, cblk in enumerate(local_mesh.cell_blocks):
-                    if cblk.cell_tags is None or cblk.n_cells == 0:
-                        continue
-                    loc_np = np.flatnonzero(cblk.cell_tags == tag).astype(np.int32)
-                    if loc_np.size > 0:
-                        local_slices.append(
-                            (b_idx, loc_np, jnp.asarray(loc_np, dtype=jnp.int32))
-                        )
+                if space.is_xfem and local_mesh.cell_tags is not None:
+                    for b_idx, xbatch in enumerate(local_space.batches):
+                        if xbatch.n_elements == 0:
+                            continue
+                        loc_np = np.flatnonzero(
+                            tags_arr[xbatch.global_cell_indices] == tag
+                        ).astype(np.int32)
+                        if loc_np.size > 0:
+                            local_slices.append(
+                                (b_idx, loc_np, jnp.asarray(loc_np, dtype=jnp.int32))
+                            )
+                else:
+                    for b_idx, cblk in enumerate(local_mesh.cell_blocks):
+                        if cblk.cell_tags is None or cblk.n_cells == 0:
+                            continue
+                        loc_np = np.flatnonzero(cblk.cell_tags == tag).astype(np.int32)
+                        if loc_np.size > 0:
+                            local_slices.append(
+                                (b_idx, loc_np, jnp.asarray(loc_np, dtype=jnp.int32))
+                            )
             blocks.append(
                 RegionBlock(
                     key=orig_rb.key,
@@ -405,8 +456,13 @@ class SubdomainRegionPhysics(RegionPhysics):
         self._block_by_key = {b.key: b for b in self.blocks}
         self._block_by_tag = {b.tag: b for b in self.blocks}
 
+        n_b_slots = (
+            len(local_space.batches)
+            if space.is_xfem
+            else len(local_mesh.cell_blocks)
+        )
         per_batch: list[list[tuple[RegionBlock, np.ndarray, jax.Array]]] = [
-            [] for _ in range(len(local_mesh.cell_blocks))
+            [] for _ in range(n_b_slots)
         ]
         for rb in self.blocks:
             for b_idx, loc_np, loc_jax in rb.batch_slices:
@@ -1126,6 +1182,24 @@ def adapt_physics_for_subdomain(
         (SubdomainRegionPhysics, SubdomainHeterogeneousPhysics, SubdomainElementKernelPhysics),
     ):
         return physics
+    from ..xfem.interface import BimaterialPhysics
+
+    if isinstance(physics, BimaterialPhysics):
+        neg_sub = adapt_physics_for_subdomain(
+            physics.physics_neg,
+            space,
+            region_global_cell_ids=region_global_cell_ids,
+            orig_region_elem_idx=orig_region_elem_idx,
+        )
+        pos_sub = adapt_physics_for_subdomain(
+            physics.physics_pos,
+            space,
+            region_global_cell_ids=region_global_cell_ids,
+            orig_region_elem_idx=orig_region_elem_idx,
+        )
+        if neg_sub is physics.physics_neg and pos_sub is physics.physics_pos:
+            return physics
+        return BimaterialPhysics(neg_sub, pos_sub, physics.level_set)
     if isinstance(physics, RegionPhysics):
         return SubdomainRegionPhysics(physics, space)
     if isinstance(physics, HeterogeneousPhysics):
@@ -1731,6 +1805,182 @@ class SubdomainGenericContribution(ElementContribution):
         return self._base.update_state(u_glob, state_old, params)
 
 
+class SubdomainXFEMInterfaceContribution(ElementContribution):
+    """Rank-local slice (or 0-element placeholder) of an XFEM interface contribution."""
+
+    is_stateful: bool = False
+
+    def __init__(
+        self,
+        base_contrib: ElementContribution | None,
+        idx_c: np.ndarray,
+        elem_dofs_part_np: np.ndarray,
+        u_comp: int,
+        *,
+        fallback_default_params: Any = None,
+        fallback_is_linear: bool = True,
+        fallback_is_symmetric: bool = True,
+    ) -> None:
+        idx_np = np.asarray(idx_c, dtype=np.int32).ravel()
+        edofs_np = np.asarray(elem_dofs_part_np, dtype=np.int32)
+        self._elem_dofs_np = edofs_np
+        self._n_elements = int(edofs_np.shape[0])
+        self._n_edofs = int(edofs_np.shape[1]) if edofs_np.ndim == 2 else 0
+        self._u_comp = int(u_comp)
+        self._n_loc = self._n_edofs // max(self._u_comp, 1)
+
+        if base_contrib is None or self._n_elements == 0:
+            self._sliced: Any = None
+            self._default_params = (
+                base_contrib.default_params()
+                if base_contrib is not None
+                else fallback_default_params
+            )
+            self.is_linear = (
+                bool(base_contrib.is_linear) if base_contrib is not None else bool(fallback_is_linear)
+            )
+            self.is_symmetric = (
+                bool(base_contrib.is_symmetric) if base_contrib is not None else bool(fallback_is_symmetric)
+            )
+            self.cache_token = getattr(base_contrib, "cache_token", 0)
+            with jax.ensure_compile_time_eval():
+                self._elem_dofs_jax = jnp.asarray(edofs_np, dtype=jnp.int32)
+            return
+
+        self.is_linear = bool(base_contrib.is_linear)
+        self.is_symmetric = bool(base_contrib.is_symmetric)
+        self.cache_token = getattr(base_contrib, "cache_token", 0)
+        self._default_params = base_contrib.default_params()
+
+        full_n = int(base_contrib.batch.n_elements)  # type: ignore[attr-defined]
+        is_full = (self._n_elements == full_n) and bool(
+            np.array_equal(idx_np, np.arange(full_n, dtype=np.int32))
+        )
+        with jax.ensure_compile_time_eval():
+            self._elem_dofs_jax = jnp.asarray(edofs_np, dtype=jnp.int32)
+            if is_full:
+                self._sliced = base_contrib
+            else:
+                from ..xfem.cut_quadrature import CutElementQuadrature, InterfaceQuadrature
+
+                ij = jnp.asarray(idx_np, dtype=jnp.int32)
+                sc = copy.copy(base_contrib)
+                sb = copy.copy(base_contrib.batch)  # type: ignore[attr-defined]
+                cq = sb.cut_quadrature
+                ifq = cq.interface
+                ifq_sub = InterfaceQuadrature(
+                    xi_q=ifq.xi_q[ij],
+                    x_q=ifq.x_q[ij],
+                    dsW=ifq.dsW[ij],
+                    normals=ifq.normals[ij],
+                    phi_ref=ifq.phi_ref[ij],
+                    dphi_dx=ifq.dphi_dx[ij],
+                    valid_mask=ifq.valid_mask[ij],
+                )
+                object.__setattr__(
+                    sb,
+                    "cut_quadrature",
+                    CutElementQuadrature(
+                        geometry=cq.geometry,
+                        xi_q=cq.xi_q[ij],
+                        weights_ref=cq.weights_ref[ij],
+                        side_sign=cq.side_sign[ij],
+                        valid_mask=cq.valid_mask[ij],
+                        vol_neg=cq.vol_neg[ij],
+                        vol_pos=cq.vol_pos[ij],
+                        interface=ifq_sub,
+                    ),
+                )
+                sc.batch = sb  # type: ignore[attr-defined]
+                for attr in (
+                    "_phi_neg",
+                    "_dphi_dx_neg",
+                    "_phi_pos",
+                    "_dphi_dx_pos",
+                    "_vol_neg",
+                    "_vol_pos",
+                    "_vol_tot",
+                    "_inv_h_eff",
+                    "hansbo_vol_frac_neg",
+                    "hansbo_vol_frac_pos",
+                    "_active_neg",
+                    "_active_pos",
+                    "_inv_h_neg",
+                    "_inv_h_pos",
+                    "_kap_neg",
+                    "_kap_pos",
+                ):
+                    if hasattr(sc, attr):
+                        setattr(sc, attr, getattr(sc, attr)[ij])
+                self._sliced = sc
+
+    @property
+    def elem_dofs_np(self) -> np.ndarray:
+        return self._elem_dofs_np
+
+    @property
+    def elem_dofs(self) -> jax.Array:
+        return self._elem_dofs_jax
+
+    def default_params(self) -> Any:
+        return self._default_params
+
+    def assemble_residual(
+        self,
+        u_flat: jax.Array,
+        params: Any,
+        state: Any = None,
+        *,
+        n_dofs: int,
+    ) -> jax.Array:
+        del state
+        if self._n_elements == 0 or self._sliced is None:
+            z_t = _zero_inexact_touch((u_flat, params))
+            return jnp.zeros((n_dofs,), dtype=jnp.float64) + z_t
+        u_e = jnp.asarray(u_flat, dtype=jnp.float64)[self._elem_dofs_jax].reshape(
+            self._n_elements, self._n_loc, self._u_comp
+        )
+        r_e = self._sliced._element_residuals(u_e, params)
+        return (
+            jnp.zeros((n_dofs,), dtype=r_e.dtype)
+            .at[self._elem_dofs_jax]
+            .add(r_e.reshape(self._n_elements, self._n_edofs))
+        )
+
+    def assemble_element_stiffness(
+        self,
+        u_flat: jax.Array | None,
+        params: Any,
+        state: Any = None,
+    ) -> jax.Array:
+        del state
+        if self._n_elements == 0 or self._sliced is None:
+            z_t = _zero_inexact_touch((u_flat, params))
+            return jnp.zeros((0, self._n_edofs, self._n_edofs), dtype=jnp.float64) + z_t
+        u_e = (
+            jnp.zeros((self._n_elements, self._n_loc, self._u_comp), dtype=jnp.float64)
+            if u_flat is None
+            else jnp.asarray(u_flat, dtype=jnp.float64)[self._elem_dofs_jax].reshape(
+                self._n_elements, self._n_loc, self._u_comp
+            )
+        )
+        eye_cols = jnp.eye(self._n_edofs, dtype=jnp.float64)
+
+        def _jvp_col(col_vec: jax.Array) -> jax.Array:
+            tang_e = jnp.broadcast_to(
+                col_vec.reshape(1, self._n_loc, self._u_comp),
+                (self._n_elements, self._n_loc, self._u_comp),
+            )
+            _, dr_e = jax.jvp(
+                lambda ue_in: self._sliced._element_residuals(ue_in, params),
+                (u_e,),
+                (tang_e,),
+            )
+            return dr_e.reshape(self._n_elements, self._n_edofs)
+
+        return jnp.moveaxis(jax.vmap(_jvp_col)(eye_cols), 0, 2)
+
+
 def adapt_contributions_for_subdomain(
     space: DistributedFunctionSpace,
     contributions: Sequence[ElementContribution],
@@ -1738,7 +1988,20 @@ def adapt_contributions_for_subdomain(
     contributions_are_global: bool | None = None,
 ) -> tuple[ElementContribution, ...]:
     """Partition and adapt ``contributions`` onto ``space`` and update algebraic halo DOFs."""
-    contribs_tup = tuple(contributions)
+    from ..xfem.interface import (
+        _SingleBatchInterfaceJumpContribution,
+        _SingleBatchNitscheInterfaceContribution,
+    )
+
+    expanded: list[ElementContribution] = []
+    for c_in in contributions:
+        if c_in is None:
+            continue
+        if hasattr(c_in, "to_batch_contributions"):
+            expanded.extend(c_in.to_batch_contributions())  # type: ignore[attr-defined]
+        else:
+            expanded.append(c_in)
+    contribs_tup = tuple(expanded)
     all_contrib_counts = _allgather_pyobj(space.comm, len(contribs_tup))
     max_contribs = max(all_contrib_counts) if all_contrib_counts else 0
     if max_contribs == 0:
@@ -1746,26 +2009,63 @@ def adapt_contributions_for_subdomain(
 
     rk = int(space.comm.rank)
     g_dof_owner = space.global_dof_owner
+    my_gcell_set = set(int(gc) for gc in space.subdomain.global_cell_ids.tolist())
 
-    per_contrib_specs: list[tuple[ElementContribution, bool, np.ndarray, np.ndarray]] = []
+    per_contrib_specs: list[tuple[ElementContribution | None, bool, np.ndarray, np.ndarray, Any]] = []
     extra_global_blocks: list[np.ndarray] = []
     extra_needed_gids_parts: list[np.ndarray] = []
 
     for k_c in range(max_contribs):
         c = contribs_tup[k_c] if k_c < len(contribs_tup) else None
-        if c is None or isinstance(c, (SubdomainCohesiveContribution, SubdomainGenericContribution)):
-            _ = _allgather_pyobj(space.comm, (False, []))
+        if c is None or isinstance(
+            c,
+            (
+                SubdomainCohesiveContribution,
+                SubdomainGenericContribution,
+                SubdomainXFEMInterfaceContribution,
+            ),
+        ):
+            fb_self = (
+                None
+                if c is None
+                else (
+                    int(c.elem_dofs_np.shape[1]) if c.elem_dofs_np.ndim == 2 else 0,
+                    c.default_params(),
+                    bool(c.is_linear),
+                    bool(c.is_symmetric),
+                )
+            )
+            meta_none = _allgather_pyobj(space.comm, (False, [], fb_self))
             if c is not None:
-                per_contrib_specs.append((c, False, np.empty((0,), dtype=np.int32), c.elem_dofs_np))
+                per_contrib_specs.append((c, False, np.empty((0,), dtype=np.int32), c.elem_dofs_np, fb_self))
+            else:
+                fb_info = next((m[2] for m in meta_none if m[2] is not None), None)
+                if fb_info is not None:
+                    n_ed_fb, _, _, _ = fb_info
+                    per_contrib_specs.append(
+                        (None, False, np.empty((0,), dtype=np.int32), np.empty((0, n_ed_fb), dtype=np.int32), fb_info)
+                    )
             continue
 
+        is_xfem_sb = isinstance(
+            c, (_SingleBatchInterfaceJumpContribution, _SingleBatchNitscheInterfaceContribution)
+        )
         edofs_raw = np.asarray(c.elem_dofs_np, dtype=np.int32)
         if contributions_are_global is not None:
             is_glob_cand = bool(contributions_are_global)
+        elif is_xfem_sb and getattr(c, "space", None) is space.local_space:
+            is_glob_cand = False
+        elif is_xfem_sb and getattr(c, "space", None) is not space.local_space:
+            is_glob_cand = True
         else:
             c_mesh = getattr(c, "mesh", None)
+            c_space = getattr(c, "space", None)
             if c_mesh is not None and c_mesh is space.subdomain.mesh:
                 is_glob_cand = False
+            elif c_space is not None and c_space is space.local_space:
+                is_glob_cand = False
+            elif c_space is not None and c_space is not space.local_space:
+                is_glob_cand = True
             elif edofs_raw.size > 0 and int(edofs_raw.max()) >= space.n_local_dofs:
                 is_glob_cand = True
             elif (
@@ -1784,14 +2084,27 @@ def adapt_contributions_for_subdomain(
             else np.empty((0, edofs_raw.shape[1] if edofs_raw.ndim == 2 else 0), dtype=np.int32)
         )
         my_row_keys = [tuple(sorted(int(d) for d in row)) for row in g_edofs_loc]
+        fb_meta = (
+            int(edofs_raw.shape[1]) if edofs_raw.ndim == 2 else 0,
+            c.default_params(),
+            bool(c.is_linear),
+            bool(c.is_symmetric),
+        )
 
-        all_c_meta = _allgather_pyobj(space.comm, (is_glob_cand, my_row_keys))
+        all_c_meta = _allgather_pyobj(space.comm, (is_glob_cand, my_row_keys, fb_meta))
         is_glob = any(bool(m[0]) for m in all_c_meta)
 
         if is_glob:
             if edofs_raw.shape[0] > 0:
-                owners = g_dof_owner[edofs_raw[:, 0]]
-                idx_c = np.flatnonzero(owners == rk).astype(np.int32)
+                if is_xfem_sb:
+                    gc_batch = np.asarray(c.batch.global_cell_indices, dtype=np.int32)  # type: ignore[attr-defined]
+                    idx_c = np.array(
+                        [i for i, gc in enumerate(gc_batch.tolist()) if gc in my_gcell_set],
+                        dtype=np.int32,
+                    )
+                else:
+                    owners = g_dof_owner[edofs_raw[:, 0]]
+                    idx_c = np.flatnonzero(owners == rk).astype(np.int32)
                 g_edofs_sub = edofs_raw[idx_c]
             else:
                 idx_c = np.empty((0,), dtype=np.int32)
@@ -1821,7 +2134,7 @@ def adapt_contributions_for_subdomain(
         if g_edofs_sub.size > 0:
             extra_global_blocks.append(g_edofs_sub)
             extra_needed_gids_parts.append(g_edofs_sub.ravel())
-        per_contrib_specs.append((c, is_glob, idx_c, g_edofs_sub))
+        per_contrib_specs.append((c, is_glob, idx_c, g_edofs_sub, fb_meta))
 
     needed_gids = (
         np.unique(np.concatenate(extra_needed_gids_parts)).astype(np.int32)
@@ -1843,8 +2156,15 @@ def adapt_contributions_for_subdomain(
         )
 
     adapted: list[ElementContribution] = []
-    for c, is_glob, idx_c, g_edofs_sub in per_contrib_specs:
-        if isinstance(c, (SubdomainCohesiveContribution, SubdomainGenericContribution)):
+    for c, is_glob, idx_c, g_edofs_sub, fb_meta in per_contrib_specs:
+        if isinstance(
+            c,
+            (
+                SubdomainCohesiveContribution,
+                SubdomainGenericContribution,
+                SubdomainXFEMInterfaceContribution,
+            ),
+        ):
             adapted.append(c)
             continue
         if g_edofs_sub.size > 0:
@@ -1856,7 +2176,28 @@ def adapt_contributions_for_subdomain(
         else:
             edofs_part = np.empty(g_edofs_sub.shape, dtype=np.int32)
 
-        if isinstance(c, CohesiveInterface):
+        if c is None or isinstance(
+            c,
+            (
+                _SingleBatchInterfaceJumpContribution,
+                _SingleBatchNitscheInterfaceContribution,
+            ),
+        ):
+            _, fb_def_p, fb_lin, fb_sym = (
+                fb_meta if fb_meta is not None else (0, None, True, True)
+            )
+            adapted.append(
+                SubdomainXFEMInterfaceContribution(
+                    c,
+                    idx_c,
+                    edofs_part,
+                    space.n_components,
+                    fallback_default_params=fb_def_p,
+                    fallback_is_linear=fb_lin,
+                    fallback_is_symmetric=fb_sym,
+                )
+            )
+        elif isinstance(c, CohesiveInterface):
             adapted.append(
                 SubdomainCohesiveContribution(
                     c,
@@ -1934,10 +2275,274 @@ class CompiledDistributedDirichletBC:
     can_eval_purely_local: bool
     local_specs: tuple[_DirichletLocalSpec, ...]
     peer_transfer_plan: _DirichletPeerTransferPlan | None = None
+    owned_xfem_trace_mask: jax.Array | None = None
+    global_trace_mpcs: tuple[MultiPointConstraint, ...] = ()
 
     @property
     def n_owned_constrained(self) -> int:
         return int(self.owned_dep_dofs.shape[0])
+
+
+def _project_distributed_xfem_cut_dirichlet_traces(
+    space: DistributedFunctionSpace,
+    bcs_tup: tuple[DirichletBC, ...],
+    *,
+    bcs_are_global: bool,
+    global_assigned: np.ndarray,
+    global_val_buf: np.ndarray,
+    global_winner_rank: np.ndarray,
+    global_winner_step: np.ndarray,
+    trace_tol: float = 1e-24,
+    eig_rtol: float = 1e-11,
+) -> tuple[MultiPointConstraint, ...]:
+    """Collectively solve cut-boundary $L^2(\\partial\\Omega_D)$ trace projection for global XFEM DOFs."""
+    from ..fem.bcs import _map_facets_to_parent_cells_batched
+    from ..xfem.interface import (
+        _connected_components_symmetric,
+        _evaluate_xfem_on_boundary_facet,
+    )
+
+    comm = space.comm
+    rk = int(comm.rank)
+    sub = space.subdomain
+    ls = space.local_space
+    u_comp = space.n_components
+    n_std_glob = int(space.n_std_dofs_global)
+    n_enr_recs_glob = int(space.n_enr_dofs_global) // max(u_comp, 1)
+    if n_enr_recs_glob == 0:
+        return ()
+
+    fblocks_ext = exterior_boundary_facet_blocks(sub, comm)
+    g_verts = sub.global_vertex_ids
+    ls_gids = space.local_space_global_dof_ids
+
+    my_block_fkeys: list[list[tuple[int, ...]]] = []
+    for fb in fblocks_ext:
+        n_fc = 1 if fb.cell_type is None else fb.cell_type.n_vertices
+        my_block_fkeys.append(
+            [
+                tuple(sorted(int(g_verts[v]) for v in fb.facets[i, :n_fc]))
+                for i in range(fb.n_facets)
+            ]
+        )
+    all_fkeys = _allgather_pyobj(comm, my_block_fkeys)
+    seen_prev: set[tuple[int, ...]] = set()
+    for prev_r in range(rk):
+        for blk_keys in all_fkeys[prev_r]:
+            seen_prev.update(blk_keys)
+
+    gnode_comp_ass = global_assigned[:n_std_glob].reshape(sub.n_global_vertices, u_comp)
+    gnode_comp_step = global_winner_step[:n_std_glob].reshape(
+        sub.n_global_vertices, u_comp
+    )
+
+    loc_node_comp_bc = np.full((ls.n_nodes, u_comp), -1, dtype=np.int32)
+    if not bcs_are_global:
+        for bc_i, bc in enumerate(bcs_tup):
+            if bc.nodes.size == 0:
+                continue
+            if bc.component is not None:
+                loc_node_comp_bc[bc.nodes, int(bc.component)] = bc_i
+            else:
+                loc_node_comp_bc[bc.nodes, :] = bc_i
+
+    M_tr_loc = np.zeros((u_comp, n_enr_recs_glob, n_enr_recs_glob), dtype=np.float64)
+    b_tr_loc = np.zeros((u_comp, n_enr_recs_glob), dtype=np.float64)
+    f_meas_loc = np.zeros((u_comp, n_enr_recs_glob), dtype=np.float64)
+
+    if getattr(ls, "n_enr_dofs", 0) > 0 and fblocks_ext:
+        facet_eval_cache: dict[
+            tuple[int, int], tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]
+        ] = {}
+        for comp in range(u_comp):
+            for fb_idx, (fb, f_keys) in enumerate(zip(fblocks_ext, my_block_fkeys)):
+                if fb.n_facets == 0 or fb.cell_type is None:
+                    continue
+                gf_conn = g_verts[fb.facets]
+                full_dir = np.all(gnode_comp_ass[gf_conn, comp], axis=1)
+                cand_f = np.array(
+                    [
+                        i
+                        for i in np.flatnonzero(full_dir).tolist()
+                        if f_keys[i] not in seen_prev
+                    ],
+                    dtype=np.int32,
+                )
+                if cand_f.size == 0:
+                    continue
+
+                sub_facets = fb.facets[cand_f]
+                b_ids, p_cells, l_fidx = _map_facets_to_parent_cells_batched(
+                    ls, sub_facets  # type: ignore[arg-type]
+                )
+                for pos, f_orig in enumerate(cand_f.tolist()):
+                    b_i = int(b_ids[pos])
+                    row_e = int(p_cells[pos])
+                    batch = ls.batches[b_i]
+                    if not getattr(batch, "is_enriched", False):
+                        continue
+
+                    cache_key = (fb_idx, f_orig)
+                    cached_fe = facet_eval_cache.get(cache_key)
+                    if cached_fe is None:
+                        cached_fe = _evaluate_xfem_on_boundary_facet(
+                            ls, fb, f_orig, b_i, row_e, int(l_fidx[pos])  # type: ignore[arg-type]
+                        )
+                        facet_eval_cache[cache_key] = cached_fe
+                    x_q, dsW, phi_std_q, phi_enr_q = cached_fe
+                    if phi_enr_q.shape[1] == 0:
+                        continue
+
+                    dom_bc: DirichletBC | None = None
+                    if bcs_are_global:
+                        dom_step = int(np.max(gnode_comp_step[gf_conn[f_orig], comp]))
+                        if 0 <= dom_step < len(bcs_tup):
+                            dom_bc = bcs_tup[dom_step]
+                    else:
+                        loc_steps = loc_node_comp_bc[fb.facets[f_orig], comp]
+                        max_loc = int(np.max(loc_steps)) if loc_steps.size > 0 else -1
+                        if 0 <= max_loc < len(bcs_tup):
+                            dom_bc = bcs_tup[max_loc]
+                        else:
+                            dom_step = int(np.max(gnode_comp_step[gf_conn[f_orig], comp]))
+                            if 0 <= dom_step < len(bcs_tup):
+                                dom_bc = bcs_tup[dom_step]
+
+                    if dom_bc is None:
+                        g_q = np.zeros((x_q.shape[0],), dtype=np.float64)
+                    elif dom_bc.component is not None:
+                        g_q = _evaluate_bc_values(
+                            dom_bc.value, x_q, u_comp, dom_bc.component
+                        )
+                    else:
+                        g_q = _evaluate_bc_values(dom_bc.value, x_q, u_comp, None)[
+                            :, comp
+                        ]
+
+                    g_cell_nodes = g_verts[batch.cells_np[row_e]]
+                    u_std_e = global_val_buf[g_cell_nodes * u_comp + comp]
+                    g_rem = g_q - (phi_std_q @ u_std_e)
+
+                    n_std_ed = batch.n_std_shape_functions * u_comp  # type: ignore[attr-defined]
+                    loc_enr_dofs = batch.elem_dofs_np[row_e, n_std_ed + comp :: u_comp]
+                    g_enr_dofs = ls_gids[loc_enr_dofs]
+                    rec_ids = ((g_enr_dofs - n_std_glob) // u_comp).astype(np.int32)
+
+                    w_phi_e = phi_enr_q * dsW[:, None]
+                    M_tr_loc[comp][np.ix_(rec_ids, rec_ids)] += phi_enr_q.T @ w_phi_e
+                    b_tr_loc[comp, rec_ids] += w_phi_e.T @ g_rem
+                    f_meas_loc[comp, rec_ids] += float(np.sum(dsW))
+
+    all_tr = _allgather_pyobj(comm, (M_tr_loc, b_tr_loc, f_meas_loc))
+    M_tr_glob = sum(t[0] for t in all_tr)
+    b_tr_glob = sum(t[1] for t in all_tr)
+    f_meas_glob = sum(t[2] for t in all_tr)
+    g_dof_owner = space.global_dof_owner
+
+    trace_mpcs: list[MultiPointConstraint] = []
+    for comp in range(u_comp):
+        M_c = M_tr_glob[comp]
+        b_c = b_tr_glob[comp]
+        fm_c = f_meas_glob[comp]
+        diag = np.diag(M_c)
+        active_recs = np.flatnonzero(diag > trace_tol * np.maximum(fm_c, 1e-30))
+        if active_recs.size == 0:
+            continue
+        M_sub = M_c[np.ix_(active_recs, active_recs)]
+        b_sub = b_c[active_recs]
+        d_all = np.sqrt(np.maximum(np.diag(M_sub), 1e-30))
+        M_eq_all = (M_sub / d_all[:, None]) / d_all[None, :]
+        M_eq_all = 0.5 * (M_eq_all + M_eq_all.T)
+        comps = _connected_components_symmetric(np.abs(M_eq_all) > 1e-14)
+
+        for comp_loc in comps:
+            m = int(comp_loc.shape[0])
+            recs_c = active_recs[comp_loc]
+            d_c = d_all[comp_loc]
+            M_eq = M_eq_all[np.ix_(comp_loc, comp_loc)]
+            b_eq = b_sub[comp_loc] / d_c
+            target_gdofs = (n_std_glob + recs_c * u_comp + comp).astype(np.int32)
+
+            eigvals, eigvecs = np.linalg.eigh(M_eq)
+            lam_max = float(np.max(eigvals))
+            if lam_max <= 1e-14:
+                continue
+            keep = eigvals > eig_rtol * lam_max
+            rank = int(np.sum(keep))
+            if rank <= 0:
+                continue
+
+            if rank == m:
+                with jax.ensure_compile_time_eval():
+                    y_sol_jax, _ = _jetsci_solve_direct(
+                        jnp.asarray(M_eq, dtype=jnp.float64),
+                        jnp.asarray(b_eq, dtype=jnp.float64),
+                        symmetric=True,
+                    )
+                a_sol = np.asarray(y_sol_jax, dtype=np.float64) / d_c
+                global_assigned[target_gdofs] = True
+                global_val_buf[target_gdofs] = a_sol
+                global_winner_rank[target_gdofs] = g_dof_owner[target_gdofs]
+                global_winner_step[target_gdofs] = -3
+                continue
+
+            V_r = eigvecs[:, keep]
+            lam_r = eigvals[keep]
+            c_r = (V_r.T @ b_eq) / lam_r
+
+            A = V_r.T.copy()
+            rhs = c_r.copy()
+            perm = list(range(m))
+            eff_rank = rank
+            for r in range(rank):
+                sub_m = np.abs(A[r:, r:])
+                pr_off, pc_off = divmod(int(np.argmax(sub_m)), m - r)
+                pr = r + pr_off
+                pc = r + pc_off
+                piv = float(A[pr, pc])
+                if abs(piv) <= 1e-12:
+                    eff_rank = r
+                    break
+                if pr != r:
+                    A[[r, pr]] = A[[pr, r]]
+                    rhs[[r, pr]] = rhs[[pr, r]]
+                if pc != r:
+                    A[:, [r, pc]] = A[:, [pc, r]]
+                    perm[r], perm[pc] = perm[pc], perm[r]
+                A[r] /= piv
+                rhs[r] /= piv
+                for row in range(rank):
+                    if row != r and abs(A[row, r]) > 0.0:
+                        fac = A[row, r]
+                        A[row] -= fac * A[r]
+                        rhs[row] -= fac * rhs[r]
+
+            for r in range(eff_rank):
+                piv_pos = perm[r]
+                dep_dof = int(target_gdofs[piv_pos])
+                d_piv = float(d_c[piv_pos])
+                off_val = float(rhs[r]) / d_piv
+                ind_pairs: list[tuple[int, float]] = []
+                for j in range(eff_rank, m):
+                    free_pos = perm[j]
+                    w_j = -float(A[r, j]) * float(d_c[free_pos]) / d_piv
+                    if abs(w_j) > 1e-13:
+                        ind_pairs.append((int(target_gdofs[free_pos]), w_j))
+                if not ind_pairs:
+                    global_assigned[dep_dof] = True
+                    global_val_buf[dep_dof] = off_val
+                    global_winner_rank[dep_dof] = g_dof_owner[dep_dof]
+                    global_winner_step[dep_dof] = -3
+                else:
+                    trace_mpcs.append(
+                        MultiPointConstraint(
+                            dependent_dof=dep_dof,
+                            independent_dofs=tuple(d for d, _ in ind_pairs),
+                            weights=tuple(w for _, w in ind_pairs),
+                            offset=off_val,
+                        )
+                    )
+    return tuple(trace_mpcs)
 
 
 def compile_distributed_dirichlet_bcs(
@@ -2329,6 +2934,23 @@ def compile_distributed_dirichlet_bcs(
             )
         )
 
+    global_trace_mpcs: tuple[MultiPointConstraint, ...] = ()
+    if (
+        space.is_xfem
+        and space.n_enr_dofs_global > 0
+        and sub.mesh.topological_dim >= 2
+        and max_k > 0
+    ):
+        global_trace_mpcs = _project_distributed_xfem_cut_dirichlet_traces(
+            space,
+            bcs_tup,
+            bcs_are_global=bcs_are_global,
+            global_assigned=global_assigned,
+            global_val_buf=global_val_buf,
+            global_winner_rank=global_winner_rank,
+            global_winner_step=global_winner_step,
+        )
+
     global_dep_dofs = np.flatnonzero(global_assigned).astype(np.int32)
     global_dep_vals = global_val_buf[global_dep_dofs]
     has_nonzero_glob = bool(
@@ -2342,6 +2964,7 @@ def compile_distributed_dirichlet_bcs(
     owned_all_enrich_np = np.flatnonzero(global_winner_step[owned_gids] == -2).astype(
         np.int32
     )
+    owned_xfem_tr_mask_np = global_winner_step[owned_gids] == -3
 
     has_callable = any(callable(bc.value) for bc in bcs_tup)
     has_callable = any(bool(f) for f in _allgather_pyobj(comm, has_callable))
@@ -2352,6 +2975,11 @@ def compile_distributed_dirichlet_bcs(
         owned_mask_j = jnp.asarray(owned_mask_np, dtype=jnp.bool_)
         owned_full_j = jnp.asarray(owned_full_np, dtype=jnp.float64)
         owned_all_enrich_j = jnp.asarray(owned_all_enrich_np, dtype=jnp.int32)
+        owned_xfem_tr_mask_j = (
+            jnp.asarray(owned_xfem_tr_mask_np, dtype=jnp.bool_)
+            if np.any(owned_xfem_tr_mask_np)
+            else None
+        )
 
     return CompiledDistributedDirichletBC(
         owned_dep_dofs=owned_dep_j,
@@ -2370,6 +2998,8 @@ def compile_distributed_dirichlet_bcs(
         can_eval_purely_local=can_eval_local,
         local_specs=tuple(local_specs_list),
         peer_transfer_plan=peer_plan,
+        owned_xfem_trace_mask=owned_xfem_tr_mask_j,
+        global_trace_mpcs=global_trace_mpcs,
     )
 
 
@@ -2523,7 +3153,11 @@ def compile_distributed_dirichlet_values_jax(
             )
 
     verts_eff = space.local_space.vertices if verts_loc is None else verts_loc
-    val_buf = jnp.zeros((n_owned,), dtype=jnp.float64)
+    val_buf = (
+        jnp.where(compiled.owned_xfem_trace_mask, compiled.owned_full_values, 0.0)
+        if compiled.owned_xfem_trace_mask is not None
+        else jnp.zeros((n_owned,), dtype=jnp.float64)
+    )
     p_plan = compiled.peer_transfer_plan
     send_buf = (
         jnp.zeros((p_plan.n_send,), dtype=jnp.float64)
@@ -3070,6 +3704,7 @@ class DistributedConstraintPlan:
         compiled_dirichlet: CompiledDistributedDirichletBC,
         constraints: Sequence[MultiPointConstraint | PeriodicBC],
         *,
+        hanging_constraints: Sequence[MultiPointConstraint] = (),
         constraints_are_global: bool | None = None,
         extra_part_dof_blocks: Sequence[np.ndarray] = (),
     ) -> None:
@@ -3083,6 +3718,12 @@ class DistributedConstraintPlan:
 
         # 1. Convert local/global PeriodicBC & MultiPointConstraint items to global MPCs
         #    using a single unconditional collective (safe even if len(constraints) varies by rank).
+        hang_tup = tuple(hanging_constraints)
+        for hm in hang_tup:
+            if not isinstance(hm, MultiPointConstraint):
+                raise TypeError(
+                    f"Expected MultiPointConstraint in hanging_constraints, got {type(hm).__name__}."
+                )
         constraints_tup = tuple(constraints)
         for item in constraints_tup:
             if not isinstance(item, (PeriodicBC, MultiPointConstraint)):
@@ -3136,11 +3777,27 @@ class DistributedConstraintPlan:
                         )
                     )
 
-        # Gather & deduplicate global MPCs across all ranks in canonical order
-        all_rank_mpcs = _allgather_pyobj(self._comm, local_mpcs)
-        seen_mpc_keys: set[tuple[int, tuple[int, ...], tuple[float, ...], float]] = set()
+        # Gather & deduplicate global hanging + user MPCs across all ranks in canonical order
+        all_rank_packets = _allgather_pyobj(self._comm, (hang_tup, local_mpcs))
+        seen_hang_keys: set[tuple[int, tuple[int, ...], tuple[float, ...], float]] = set()
+        global_hang_mpcs: list[MultiPointConstraint] = []
+        for r_hang, _ in all_rank_packets:
+            for hm in r_hang:
+                h_key = (hm.dependent_dof, hm.independent_dofs, hm.weights, hm.offset)
+                if h_key not in seen_hang_keys:
+                    seen_hang_keys.add(h_key)
+                    global_hang_mpcs.append(hm)
+
+        seen_mpc_keys: set[tuple[int, tuple[int, ...], tuple[float, ...], float]] = set(
+            seen_hang_keys
+        )
         global_mpcs: list[MultiPointConstraint] = []
-        for r_list in all_rank_mpcs:
+        for tm in compiled_dirichlet.global_trace_mpcs:
+            t_key = (tm.dependent_dof, tm.independent_dofs, tm.weights, tm.offset)
+            if t_key not in seen_mpc_keys:
+                seen_mpc_keys.add(t_key)
+                global_mpcs.append(tm)
+        for _, r_list in all_rank_packets:
             for mpc in r_list:
                 m_key = (mpc.dependent_dof, mpc.independent_dofs, mpc.weights, mpc.offset)
                 if m_key not in seen_mpc_keys:
@@ -3155,9 +3812,6 @@ class DistributedConstraintPlan:
             )
 
         rules: dict[int, tuple[dict[int, float], float, dict[int, float]]] = {}
-        for dof in compiled_dirichlet.global_dep_dofs_np:
-            d_int = int(dof)
-            rules[d_int] = ({}, 0.0, {d_int: 1.0})
 
         def _expand(
             expr: dict[int, float],
@@ -3193,14 +3847,15 @@ class DistributedConstraintPlan:
                 raise ValueError("Cyclic dependency detected in distributed linear constraints.")
             return cur, cur_mpc, cur_dir
 
-        for mpc in global_mpcs:
-            rhs_map: dict[int, float] = {}
-            for ind_dof, w in zip(mpc.independent_dofs, mpc.weights):
-                rhs_map[ind_dof] = rhs_map.get(ind_dof, 0.0) + w
-            eq: dict[int, float] = {mpc.dependent_dof: 1.0}
+        def _add_equation(
+            dep_dof: int,
+            rhs_map: dict[int, float],
+            offset_val: float,
+        ) -> None:
+            eq: dict[int, float] = {dep_dof: 1.0}
             for k, w in rhs_map.items():
                 eq[k] = eq.get(k, 0.0) - float(w)
-            eq, mpc_sub, dir_sub = _expand(eq, -float(mpc.offset), {})
+            eq, mpc_sub, dir_sub = _expand(eq, -float(offset_val), {})
             rhs_mpc = -mpc_sub
             rhs_dir = {dd: -dc for dd, dc in dir_sub.items() if abs(dc) > 1e-15}
             rhs_val = rhs_mpc + sum(dc * float(dir_full_np[dd]) for dd, dc in rhs_dir.items())
@@ -3210,9 +3865,9 @@ class DistributedConstraintPlan:
                     raise ValueError(
                         f"Inconsistent distributed linear constraints (residual={rhs_val:.3e})."
                     )
-                continue
-            if mpc.dependent_dof in eq and abs(eq[mpc.dependent_dof]) > 1e-13:
-                pivot = mpc.dependent_dof
+                return
+            if dep_dof in eq and abs(eq[dep_dof]) > 1e-13:
+                pivot = dep_dof
             else:
                 pivot = max(eq.keys(), key=lambda k: (abs(eq[k]) > 1e-8, k))
             piv_val = eq.pop(pivot)
@@ -3241,6 +3896,41 @@ class DistributedConstraintPlan:
                         else:
                             t_map[k] = nv_k
                     rules[dep] = (t_map, t_mpc, t_dir)
+
+        # 2a. Eliminate hanging_constraints first so hanging-dependent DOFs take priority
+        # over redundant boundary Dirichlet clamping (matching ConstraintSystem.from_bcs).
+        for hm in global_hang_mpcs:
+            rhs_h: dict[int, float] = {}
+            for ind_dof, w in zip(hm.independent_dofs, hm.weights):
+                rhs_h[ind_dof] = rhs_h.get(ind_dof, 0.0) + w
+            _add_equation(hm.dependent_dof, rhs_h, hm.offset)
+
+        hang_reduced_deps = tuple(rules.keys())
+        hang_reduced_set = set(hang_reduced_deps)
+
+        # 2b. Insert Dirichlet BCs on non-hanging-dependent DOFs and back-substitute into hanging rules.
+        for dof in compiled_dirichlet.global_dep_dofs_np:
+            d_int = int(dof)
+            if d_int in hang_reduced_set:
+                continue
+            rules[d_int] = ({}, 0.0, {d_int: 1.0})
+            for dep in hang_reduced_deps:
+                t_map, t_mpc, t_dir = rules[dep]
+                if d_int in t_map:
+                    w = t_map.pop(d_int)
+                    nv_d = t_dir.get(d_int, 0.0) + w
+                    if abs(nv_d) <= 1e-15:
+                        t_dir.pop(d_int, None)
+                    else:
+                        t_dir[d_int] = nv_d
+                    rules[dep] = (t_map, t_mpc, t_dir)
+
+        # 2c. Eliminate user PeriodicBC and MultiPointConstraint items.
+        for mpc in global_mpcs:
+            rhs_u: dict[int, float] = {}
+            for ind_dof, w in zip(mpc.independent_dofs, mpc.weights):
+                rhs_u[ind_dof] = rhs_u.get(ind_dof, 0.0) + w
+            _add_equation(mpc.dependent_dof, rhs_u, mpc.offset)
 
         is_dep = np.zeros(n_full, dtype=bool)
         if rules:
@@ -3389,7 +4079,18 @@ class DistributedConstraintPlan:
             cand_halo = np.unique(
                 np.concatenate([extra_red_needed, peer_red_halo])
             ).astype(np.int32)
-            halo_red_gids = cand_halo[~np.isin(cand_halo, owned_red_gids)]
+            cand_halo = cand_halo[~np.isin(cand_halo, owned_red_gids)]
+            halo_full_red = dof_to_red[full_part.halo_global_ids]
+            halo_full_red = halo_full_red[halo_full_red >= 0]
+            if halo_full_red.size > 0 and cand_halo.size > 0:
+                in_cand = halo_full_red[np.isin(halo_full_red, cand_halo)]
+                # Deduplicate while preserving full_part.halo_global_ids order, then append algebraic extras
+                _, first_idx = np.unique(in_cand, return_index=True)
+                pref_h = in_cand[np.sort(first_idx)]
+                rem_h = cand_halo[~np.isin(cand_halo, pref_h)]
+                halo_red_gids = np.concatenate([pref_h, rem_h]).astype(np.int32)
+            else:
+                halo_red_gids = cand_halo
 
         self._reduced_partition = DistributedPartition.from_global_ids(
             owned_red_gids, halo_red_gids, n_red, self._comm
@@ -3447,6 +4148,7 @@ class DistributedConstraintPlan:
         compiled_dirichlet: CompiledDistributedDirichletBC,
         constraints: Sequence[MultiPointConstraint | PeriodicBC],
         *,
+        hanging_constraints: Sequence[MultiPointConstraint] = (),
         constraints_are_global: bool | None = None,
         extra_part_dof_blocks: Sequence[np.ndarray] = (),
     ) -> DistributedConstraintPlan:
@@ -3454,6 +4156,7 @@ class DistributedConstraintPlan:
             space,
             compiled_dirichlet,
             constraints,
+            hanging_constraints=hanging_constraints,
             constraints_are_global=constraints_are_global,
             extra_part_dof_blocks=extra_part_dof_blocks,
         )
@@ -3921,7 +4624,7 @@ class DistributedConstraintPlan:
                 o_ix_np = np.asarray(offd_layout.indices, dtype=np.int32)
                 o_rw_np = np.asarray(offd_layout.rows, dtype=np.int32)
 
-                if size == 1 or n_red_halo == 0:
+                if size == 1:
                     ov_r_in = np.concatenate([d_rw_np, o_rw_np])
                     ov_c_in = np.concatenate([d_ix_np, o_ix_np + n_red_own])
                     overlap_layout, ov_inv = _build_static_csr_layout(
@@ -4430,6 +5133,64 @@ def assemble_distributed_external_load(
                 vertices=verts_loc,
                 neumann_values=(ov_loc,) if ov_loc is not None else None,
             )
+            if (
+                space.is_xfem
+                and getattr(ls, "n_enr_dofs", 0) > 0
+                and ls.mesh.topological_dim >= 2
+                and c_nbc.kind == "boundary"
+                and c_nbc.local_bc.facet_blocks
+            ):
+                from ..fem.bcs import _map_facets_to_parent_cells_batched
+                from ..xfem.interface import _evaluate_xfem_on_boundary_facet
+
+                val_eff = c_nbc.local_bc.value if ov_loc is None else ov_loc
+                fblocks_n = c_nbc.local_bc.facet_blocks
+                per_b_vals = _split_multi_block_neumann_value(
+                    val_eff, len(fblocks_n), space.n_components, c_nbc.component
+                )
+                u_c = space.n_components
+                for fb_n, vb_n in zip(fblocks_n, per_b_vals):
+                    if fb_n.n_facets == 0 or fb_n.cell_type is None:
+                        continue
+                    with jax.ensure_compile_time_eval():
+                        b_ids, p_cells, l_fidx = _map_facets_to_parent_cells_batched(
+                            ls, fb_n.facets  # type: ignore[arg-type]
+                        )
+                    for f_i in range(fb_n.n_facets):
+                        b_idx = int(b_ids[f_i])
+                        row_e = int(p_cells[f_i])
+                        batch_n = ls.batches[b_idx]
+                        if not getattr(batch_n, "is_enriched", False):
+                            continue
+                        with jax.ensure_compile_time_eval():
+                            x_q_np, dsW_np, _, phi_enr_np = _evaluate_xfem_on_boundary_facet(
+                                ls, fb_n, f_i, b_idx, row_e, int(l_fidx[f_i])  # type: ignore[arg-type]
+                            )
+                        if phi_enr_np.shape[1] == 0:
+                            continue
+                        with jax.ensure_compile_time_eval():
+                            x_q_j = jnp.asarray(x_q_np, dtype=jnp.float64)
+                            dsW_j = jnp.asarray(dsW_np, dtype=jnp.float64)
+                            phi_enr_j = jnp.asarray(phi_enr_np, dtype=jnp.float64)
+                            n_std_ed = batch_n.n_std_shape_functions * u_c  # type: ignore[attr-defined]
+                            enr_dofs_j = jnp.asarray(
+                                batch_n.elem_dofs_np[row_e, n_std_ed:], dtype=jnp.int32
+                            )
+                        vals_j = _evaluate_bc_values_jax(
+                            vb_n, x_q_j, u_c, c_nbc.component
+                        )
+                        if c_nbc.component is not None:
+                            t_q = (
+                                jnp.zeros((x_q_np.shape[0], u_c), dtype=jnp.float64)
+                                .at[:, int(c_nbc.component)]
+                                .set(vals_j.ravel())
+                            )
+                        else:
+                            t_q = vals_j.reshape(x_q_np.shape[0], u_c)
+                        f_enr_loc = jnp.einsum(
+                            "qk,qu,q->ku", phi_enr_j, t_q, dsW_j
+                        ).ravel()
+                        f_ls = f_ls.at[enr_dofs_j].add(f_enr_loc)
 
     f_owned = space.accumulate_local_space_to_owned(f_ls)
     if direct_owned is not None:
@@ -4855,11 +5616,7 @@ def assemble_distributed_diag_and_nodal_blocks(
     u_comp = space.n_components
     n_part = space.n_owned + space.n_halo
 
-    if (
-        not space.local_space.is_petrov_galerkin
-        and not space.global_has_uncondensed_bubbles
-        and n_part % u_comp == 0
-    ):
+    if space.can_assemble_nodal_blocks:
         if u_owned is None:
             u_part = None
             u_ls = None
@@ -5035,6 +5792,7 @@ __all__ = [
     "SubdomainGenericContribution",
     "SubdomainHeterogeneousPhysics",
     "SubdomainRegionPhysics",
+    "SubdomainXFEMInterfaceContribution",
     "adapt_contributions_for_subdomain",
     "adapt_physics_for_subdomain",
     "adapt_subdomain_params",
