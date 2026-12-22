@@ -16,6 +16,48 @@ if TYPE_CHECKING:
     from ..fem.space import FunctionSpace
 
 
+def _is_batch_state_mapping(reg_st: Any, sub_physics: PhysicsModel) -> bool:
+    """Return ``True`` when ``reg_st`` is a ``{batch_idx: st_rb}`` dict rather than a single-batch state."""
+    if not isinstance(reg_st, Mapping):
+        return False
+    sample = sub_physics.init_state(0, 1)
+    if len(reg_st) == 0:
+        return not (isinstance(sample, Mapping) and len(sample) == 0)
+    if not all(
+        isinstance(k, (int, np.integer)) and not isinstance(k, bool)
+        for k in reg_st.keys()
+    ):
+        return False
+    if not isinstance(sample, Mapping) or not all(
+        isinstance(k, (int, np.integer)) and not isinstance(k, bool)
+        for k in sample.keys()
+    ):
+        return True
+    return not any(isinstance(v, (jax.Array, np.ndarray)) for v in reg_st.values())
+
+
+def _sanitize_sub_physics_state(
+    sub_physics: PhysicsModel,
+    st_val: Any,
+    p_val: Any,
+) -> Any:
+    """Sanitize state for ``sub_physics``, supporting Bimaterial/Heterogeneous wrappers."""
+    if st_val is None or not sub_physics.is_stateful:
+        return None
+    if type(sub_physics).sanitize_projected_state is PhysicsModel.sanitize_projected_state:
+        if hasattr(sub_physics, "physics_neg") and hasattr(sub_physics, "physics_pos"):
+            pn, pp = sub_physics._unpack_params(p_val)
+            st_n = st_val.get("neg") if isinstance(st_val, Mapping) else None
+            st_p = st_val.get("pos") if isinstance(st_val, Mapping) else None
+            return {
+                "neg": _sanitize_sub_physics_state(sub_physics.physics_neg, st_n, pn),
+                "pos": _sanitize_sub_physics_state(sub_physics.physics_pos, st_p, pp),
+            }
+        if hasattr(sub_physics, "base_physics"):
+            return _sanitize_sub_physics_state(sub_physics.base_physics, st_val, p_val)
+    return sub_physics.sanitize_projected_state(st_val, p_val)
+
+
 @dataclass(frozen=True)
 class RegionBlock:
     """Static subdomain element partition binding a mesh region to a :class:`PhysicsModel`."""
@@ -211,25 +253,92 @@ class RegionPhysics(PhysicsModel):
         }
 
     def init_state_for_space(self, space: FunctionSpace) -> dict[str | int, Any]:
-        """Allocate per-region quadrature state for a single-shape or mixed ``FunctionSpace``.
+        """Allocate per-region quadrature state for a single-shape, mixed, or XFEM space.
 
-        For single-shape spaces, preserves ``{b.key: b.physics.init_state(b.n_elements, Q)}``.
-        For mixed spaces, stores ``{b.key: {batch_idx: b.physics.init_state(E_{r,b}, Q_b)}}``
-        for stateful regions and ``None`` for stateless regions.
+        For single-shape standard ``FunctionSpace``s, preserves
+        ``{b.key: b.physics.init_state(E_r, Q)}``.  For mixed spaces or any
+        ``XFEMSpace`` (whose batches carry ``global_cell_indices``), slices each
+        batch directly via ``space.mesh.cell_tags == b.tag`` and stores
+        ``{b.key: {batch_idx: b.physics.init_state(E_{r,b}, Q_b)}}`` for stateful
+        regions and ``None`` for stateless regions.
         """
-        if not space.is_mixed:
-            return self.init_state(space.n_elements, space.batches[0].n_quad_points)
+        has_g_indices = any(hasattr(b, "global_cell_indices") for b in space.batches)
+        if not space.is_mixed and not has_g_indices:
+            q0 = space.batches[0].n_quad_points if len(space.batches) > 0 else 1
+            if space.mesh is self.mesh:
+                return self.init_state(space.n_elements, q0)
+            tags_arr = np.asarray(space.mesh.cell_tags, dtype=np.int32)
+            return {
+                b.key: (
+                    b.physics.init_state(int(np.count_nonzero(tags_arr == b.tag)), q0)
+                    if b.physics.is_stateful
+                    else None
+                )
+                for b in self.blocks
+            }
+
+        tags_arr = np.asarray(space.mesh.cell_tags, dtype=np.int32)
         out: dict[str | int, Any] = {}
         for b in self.blocks:
             if not b.physics.is_stateful:
                 out[b.key] = None
             else:
+                st_b_map: dict[int, Any] = {}
+                for b_idx, batch in enumerate(space.batches):
+                    if hasattr(batch, "global_cell_indices"):
+                        g_cells = np.asarray(batch.global_cell_indices, dtype=np.int64)
+                    else:
+                        g_cells = np.arange(
+                            batch.global_cell_offset,
+                            batch.global_cell_offset + batch.n_elements,
+                            dtype=np.int64,
+                        )
+                    if g_cells.size > 0:
+                        n_rb_b = int(np.count_nonzero(tags_arr[g_cells] == b.tag))
+                        if n_rb_b > 0:
+                            st_b_map[b_idx] = b.physics.init_state(
+                                n_rb_b, batch.n_quad_points
+                            )
+                out[b.key] = st_b_map
+        return out
+
+    def sanitize_projected_state(
+        self,
+        state: Any,
+        params: Any = None,
+    ) -> dict[str | int, Any] | None:
+        """Sanitize projected per-region state across single-batch and multi-batch layouts."""
+        if state is None:
+            return None
+        if not self.is_stateful:
+            return {b.key: None for b in self.blocks}
+        if not isinstance(state, Mapping):
+            raise TypeError(
+                f"RegionPhysics state must be a mapping keyed by region {self.region_keys}, "
+                f"got {type(state).__name__}."
+            )
+        p_map = self._unpack_block_params(params)
+        out: dict[str | int, Any] = {}
+        for b in self.blocks:
+            if not b.physics.is_stateful:
+                out[b.key] = None
+                continue
+            reg_st = state.get(b.key)
+            if reg_st is None:
+                out[b.key] = None
+                continue
+            p_rb = p_map.get(b.key)
+            if _is_batch_state_mapping(reg_st, b.physics):
                 out[b.key] = {
-                    b_idx: b.physics.init_state(
-                        int(loc_np.shape[0]), space.batches[b_idx].n_quad_points
+                    int(b_idx): (
+                        None
+                        if st_b is None
+                        else _sanitize_sub_physics_state(b.physics, st_b, p_rb)
                     )
-                    for b_idx, loc_np, _ in b.batch_slices
+                    for b_idx, st_b in reg_st.items()
                 }
+            else:
+                out[b.key] = _sanitize_sub_physics_state(b.physics, reg_st, p_rb)
         return out
 
     def _unpack_batch_block_state(
@@ -254,15 +363,22 @@ class RegionPhysics(PhysicsModel):
         reg_st = state[region_block.key]
         if reg_st is None:
             return region_block.physics.init_state(n_local_elem, n_quad)
+        if _is_batch_state_mapping(reg_st, region_block.physics):
+            if batch_idx in reg_st:
+                st_b = reg_st[batch_idx]
+                return (
+                    region_block.physics.init_state(n_local_elem, n_quad)
+                    if st_b is None
+                    else st_b
+                )
+            if not space.is_mixed:
+                return region_block.physics.init_state(n_local_elem, n_quad)
+            raise KeyError(
+                f"Mixed-space RegionPhysics state for region {region_block.key!r} is missing "
+                f"batch index {batch_idx}."
+            )
         if not space.is_mixed:
             return reg_st
-        if isinstance(reg_st, Mapping) and batch_idx in reg_st:
-            st_b = reg_st[batch_idx]
-            return (
-                region_block.physics.init_state(n_local_elem, n_quad)
-                if st_b is None
-                else st_b
-            )
         raise KeyError(
             f"Mixed-space RegionPhysics state for region {region_block.key!r} is missing "
             f"batch index {batch_idx}."

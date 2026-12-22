@@ -1,6 +1,8 @@
 # `femx` Distributed GPU Domain Decomposition, Top-Level JAX JIT, & SPMD Autodiff Architecture
 
-This document is the authoritative architectural reference and invariant guide for `femx.distributed` (`src/femx/distributed/{partition,space,assembly,problem,__init__}.py`). It documents the design decisions, data layouts, collective SPMD contracts, and strict feature-retention invariants that enable `femx` to solve multi-rank GPU finite element problems across **every** `femx` mesh topology, basis, quadrature, boundary condition, multipoint constraint, auxiliary `ElementContribution`, and constitutive model — while preserving 100% of single-process `femx` behavior, end-to-end top-level `@jax.jit` compilation (`traces == 1`), and exact forward/reverse Implicit Function Theorem (IFT) automatic differentiation on both pure-JAX and PETSc backends.
+This document is the authoritative architectural reference and invariant guide for `femx.distributed` (`src/femx/distributed/{partition,space,assembly,problem,adaptivity,__init__}.py`). It documents the design decisions, data layouts, collective SPMD contracts, and strict feature-retention invariants that enable `femx` to solve multi-rank GPU finite element problems across **every** `femx` mesh topology, basis, quadrature, boundary condition, multipoint constraint, auxiliary `ElementContribution`, constitutive model, $hp$-AMR workflow, and evolving cohesive XFEM crack — while preserving 100% of single-process `femx` behavior, end-to-end top-level `@jax.jit` compilation (`traces == 1`), and exact forward/reverse Implicit Function Theorem (IFT) automatic differentiation on both pure-JAX and PETSc backends.
+
+> **Feature & Combination Compatibility Guide:** For mathematical weak forms, cohesive/crack-band mesh-sizing rules, solver selection under strain softening, and explicit distributed/feature-combination limitations, see **[`docs/FEATURES_AND_LIMITATIONS.md`](FEATURES_AND_LIMITATIONS.md)**.
 
 ---
 
@@ -15,13 +17,14 @@ This document is the authoritative architectural reference and invariant guide f
 - **Zero impact on single-process `femx`**: Existing `Mesh`, `FunctionSpace`, `Problem`, `SolverConfig`, `Solution`, `LoadStepSolutions`, `FieldOutput`, physics models, ML models, cohesive zone laws, and constraints are 100% untouched. Single-process workflows incur zero communication or partitioning overhead.
 
 ### 1.2 Public Surface (`femx.distributed` & `femx`)
-All 17 distributed symbols are exported from `femx.distributed` and re-exported at the top level of `femx`:
+All distributed symbols are exported from `femx.distributed` and re-exported at the top level of `femx`:
 
 | Category | Exported Symbols | Module |
 | :--- | :--- | :--- |
 | **Partitioning & Pre-Decomposed Ingestion** | `PartitionMethod`, `SubdomainMesh`, `DomainDecomposition`, `partition_cells`, `decompose_mesh`, `subdomains_from_cell_partition`, `negotiate_subdomain_mesh`, `exterior_boundary_vertices`, `exterior_boundary_facet_blocks`, `match_periodic_boundaries_distributed` | `femx.distributed.partition` |
-| **Function Spaces & Constraints** | `DistributedFunctionSpace`, `DistributedConstraintPlan` | `femx.distributed.space`, `femx.distributed.assembly` |
-| **Problem, Solvers, & Post-Processing** | `DistributedSolverConfig`, `DistributedProblem`, `DistributedSolution`, `DistributedLoadStepSolutions`, `DistributedFieldOutput` | `femx.distributed.problem` |
+| **Function Spaces & Constraints** | `DistributedFunctionSpace`, `DistributedXFEMSpace`, `DistributedConstraintPlan` | `femx.distributed.space`, `femx.distributed.adaptivity`, `femx.distributed.assembly` |
+| **Problem, Solvers, & Post-Processing** | `DistributedSolverConfig`, `DistributedProblem`, `DistributedXFEMProblem`, `DistributedSolution`, `DistributedLoadStepSolutions`, `DistributedFieldOutput` | `femx.distributed.problem`, `femx.distributed.adaptivity` |
+| **$hp$-AMR, State Projection, Reuse, & Evolving Cohesive Cracks** | `DistributedAdaptiveProblem`, `DistributedIncrementalProblem`, `DistributedEvolvingCohesiveCrackProblem`, `distributed_kelly_error_estimator`, `distributed_zz_error_estimator`, `distributed_estimate_hp_smoothness`, `mark_elements_distributed`, `mark_hp_elements_distributed`, `transfer_distributed_solution`, `transfer_distributed_state`, `transfer_distributed_xfem_cohesive_state` | `femx.distributed.adaptivity` |
 
 ---
 
@@ -125,6 +128,24 @@ Key adapter invariants in `assembly.py`:
    - Adapts `MLSolverInitializer` and analytical predictors locally on owned vertices, and executes `MockMLSolverInitializer.from_linear_surrogate` via a cached linear `DistributedProblem` (`reuse_operator=True`), projecting initial guesses onto the kinematically admissible manifold (`project_admissible_owned`).
    - `DistributedSolution` and `DistributedFieldOutput` provide collective `l2_error` and `h1_seminorm_error`, cross-rank `lumped_l2` and `consistent_l2` nodal projections, `0`-cell-region-safe `compute_derived` (using `jax.eval_shape` on dummy `(1, Q, ...)` inputs when `n_elements == 0`), VTU export (`export_subdomain_vtu` writing per-rank subdomain `.vtu` files, and `export_vtu` collectively reconstructing the global solution via `to_global_solution()` and writing a gathered global `.vtu` file on rank 0), and `to_global_solution(global_problem=None)` (collectively reconstructing the global `Mesh`, `FunctionSpace`, `u_flat`, `u_interior`, and multi-region/mixed-mesh `state` even in pure pre-decomposed mode where `space.local_space.is_mixed` may be `False` on 1-shape ranks of a globally mixed mesh!).
 
+### 2.6 Distributed $hp$-AMR, Unfitted XFEM, Bound-Preserving State Projection, & Evolving Cohesive Cracks (`src/femx/distributed/adaptivity.py`)
+
+`femx.distributed` extends single-process $hp$-AMR, changing-DoF reuse, unfitted XFEM, internal state projections, and evolving cohesive cracks to multi-rank SPMD execution with strict numerical equivalence:
+
+1. **Collective `DistributedXFEMSpace` & `SubdomainXFEMCohesiveContribution` Lockstep**:
+   - `DistributedXFEMSpace` synchronizes global enrichment conditioning (`support_tol` sub-volume and $H^1+L^2$ Gram Schur ratios) across `comm` so shared subdomain boundary nodes receive identical active `EnrichmentRecord`s on every touching rank, partitioning DOFs into `[owned_std, owned_enr, halo_std, halo_enr]`.
+   - When an unfitted `XFEMCohesiveContribution` cuts elements on only a subset of ranks, `adapt_contributions_for_subdomain` broadcasts `(n_edofs, default_params, is_linear, is_symmetric, is_stateful, law)` across `comm` so ranks owning `0` cut elements still construct a stateful `SubdomainXFEMCohesiveContribution` with empty `law.init_state(0, 1)` `(0, 1, *var_shape)` state arrays and cotangent zero-touch anchors — keeping `contrib_states` PyTree `treedef`s 100% identical across all ranks during `distributed_newton_solve` and `jax.lax.scan`.
+2. **Distributed $hp$-AMR & Changing-DoF Incremental Reuse (`DistributedAdaptiveProblem`, `DistributedIncrementalProblem`)**:
+   - `distributed_kelly_error_estimator`, `distributed_zz_error_estimator`, and `distributed_estimate_hp_smoothness` evaluate flux jumps and recovered gradients across subdomain halos without double-advancing history states, feeding `mark_elements_distributed` and `mark_hp_elements_distributed`.
+   - `DistributedIncrementalProblem` tracks per-rank unchanged cells across `adapt(...)`, `enrich(...)`, and `update_enrichment(...)`, reusing unchanged element geometries, stiffness blocks, `jetsci.distributed.DistributedIncrementalCSRPlan` scatter maps, and distributed Block-Jacobi/Jacobi preconditioner blocks while automatically projecting `self._state` and `self._contrib_states`.
+3. **SPMD Bound-Preserving State Projection (`transfer_distributed_state`)**:
+   - Each rank packs active source quadrature coordinates, reference coordinates, positive `JxW` weights, `side_sign`, and flattened state values for its owned source cells and exchanges compact cell packets via `_allgather_pyobj(comm, ...)` so child/coarsened/rebalanced cells migrating across rank boundaries have complete source history.
+   - Each rank applies the identical weighted $L^2(\hat{K})$ polynomial reconstruction + Barth–Jespersen/Zhang–Shu convex bound limiter + `physics.sanitize_projected_state` operator as single-process `transfer_state`.
+   - **Per-Rank Bulk State Container Invariant**: On `DistributedXFEMSpace`, an uncut rank has `len(local_space.batches) == 1` (`local_space.is_mixed == False`) and therefore receives an **unwrapped** single-batch state dictionary, whereas a cut/multi-batch rank (`local_space.is_mixed == True`) receives a `tuple` of length `len(local_space.batches)` (or `{region_key: {b_idx: ...}}`), matching `init_subdomain_physics_state` on every rank and agreeing with single-process `transfer_state` to $< 10^{-13}$.
+4. **Collective Evolving Cohesive XFEM Cracks (`DistributedEvolvingCohesiveCrackProblem`)**:
+   - At the end of each equilibrated load step, ranks extract active crack-front cohesive opening samples `(g_cell, x_q, dsW, psi_q, delta_m_q, damage_q)` on owned cut elements (plus ahead-of-tip bulk stress samples for `"max_hoop_stress"` kinking) and allgather them sorted canonically by `(g_cell, q_idx)`.
+   - Consequently, **every rank computes bit-for-bit identical `CrackFrontMetrics`, propagation direction, and `crack_next`**, holding the crack stationary below $\delta_{\text{crit}}$ and collectively rebuilding `DistributedXFEMSpace`, projecting bulk & cohesive states (`transfer_distributed_state`, `transfer_distributed_xfem_cohesive_state`), and re-equilibrating via `DistributedXFEMProblem` above $\delta_{\text{crit}}$.
+
 ---
 
 ## 3. Non-Negotiable Invariants Checklist for Future Agents & Collaborators
@@ -134,7 +155,7 @@ Before modifying anything in `src/femx/distributed/` or `src/femx/`, verify **ev
 1. **Solver & Dependency Encapsulation (`test_multiphysics_architecture.py`)**:
    - **NEVER** add Krylov/direct/Newton/Picard solvers, `*Preconditioner` classes, `.linalg.solve` / `custom_linear_solve` / `spsolve` calls, concrete physics names (`LinearElasticity`, `HeatDiffusion`, `Hyperelasticity`, etc.), or imports of `mpi4py`, `petsc4py`, `cupy`, `flax`, `jaxopt`, `numba`, `basix`, or `igl` inside `src/femx/`. Delegate 100% of algebraic solves, preconditioners, and MPI/PETSc device communication to `jetsci.distributed`.
 2. **Preserve Single-Process `femx` Semantics & Public Exports**:
-   - Keep all existing single-process `femx` APIs, `Problem`/`FunctionSpace`/`Mesh` behavior, and all 17 `femx.distributed.__all__` exports in `femx.__all__` intact. Never create a root `AGENTS.md` in `femx` (`test_multiphysics_architecture.py` audits repository structure and metadata).
+   - Keep all existing single-process `femx` APIs, `Problem`/`FunctionSpace`/`Mesh` behavior, and all `femx.distributed.__all__` exports in `femx.__all__` intact. Never create a root `AGENTS.md` in `femx` (`test_multiphysics_architecture.py` audits repository structure and metadata).
 3. **Collective SPMD Lockstep Across Degenerate Ranks**:
    - Any collective operation (`allreduce`, `allgather`, `halo_exchange_forward`, `halo_exchange_reverse_add`, `barrier`, distributed Krylov/Newton/Picard/PETSc solve) **MUST** execute in identical order and count on **all $P$ ranks** — including ranks with `0` cells, `0` owned vertices, `0` free DOFs (100% Dirichlet-clamped), `0` cells in a `RegionPhysics` material block, `0` `CohesiveInterface` elements, or only `1` shape block of a globally mixed mesh.
    - Always synchronize problem-level branch flags collectively in `_sync_collective_flags()`. Never gate a collective call on a rank-local condition!
@@ -149,6 +170,8 @@ Before modifying anything in `src/femx/distributed/` or `src/femx/`, verify **ev
    - Never construct JAX PyTree `dict`s keyed by `CellType` or `(CellType, int)` (unsortable Python `Enum` keys); always normalize per-block parameters to canonical global-block `tuple`s via `_normalize_batch_param_pytree` and unwrap single-shape subdomain batches via `active_global_block_indices`.
 7. **Orientation, Ownership, & Exterior Cut Cancellation**:
    - Never reorder intra-cell local vertex indices (`cells[e, :]`) during partitioning or `[owned, halo]` vertex permutation ($\det\mathbf{J} > 0$ must hold), always assign `NeumannBC` facets to their **parent bulk element's owner rank**, and always cancel inter-rank cut facets (including conforming 3D quad-vs-two-tri mixed cuts) in `exterior_boundary_facet_blocks`.
+8. **Per-Rank Bulk & Cohesive State PyTree Parity Across `DistributedXFEMSpace` & AMR**:
+   - Never wrap a 1-batch uncut rank (`not local_space.is_mixed`) in a 1-tuple during `transfer_distributed_state`; always match `init_subdomain_physics_state(new_space, adapted_physics)` on each rank, and always initialize empty `(0, Q_b, *var_shape)` stateful array leaves (never `None`) on ranks owning `0` cells of a stateful `RegionPhysics` block or `0` cut elements of a stateful `XFEMCohesiveContribution`.
 
 ---
 

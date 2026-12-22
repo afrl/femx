@@ -145,6 +145,39 @@ class BimaterialPhysics(PhysicsModel):
             return state.get("neg"), state.get("pos")
         raise TypeError("BimaterialPhysics state must be None or a mapping {'neg': ..., 'pos': ...}.")
 
+    def sanitize_projected_state(
+        self,
+        state: Any,
+        params: Any = None,
+    ) -> Any:
+        if state is None or not self.is_stateful:
+            return None
+        if isinstance(state, tuple):
+            return tuple(self.sanitize_projected_state(s_b, params) for s_b in state)
+        if isinstance(state, list):
+            return [self.sanitize_projected_state(s_b, params) for s_b in state]
+        if not isinstance(state, Mapping):
+            raise TypeError(
+                "BimaterialPhysics state must be None, a mapping {'neg': ..., 'pos': ...}, "
+                "or a sequence of per-batch mappings."
+            )
+        p_neg, p_pos = self._unpack_params(params)
+        st_neg = state.get("neg")
+        st_pos = state.get("pos")
+        fn_neg = getattr(self.physics_neg, "sanitize_projected_state", None)
+        fn_pos = getattr(self.physics_pos, "sanitize_projected_state", None)
+        clean_neg = (
+            (fn_neg(st_neg, p_neg) if fn_neg is not None else st_neg)
+            if (self.physics_neg.is_stateful and st_neg is not None)
+            else None
+        )
+        clean_pos = (
+            (fn_pos(st_pos, p_pos) if fn_pos is not None else st_pos)
+            if (self.physics_pos.is_stateful and st_pos is not None)
+            else None
+        )
+        return {"neg": clean_neg, "pos": clean_pos}
+
     def residual_integrand(
         self,
         u_q: jax.Array,
@@ -2042,6 +2075,88 @@ class XFEMProblem(Problem):
             else:
                 out.append(c.default_params() if p_i is None else p_i)
         return tuple(out)
+
+    def _resolve_contrib_states(
+        self, contrib_states: Sequence[Any] | None
+    ) -> tuple[Any, ...]:
+        n_c = len(self.contributions)
+        n_raw = len(self._raw_contributions)
+        if contrib_states is None:
+            return self.init_contrib_states()
+
+        if n_c == 0:
+            if len(contrib_states) == 0:
+                return ()
+            if len(contrib_states) == n_raw and all(
+                s_r is None or (isinstance(s_r, (tuple, list)) and len(s_r) == 0)
+                for s_r in contrib_states
+            ):
+                return ()
+            raise ValueError(
+                f"Problem has 0 active contributions, but got {len(contrib_states)} contrib_states."
+            )
+
+        def _unpack_raw_sequence(seq: Sequence[Any]) -> list[Any]:
+            flat: list[Any] = []
+            for raw_c, cnt, s_raw in zip(
+                self._raw_contributions, self._raw_contrib_counts, seq
+            ):
+                if cnt == 0:
+                    if s_raw is not None and not (
+                        isinstance(s_raw, (tuple, list)) and len(s_raw) == 0
+                    ):
+                        raise ValueError(
+                            f"Expected None or empty tuple for 0-batch contribution "
+                            f"{type(raw_c).__name__}, got {type(s_raw).__name__}."
+                        )
+                    continue
+                if hasattr(raw_c, "to_batch_contributions"):
+                    if s_raw is None:
+                        flat.extend([None] * cnt)
+                    elif isinstance(s_raw, (tuple, list)) and len(s_raw) == cnt:
+                        flat.extend(s_raw)
+                    else:
+                        raise ValueError(
+                            f"Expected None or {cnt}-tuple state for multi-batch "
+                            f"{type(raw_c).__name__}, got {type(s_raw).__name__}."
+                        )
+                else:
+                    flat.append(s_raw)
+            return flat
+
+        if len(contrib_states) == n_c and len(contrib_states) != n_raw:
+            resolved_flat = list(contrib_states)
+        elif len(contrib_states) == n_raw and len(contrib_states) != n_c:
+            resolved_flat = _unpack_raw_sequence(contrib_states)
+        elif len(contrib_states) == n_c:
+            # n_c == n_raw (every raw contribution has count 1): distinguish a raw 1-tuple
+            # wrapper (e.g. [(batch_state,)]) from an already-flat sequence ([batch_state]).
+            resolved_flat = []
+            for raw_c, sc, s_item in zip(
+                self._raw_contributions, self.contributions, contrib_states
+            ):
+                if (
+                    hasattr(raw_c, "to_batch_contributions")
+                    and isinstance(s_item, (tuple, list))
+                    and len(s_item) == 1
+                ):
+                    proto = sc.init_state() if sc.is_stateful else None
+                    if not isinstance(proto, (tuple, list)) or isinstance(
+                        s_item[0], (tuple, list)
+                    ):
+                        resolved_flat.append(s_item[0])
+                        continue
+                resolved_flat.append(s_item)
+        else:
+            raise ValueError(
+                f"Expected {n_c} (expanded) or {n_raw} (raw) contrib_states entries, "
+                f"got {len(contrib_states)}."
+            )
+
+        return tuple(
+            (c.init_state() if (c.is_stateful and s is None) else s)
+            for c, s in zip(self.contributions, resolved_flat)
+        )
 
     def _eval_linear_contrib_zero_residual(
         self, cp: tuple[Any, ...]

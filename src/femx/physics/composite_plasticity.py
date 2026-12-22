@@ -475,6 +475,46 @@ class SunChenCompositePlasticity(PhysicsModel):
             "epbar": jnp.zeros((n_elements, n_quad), dtype=jnp.float64),
         }
 
+    def sanitize_projected_state(
+        self,
+        state: Any,
+        params: Any = None,
+    ) -> dict[str, jax.Array] | None:
+        """Enforce ``epbar >= 0`` and zero fiber-direction plastic strain in ply frame."""
+        if state is None:
+            return None
+        eps_p = jnp.asarray(state["eps_p"], dtype=jnp.float64)
+        epbar = jnp.maximum(jnp.asarray(state["epbar"], dtype=jnp.float64), 0.0)
+        n_elem, n_quad = int(eps_p.shape[0]), int(eps_p.shape[1])
+
+        p = self._default_params if params is None else params
+        ang_src = p.get("angle_deg", self._default_params["angle_deg"]) if isinstance(p, dict) else self._default_params["angle_deg"]
+        ang_arr = jnp.asarray(ang_src, dtype=jnp.float64)
+        ang_eq: jax.Array | None = None
+        if ang_arr.ndim == 0 or (ang_arr.ndim == 1 and ang_arr.shape[0] == n_elem) or (
+            ang_arr.ndim == 2 and ang_arr.shape == (n_elem, n_quad)
+        ):
+            ang_eq = _broadcast_field(ang_arr, n_elem, n_quad)
+        elif _is_concrete(ang_arr) and ang_arr.size > 0:
+            ang_np = np.asarray(ang_arr, dtype=np.float64)
+            if float(np.max(np.abs(ang_np - float(ang_np.flat[0])))) <= 1e-14:
+                ang_eq = _broadcast_field(float(ang_np.flat[0]), n_elem, n_quad)
+
+        if ang_eq is not None:
+            R_k = (
+                _kelvin3_rotation_z(ang_eq)
+                if self.dim == 2
+                else _kelvin6_rotation_z(ang_eq)
+            )
+            eps_p_mat = jnp.einsum("eqji,eqj->eqi", R_k, eps_p)
+            eps_p_mat = eps_p_mat.at[..., 0].set(0.0)
+            eps_p = jnp.einsum("eqij,eqj->eqi", R_k, eps_p_mat)
+
+        return {
+            "eps_p": eps_p,
+            "epbar": epbar,
+        }
+
     def _return_map_2d(
         self,
         grad_u_q: jax.Array,
@@ -1159,6 +1199,20 @@ class TsaiWuPlasticity(PhysicsModel):
         return {
             "eps_p": jnp.zeros((n_elements, n_quad, self._n_kelvin), dtype=jnp.float64),
             "epbar": jnp.zeros((n_elements, n_quad), dtype=jnp.float64),
+        }
+
+    def sanitize_projected_state(
+        self,
+        state: Any,
+        params: Any = None,
+    ) -> dict[str, jax.Array] | None:
+        """Enforce ``epbar >= 0`` on projected Tsai-Wu plastic state."""
+        del params
+        if state is None:
+            return None
+        return {
+            "eps_p": jnp.asarray(state["eps_p"], dtype=jnp.float64),
+            "epbar": jnp.maximum(jnp.asarray(state["epbar"], dtype=jnp.float64), 0.0),
         }
 
     def _build_operators(

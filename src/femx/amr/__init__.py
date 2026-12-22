@@ -16,7 +16,11 @@ from .marking import (
     mark_elements,
     mark_hp_elements,
 )
-from .transfer import transfer_solution
+from .transfer import (
+    transfer_solution,
+    transfer_state,
+    transfer_xfem_state,
+)
 
 __all__ = [
     "AdaptiveCellNode",
@@ -30,4 +34,6 @@ __all__ = [
     "mark_elements",
     "mark_hp_elements",
     "transfer_solution",
+    "transfer_state",
+    "transfer_xfem_state",
 ]

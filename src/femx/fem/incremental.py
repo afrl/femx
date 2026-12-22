@@ -1881,8 +1881,14 @@ def _split_incremental_contributions(
     )
     base_list: list[ElementContribution] = []
     if_list: list[Any] = []
+    seen_rebind_parents: set[int] = set()
     for c in contributions:
-        if isinstance(c, xfem_if_types) or (
+        if hasattr(c, "rebind_xfem_space"):
+            parent_c = getattr(c, "_parent_xfem_cohesive", c)
+            if id(parent_c) not in seen_rebind_parents:
+                seen_rebind_parents.add(id(parent_c))
+                if_list.append(parent_c)
+        elif isinstance(c, xfem_if_types) or (
             callable(c) and not isinstance(c, ElementContribution)
         ):
             if_list.append(c)
@@ -1908,6 +1914,7 @@ def _resolve_interface_contributions(
 
     resolved: list[ElementContribution] = []
     seen_sb_batches: dict[tuple[Any, ...], set[int]] = {}
+    seen_rebind_parents: set[int] = set()
     for item in raw_contribs:
         if callable(item) and not isinstance(item, ElementContribution):
             import inspect
@@ -1922,6 +1929,16 @@ def _resolve_interface_contributions(
                 )
             )
             obj = item(xfem_space, physics) if n_pos >= 2 else item(xfem_space)
+        elif hasattr(item, "rebind_xfem_space"):
+            parent_item = getattr(item, "_parent_xfem_cohesive", item)
+            if id(parent_item) in seen_rebind_parents:
+                continue
+            seen_rebind_parents.add(id(parent_item))
+            obj = (
+                parent_item
+                if getattr(parent_item, "space", None) is xfem_space
+                else parent_item.rebind_xfem_space(xfem_space)
+            )
         elif isinstance(item, InterfaceJumpContribution) and (
             item.space is not xfem_space or item.physics is not physics
         ):
@@ -2016,6 +2033,304 @@ def _resolve_interface_contributions(
             obj = item
         resolved.append(obj)
     return tuple(resolved)
+
+
+def _invoke_project_state_from(
+    new_contrib: Any,
+    old_contrib: Any,
+    old_state: Any,
+    *,
+    delta: Any = None,
+    params: Any = None,
+) -> Any:
+    """Invoke ``new_contrib.project_state_from(...)``, forwarding ``params`` when supported."""
+    if params is not None:
+        import inspect
+
+        sig = inspect.signature(new_contrib.project_state_from)
+        if "params" in sig.parameters or any(
+            p.kind == inspect.Parameter.VAR_KEYWORD
+            for p in sig.parameters.values()
+        ):
+            return new_contrib.project_state_from(
+                old_contrib, old_state, delta=delta, params=params
+            )
+    return new_contrib.project_state_from(old_contrib, old_state, delta=delta)
+
+
+def _prepare_bulk_state_for_physics_transition(
+    old_state: Any,
+    old_params: Any,
+    old_space: Any,
+    old_physics: PhysicsModel,
+    new_physics: PhysicsModel,
+) -> tuple[Any, Any, bool]:
+    """Return ``(effective_old_state, effective_params, can_project)`` across ``old_physics -> new_physics``."""
+    old_is_bm = hasattr(old_physics, "physics_neg") and hasattr(
+        old_physics, "physics_pos"
+    )
+    new_is_bm = hasattr(new_physics, "physics_neg") and hasattr(
+        new_physics, "physics_pos"
+    )
+
+    if old_physics is new_physics or (
+        type(old_physics) is type(new_physics)
+        and not isinstance(old_physics, RegionPhysics)
+        and (
+            not old_is_bm
+            or (
+                type(old_physics.physics_neg) is type(new_physics.physics_neg)
+                and type(old_physics.physics_pos) is type(new_physics.physics_pos)
+            )
+        )
+    ):
+        can_proj = bool(
+            old_state is not None
+            and new_physics.is_stateful
+            and old_physics.is_stateful
+        )
+        return (old_state if can_proj else None), old_params, can_proj
+
+    if isinstance(old_physics, RegionPhysics) and isinstance(
+        new_physics, RegionPhysics
+    ):
+        if set(old_physics.region_keys) != set(new_physics.region_keys):
+            return None, None, False
+        for k in new_physics.region_keys:
+            if type(old_physics.regions[k]) is not type(new_physics.regions[k]):
+                return None, None, False
+        can_proj = bool(
+            old_state is not None
+            and new_physics.is_stateful
+            and old_physics.is_stateful
+        )
+        return (old_state if can_proj else None), old_params, can_proj
+
+    if new_is_bm and not old_is_bm:
+        match_neg = new_physics.physics_neg is old_physics
+        match_pos = new_physics.physics_pos is old_physics
+        if match_neg or match_pos:
+            eff_params = (
+                None
+                if old_params is None
+                else {
+                    "neg": (
+                        old_params
+                        if match_neg
+                        else new_physics.physics_neg.default_params()
+                    ),
+                    "pos": (
+                        old_params
+                        if match_pos
+                        else new_physics.physics_pos.default_params()
+                    ),
+                }
+            )
+            can_proj = bool(
+                old_state is not None
+                and new_physics.is_stateful
+                and old_physics.is_stateful
+            )
+            if not can_proj:
+                return None, eff_params, False
+            if old_space.is_mixed:
+                wrapped = tuple(
+                    {
+                        "neg": (sb if match_neg else None),
+                        "pos": (sb if match_pos else None),
+                    }
+                    for sb in old_state
+                )
+            else:
+                wrapped = {
+                    "neg": (old_state if match_neg else None),
+                    "pos": (old_state if match_pos else None),
+                }
+            return wrapped, eff_params, True
+
+    if old_is_bm and not new_is_bm:
+        match_neg = old_physics.physics_neg is new_physics
+        match_pos = old_physics.physics_pos is new_physics
+        if match_neg or match_pos:
+            key = "neg" if match_neg else "pos"
+            eff_p_sub = None
+            if isinstance(old_params, Mapping) and key in old_params:
+                eff_p_sub = old_params[key]
+            elif isinstance(old_params, tuple) and len(old_params) == 2:
+                eff_p_sub = old_params[0 if match_neg else 1]
+            can_proj = bool(
+                old_state is not None
+                and new_physics.is_stateful
+                and old_physics.is_stateful
+            )
+            if not can_proj:
+                return None, eff_p_sub, False
+            if old_space.is_mixed:
+                unwrapped = tuple(
+                    (None if sb is None else sb.get(key)) for sb in old_state
+                )
+            else:
+                unwrapped = (
+                    old_state.get(key) if isinstance(old_state, Mapping) else None
+                )
+            return unwrapped, eff_p_sub, unwrapped is not None
+
+    return None, None, False
+
+
+def _project_problem_contrib_states(
+    old_problem: Any,
+    old_contrib_states: Sequence[Any],
+    new_problem: Any,
+    *,
+    delta: Any = None,
+    old_contrib_params: Sequence[Any] | None = None,
+) -> tuple[Any, ...]:
+    """Project or reinitialize contribution states from ``old_problem`` onto ``new_problem``."""
+    old_base_pairs: list[tuple[Any, Any, Any]] = []
+    old_if_pairs: list[tuple[Any, Any, Any]] = []
+
+    if hasattr(old_problem, "_raw_contributions") and hasattr(
+        old_problem, "_raw_contrib_counts"
+    ):
+        n_raw = len(old_problem._raw_contributions)
+        raw_cp: list[Any] = [None] * n_raw
+        if old_contrib_params is not None:
+            if len(old_contrib_params) == n_raw:
+                raw_cp = list(old_contrib_params)
+            elif len(old_contrib_params) == len(old_problem.contributions):
+                cp_off = 0
+                raw_cp = []
+                for cnt_r in old_problem._raw_contrib_counts:
+                    c_int = int(cnt_r)
+                    raw_cp.append(
+                        old_contrib_params[cp_off] if c_int > 0 else None
+                    )
+                    cp_off += c_int
+        off = 0
+        for rc, cnt_raw, cp_r in zip(
+            old_problem._raw_contributions,
+            old_problem._raw_contrib_counts,
+            raw_cp,
+        ):
+            cnt = int(cnt_raw)
+            sl = tuple(old_contrib_states[off : off + cnt])
+            off += cnt
+            if hasattr(rc, "project_state_from") or hasattr(
+                rc, "to_batch_contributions"
+            ):
+                old_if_pairs.append((rc, sl, cp_r))
+            else:
+                old_base_pairs.append((rc, sl[0] if len(sl) == 1 else None, cp_r))
+    else:
+        for idx, rc in enumerate(old_problem.contributions):
+            st_i = old_contrib_states[idx] if idx < len(old_contrib_states) else None
+            cp_i = (
+                old_contrib_params[idx]
+                if (old_contrib_params is not None and idx < len(old_contrib_params))
+                else None
+            )
+            if hasattr(rc, "project_state_from") or hasattr(
+                rc, "to_batch_contributions"
+            ):
+                old_if_pairs.append((rc, (st_i,), cp_i))
+            else:
+                old_base_pairs.append((rc, st_i, cp_i))
+
+    if not hasattr(new_problem, "_raw_contributions") or not hasattr(
+        new_problem, "_raw_contrib_counts"
+    ):
+        out_std: list[Any] = []
+        used_base: set[int] = set()
+        for nc in new_problem.contributions:
+            if not getattr(nc, "is_stateful", False):
+                out_std.append(None)
+                continue
+            matched_st = None
+            if delta is None:
+                for bi, (oc, ost, _) in enumerate(old_base_pairs):
+                    if bi not in used_base and oc is nc:
+                        used_base.add(bi)
+                        matched_st = ost
+                        break
+            if matched_st is not None:
+                out_std.append(matched_st)
+            elif hasattr(nc, "project_state_from"):
+                proj_done = False
+                for ii, (oc, ost, ocp) in enumerate(old_if_pairs):
+                    if ii not in used_base and type(oc) is type(nc):
+                        used_base.add(ii)
+                        res = _invoke_project_state_from(
+                            nc, oc, ost, delta=delta, params=ocp
+                        )
+                        out_std.append(
+                            res[0] if isinstance(res, tuple) and len(res) == 1 else res
+                        )
+                        proj_done = True
+                        break
+                if not proj_done:
+                    out_std.append(nc.init_state())
+            else:
+                out_std.append(nc.init_state())
+        return tuple(out_std)
+
+    out_xfem: list[Any] = []
+    used_old_if: set[int] = set()
+    used_old_base: set[int] = set()
+
+    for new_rc, cnt_raw in zip(
+        new_problem._raw_contributions, new_problem._raw_contrib_counts
+    ):
+        cnt = int(cnt_raw)
+        if not getattr(new_rc, "is_stateful", False):
+            out_xfem.extend([None] * cnt)
+            continue
+
+        if hasattr(new_rc, "project_state_from"):
+            match_idx: int | None = None
+            for ii, (old_rc, _, _) in enumerate(old_if_pairs):
+                if ii in used_old_if:
+                    continue
+                if type(old_rc) is type(new_rc) and getattr(
+                    old_rc, "law", None
+                ) is getattr(new_rc, "law", None):
+                    match_idx = ii
+                    break
+            if match_idx is None:
+                for ii, (old_rc, _, _) in enumerate(old_if_pairs):
+                    if ii not in used_old_if and hasattr(old_rc, "project_state_from"):
+                        match_idx = ii
+                        break
+            if match_idx is not None:
+                used_old_if.add(match_idx)
+                old_rc, old_raw_st, old_raw_cp = old_if_pairs[match_idx]
+                proj_tup = _invoke_project_state_from(
+                    new_rc, old_rc, old_raw_st, delta=delta, params=old_raw_cp
+                )
+                out_xfem.extend(list(proj_tup))
+            else:
+                sub_cs = (
+                    new_rc.to_batch_contributions()
+                    if hasattr(new_rc, "to_batch_contributions")
+                    else (new_rc,)
+                )
+                out_xfem.extend(
+                    [sc.init_state() if sc.is_stateful else None for sc in sub_cs]
+                )
+        else:
+            matched_b_st = None
+            if delta is None:
+                for bi, (old_rc, ost, _) in enumerate(old_base_pairs):
+                    if bi not in used_old_base and old_rc is new_rc:
+                        used_old_base.add(bi)
+                        matched_b_st = ost
+                        break
+            if matched_b_st is not None:
+                out_xfem.append(matched_b_st)
+            else:
+                out_xfem.append(new_rc.init_state())
+
+    return tuple(out_xfem)
 
 
 def _elem_xfem_signature(space: Any, g_e: int) -> Any:
@@ -2176,7 +2491,11 @@ class IncrementalProblem:
         self._last_solution: Solution | None = None
         self._last_adaptation: AdaptationResult | None = None
         self._last_stats: ReuseStats | None = None
+        self._last_params: Any = None
+        self._last_contrib_params: Sequence[Any] | None = None
         self._problem: Any = self._build_problem_lazy_body()
+        self._state: Any = self._problem.init_state()
+        self._contrib_states: tuple[Any, ...] = self._problem.init_contrib_states()
 
     @classmethod
     def from_problem(
@@ -2251,6 +2570,51 @@ class IncrementalProblem:
     def last_adaptation(self) -> AdaptationResult | None:
         return self._last_adaptation
 
+    @property
+    def state(self) -> Any:
+        return self._state
+
+    @property
+    def contrib_states(self) -> tuple[Any, ...]:
+        return self._contrib_states
+
+    def _normalize_contrib_states_input(
+        self, contrib_states: Sequence[Any] | None
+    ) -> tuple[Any, ...]:
+        """Normalize expanded or raw contribution state sequences onto ``self._problem``."""
+        if contrib_states is None:
+            return self._problem.init_contrib_states()
+        n_exp = len(self._problem.contributions)
+        if len(contrib_states) == n_exp:
+            return self._problem._resolve_contrib_states(contrib_states)
+        if hasattr(self._problem, "_raw_contrib_counts") and len(
+            contrib_states
+        ) == len(self._problem._raw_contrib_counts):
+            flat_cst: list[Any] = []
+            for st_raw, cnt_raw in zip(
+                contrib_states, self._problem._raw_contrib_counts
+            ):
+                cnt = int(cnt_raw)
+                if isinstance(st_raw, tuple) and len(st_raw) == cnt:
+                    flat_cst.extend(list(st_raw))
+                elif st_raw is None:
+                    flat_cst.extend([None] * cnt)
+                else:
+                    flat_cst.extend([st_raw] * cnt)
+            return self._problem._resolve_contrib_states(tuple(flat_cst))
+        return self._problem._resolve_contrib_states(contrib_states)
+
+    def reset_state(
+        self,
+        state: Any = None,
+        contrib_states: Sequence[Any] | None = None,
+    ) -> None:
+        """Reset or replace committed quadrature and contribution internal states."""
+        self._state = self._problem.init_state() if state is None else state
+        self._contrib_states = self._normalize_contrib_states_input(contrib_states)
+        self._last_params = None
+        self._last_contrib_params = None
+
     def _build_problem_lazy_body(self) -> Any:
         """Construct inner ``Problem`` / ``XFEMProblem`` without eager full-mesh ``body_force`` eval."""
         from ..problem import Problem as _Problem
@@ -2304,6 +2668,10 @@ class IncrementalProblem:
                 (id(old_enrs[r.enrichment_index]), r.mode_index, r.node_id, r.element_id): r.dof_offset
                 for r in old_space.enrichment_records
             }
+            old_slot_map: dict[tuple[int, int, int, int], int] = {
+                (r.enrichment_index, r.mode_index, r.node_id, r.element_id): r.dof_offset
+                for r in old_space.enrichment_records
+            }
             new_enrs = new_space.enrichments
             for r_new in new_space.enrichment_records:
                 key = (
@@ -2313,6 +2681,20 @@ class IncrementalProblem:
                     r_new.element_id,
                 )
                 old_off = old_rec_map.get(key)
+                if (
+                    old_off is None
+                    and r_new.enrichment_index < len(old_enrs)
+                    and type(old_enrs[r_new.enrichment_index])
+                    is type(new_enrs[r_new.enrichment_index])
+                ):
+                    old_off = old_slot_map.get(
+                        (
+                            r_new.enrichment_index,
+                            r_new.mode_index,
+                            r_new.node_id,
+                            r_new.element_id,
+                        )
+                    )
                 if old_off is not None:
                     rel_new = r_new.dof_offset - n_std
                     enr_part[rel_new : rel_new + u_comp] = u_old_np[old_off : old_off + u_comp]
@@ -2333,6 +2715,7 @@ class IncrementalProblem:
         append: bool = False,
     ) -> IncrementalProblem:
         """Transition to or update an ``XFEMSpace`` recomputing only dirty/cut elements."""
+        from ..amr.transfer import transfer_xfem_state
         from ..xfem.enrichment import XFEMEnrichment as _XFEMEnrichment
         from ..xfem.interface import BimaterialPhysics as _BimaterialPhysics
         from ..xfem.space import XFEMSpace as _XFEMSpace
@@ -2345,6 +2728,9 @@ class IncrementalProblem:
         enr_full = (*self._enrichments, *enr_in) if (append and self._enrichments) else enr_in
 
         old_space = self._space
+        old_problem = self._problem
+        old_state = self._state
+        old_contrib_states = self._contrib_states
         prev_xfem = old_space if isinstance(old_space, _XFEMSpace) else None
         qdeg_eff = (
             cut_quadrature_degree
@@ -2440,6 +2826,29 @@ class IncrementalProblem:
             self._warm_u = self._transfer_warm_u_for_xfem(old_space, new_xfem, self._warm_u)
 
         self._problem = self._build_problem_lazy_body()
+        st_src, eff_params, can_proj = _prepare_bulk_state_for_physics_transition(
+            old_state, self._last_params, old_space, old_physics, self.physics
+        )
+        self._last_params = eff_params
+        if not self.physics.is_stateful:
+            self._state = None
+        elif can_proj and st_src is not None:
+            self._state = transfer_xfem_state(
+                st_src,
+                old_space,
+                new_xfem,
+                self.physics,
+                params=self._last_params,
+            )
+        else:
+            self._state = self._problem.init_state()
+        self._contrib_states = _project_problem_contrib_states(
+            old_problem,
+            old_contrib_states,
+            self._problem,
+            delta=None,
+            old_contrib_params=self._last_contrib_params,
+        )
         n_tot = new_xfem.n_elements
         n_reu = len(self._cell_map_from_anchor) if self._last_solution is not None else 0
         self._last_stats = ReuseStats(
@@ -2501,12 +2910,17 @@ class IncrementalProblem:
     ) -> AdaptationResult:
         """Execute $h$-, $p$-, or $hp$-adaptation reusing unchanged element infrastructure."""
         from ..amr.hierarchy import AdaptiveMesh as _AdaptiveMesh
-        from ..amr.transfer import transfer_solution
+        from ..amr.transfer import transfer_solution, transfer_state
 
         if self._hierarchy is None:
             self._hierarchy = _AdaptiveMesh(self.mesh)
         old_mesh = self.mesh
+        old_space = self._space
         old_base_space = self.base_space
+        old_physics = self.physics
+        old_problem = self._problem
+        old_state = self._state
+        old_contrib_states = self._contrib_states
 
         delta = self._hierarchy.adapt(
             refine_cells=refine_cells,
@@ -2602,6 +3016,30 @@ class IncrementalProblem:
             self._cell_map_from_anchor = next_map
 
         self._problem = self._build_problem_lazy_body()
+        st_src, eff_params, can_proj = _prepare_bulk_state_for_physics_transition(
+            old_state, self._last_params, old_space, old_physics, self.physics
+        )
+        self._last_params = eff_params
+        if not self.physics.is_stateful:
+            self._state = None
+        elif can_proj and st_src is not None:
+            self._state = transfer_state(
+                st_src,
+                old_space,
+                self._space,
+                self.physics,
+                delta,
+                params=self._last_params,
+            )
+        else:
+            self._state = self._problem.init_state()
+        self._contrib_states = _project_problem_contrib_states(
+            old_problem,
+            old_contrib_states,
+            self._problem,
+            delta=delta,
+            old_contrib_params=self._last_contrib_params,
+        )
         if self._warm_u is not None:
             u_old_std = self._warm_u[: old_base_space.n_dofs]
             u_new_std = transfer_solution(
@@ -3040,7 +3478,9 @@ class IncrementalProblem:
         params: Any = None,
         u: jax.Array | None = None,
         *,
+        state: Any = None,
         contrib_params: Sequence[Any] | None = None,
+        contrib_states: Sequence[Any] | None = None,
     ) -> tuple[CSRMatrix, jax.Array]:
         """Assemble or incrementally update constrained system ``(K, rhs)``."""
         p = self.physics.default_params() if params is None else params
@@ -3069,7 +3509,19 @@ class IncrementalProblem:
             )
             return K_bc, jnp.where(mask, g_full, rhs_free)
 
-        return self._problem.assemble_system(params=p, u=u, contrib_params=contrib_params)
+        st_eff = self._state if state is None else state
+        cst_eff = (
+            self._contrib_states
+            if contrib_states is None
+            else self._normalize_contrib_states_input(contrib_states)
+        )
+        return self._problem.assemble_system(
+            params=p,
+            u=u,
+            state=st_eff,
+            contrib_params=contrib_params,
+            contrib_states=cst_eff,
+        )
 
     def solve(
         self,
@@ -3292,6 +3744,8 @@ class IncrementalProblem:
             self._cell_map_from_anchor = {i: i for i in range(n_tot)}
             self._pending_geom_evals = 0
             self._warm_u = u_sol
+            self._last_params = params
+            self._last_contrib_params = contrib_params
             self._last_solution = sol
             self._last_stats = ReuseStats(
                 total_elements=n_tot,
@@ -3331,13 +3785,19 @@ class IncrementalProblem:
         )
         n_reused_mf = len(self._cell_map_from_anchor) if self._last_solution is not None else 0
         n_recomp_mf = n_tot - n_reused_mf
+        st_eff = self._state if state is None else state
+        cst_eff = (
+            self._contrib_states
+            if contrib_states is None
+            else self._normalize_contrib_states_input(contrib_states)
+        )
         sol = self._problem.solve(
             eff_cfg,
             params=p,
             u0=u0_eff,
-            state=state,
+            state=st_eff,
             contrib_params=contrib_params,
-            contrib_states=contrib_states,
+            contrib_states=cst_eff,
             load_scale=load_scale,
         )
         n_iters = int(np.asarray(sol.solver_info.iterations))
@@ -3346,6 +3806,10 @@ class IncrementalProblem:
         self._cell_map_from_anchor = {i: i for i in range(n_tot)}
         self._pending_geom_evals = 0
         self._warm_u = sol.u_flat
+        self._state = sol.state
+        self._contrib_states = sol.contrib_states
+        self._last_params = params
+        self._last_contrib_params = contrib_params
         self._last_solution = sol
         self._last_stats = ReuseStats(
             total_elements=n_tot,

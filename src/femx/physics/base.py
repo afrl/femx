@@ -98,6 +98,15 @@ class PhysicsModel(ABC):
         """Initialize quadrature-point internal history state (``None`` for stateless models)."""
         return None
 
+    def sanitize_projected_state(
+        self,
+        state: Any,
+        params: Any = None,
+    ) -> Any:
+        """Enforce physical bounds and algebraic invariants on a projected quadrature state PyTree."""
+        del params
+        return state
+
     def constitutive_update(
         self,
         u_q: jax.Array,

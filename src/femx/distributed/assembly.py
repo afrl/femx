@@ -1981,6 +1981,143 @@ class SubdomainXFEMInterfaceContribution(ElementContribution):
         return jnp.moveaxis(jax.vmap(_jvp_col)(eye_cols), 0, 2)
 
 
+class SubdomainXFEMCohesiveContribution(ElementContribution):
+    """Rank-local slice (or 0-element lockstep placeholder) of an XFEM cohesive contribution."""
+
+    def __init__(
+        self,
+        base_contrib: ElementContribution | None,
+        idx_c: np.ndarray,
+        elem_dofs_part_np: np.ndarray,
+        u_comp: int,
+        *,
+        is_global_cells: bool = False,
+        fallback_default_params: Any = None,
+        fallback_is_linear: bool = False,
+        fallback_is_symmetric: bool = False,
+        fallback_is_stateful: bool = False,
+        fallback_law: Any = None,
+    ) -> None:
+        idx_np = np.asarray(idx_c, dtype=np.int32).ravel()
+        edofs_np = np.asarray(elem_dofs_part_np, dtype=np.int32)
+        self._base_contrib = base_contrib
+        self._idx_np = idx_np
+        self._elem_dofs_np = edofs_np
+        self._n_elements = int(edofs_np.shape[0])
+        self._n_edofs = int(edofs_np.shape[1]) if edofs_np.ndim == 2 else 0
+        self._u_comp = int(u_comp)
+        self._n_loc = self._n_edofs // max(self._u_comp, 1)
+        self.cells_are_global = bool(is_global_cells)
+
+        self.law = getattr(base_contrib, "law", None) if base_contrib is not None else fallback_law
+        self.crack_level_set = (
+            getattr(base_contrib, "crack_level_set", None) if base_contrib is not None else None
+        )
+        self.is_linear = (
+            bool(base_contrib.is_linear) if base_contrib is not None else bool(fallback_is_linear)
+        )
+        self.is_symmetric = (
+            bool(base_contrib.is_symmetric)
+            if base_contrib is not None
+            else bool(fallback_is_symmetric)
+        )
+        if self.law is not None:
+            self.is_stateful = bool(self.law.is_stateful)
+        elif base_contrib is not None:
+            self.is_stateful = bool(base_contrib.is_stateful)
+        else:
+            self.is_stateful = bool(fallback_is_stateful)
+
+        self.cache_token = getattr(base_contrib, "cache_token", 0)
+        self._default_params = (
+            base_contrib.default_params()
+            if base_contrib is not None
+            else (self.law.default_params() if self.law is not None else fallback_default_params)
+        )
+
+        with jax.ensure_compile_time_eval():
+            self._idx_jax = jnp.asarray(idx_np, dtype=jnp.int32)
+            self._elem_dofs_jax = jnp.asarray(edofs_np, dtype=jnp.int32)
+            if base_contrib is None or self._n_elements == 0:
+                self._sliced: Any = None
+                self._n_quad = (
+                    int(getattr(base_contrib, "_n_quad", 1))
+                    if base_contrib is not None
+                    else 1
+                )
+            else:
+                self._sliced = base_contrib.slice_elements(idx_np, elem_dofs_np=edofs_np)  # type: ignore[attr-defined]
+                self._n_quad = int(self._sliced._n_quad)
+
+    @property
+    def sliced_contrib(self) -> Any:
+        return self._sliced
+
+    @property
+    def elem_dofs_np(self) -> np.ndarray:
+        return self._elem_dofs_np
+
+    @property
+    def elem_dofs(self) -> jax.Array:
+        return self._elem_dofs_jax
+
+    def default_params(self) -> Any:
+        return self.law.default_params() if self.law is not None else self._default_params
+
+    def init_state(self) -> Any:
+        if not self.is_stateful:
+            return None
+        if self._sliced is not None and self._n_elements > 0:
+            return self._sliced.init_state()
+        if self.law is not None:
+            return self.law.init_state(0, 1)
+        return None
+
+    def assemble_residual(
+        self,
+        u_flat: jax.Array,
+        params: Any,
+        state: Any = None,
+        *,
+        n_dofs: int,
+    ) -> jax.Array:
+        if self._n_elements == 0 or self._sliced is None:
+            z_t = _zero_inexact_touch((u_flat, params, state))
+            return jnp.zeros((n_dofs,), dtype=jnp.float64) + z_t
+        r_out = self._sliced.assemble_residual(u_flat, params, state, n_dofs=n_dofs)
+        z_t = _zero_inexact_touch((params, state))
+        return r_out + z_t.astype(r_out.dtype)
+
+    def assemble_element_stiffness(
+        self,
+        u_flat: jax.Array | None,
+        params: Any,
+        state: Any = None,
+    ) -> jax.Array:
+        if self._n_elements == 0 or self._sliced is None:
+            z_t = _zero_inexact_touch((u_flat, params, state))
+            return jnp.zeros((0, self._n_edofs, self._n_edofs), dtype=jnp.float64) + z_t
+        K_out = self._sliced.assemble_element_stiffness(u_flat, params, state)
+        z_t = _zero_inexact_touch((params, state))
+        return K_out + z_t.astype(K_out.dtype)
+
+    def update_state(
+        self,
+        u_flat: jax.Array,
+        state_old: Any,
+        params: Any,
+    ) -> Any:
+        if not self.is_stateful:
+            return None
+        if self._n_elements == 0 or self._sliced is None:
+            st_out = self.init_state() if state_old is None else state_old
+            z_t = _zero_inexact_touch((u_flat, params, state_old))
+            return _attach_zero_scalar_to_nonempty_leaves(st_out, z_t)
+        st_new = self._sliced.update_state(u_flat, state_old, params)
+        z_t = _zero_inexact_touch((u_flat, params, state_old))
+        return _attach_zero_scalar_to_nonempty_leaves(st_new, z_t)
+
+
 def adapt_contributions_for_subdomain(
     space: DistributedFunctionSpace,
     contributions: Sequence[ElementContribution],
@@ -1988,22 +2125,41 @@ def adapt_contributions_for_subdomain(
     contributions_are_global: bool | None = None,
 ) -> tuple[ElementContribution, ...]:
     """Partition and adapt ``contributions`` onto ``space`` and update algebraic halo DOFs."""
+    from ..xfem.cohesive_crack import _SingleBatchXFEMCohesiveContribution
     from ..xfem.interface import (
         _SingleBatchInterfaceJumpContribution,
         _SingleBatchNitscheInterfaceContribution,
     )
 
-    expanded: list[ElementContribution] = []
-    for c_in in contributions:
+    raw_list = [c_in for c_in in contributions if c_in is not None]
+    all_raw_counts = _allgather_pyobj(space.comm, len(raw_list))
+    max_raw = max(all_raw_counts) if all_raw_counts else 0
+    if max_raw == 0:
+        return ()
+
+    per_raw_sublists: list[list[ElementContribution | None]] = []
+    for r_idx in range(max_raw):
+        c_in = raw_list[r_idx] if r_idx < len(raw_list) else None
         if c_in is None:
-            continue
-        if hasattr(c_in, "to_batch_contributions"):
-            expanded.extend(c_in.to_batch_contributions())  # type: ignore[attr-defined]
+            per_raw_sublists.append([])
+        elif hasattr(c_in, "to_batch_contributions"):
+            per_raw_sublists.append(list(c_in.to_batch_contributions()))  # type: ignore[attr-defined]
         else:
-            expanded.append(c_in)
-    contribs_tup = tuple(expanded)
-    all_contrib_counts = _allgather_pyobj(space.comm, len(contribs_tup))
-    max_contribs = max(all_contrib_counts) if all_contrib_counts else 0
+            per_raw_sublists.append([c_in])
+
+    all_slot_subcounts = _allgather_pyobj(
+        space.comm, [len(s) for s in per_raw_sublists]
+    )
+    expanded_aligned: list[ElementContribution | None] = []
+    for r_idx in range(max_raw):
+        max_sub_r = max(rc[r_idx] for rc in all_slot_subcounts) if all_slot_subcounts else 0
+        s_list = per_raw_sublists[r_idx]
+        expanded_aligned.extend(s_list)
+        if len(s_list) < max_sub_r:
+            expanded_aligned.extend([None] * (max_sub_r - len(s_list)))
+
+    contribs_tup = tuple(expanded_aligned)
+    max_contribs = len(contribs_tup)
     if max_contribs == 0:
         return ()
 
@@ -2023,6 +2179,7 @@ def adapt_contributions_for_subdomain(
                 SubdomainCohesiveContribution,
                 SubdomainGenericContribution,
                 SubdomainXFEMInterfaceContribution,
+                SubdomainXFEMCohesiveContribution,
             ),
         ):
             fb_self = (
@@ -2033,6 +2190,8 @@ def adapt_contributions_for_subdomain(
                     c.default_params(),
                     bool(c.is_linear),
                     bool(c.is_symmetric),
+                    bool(c.is_stateful),
+                    getattr(c, "law", None),
                 )
             )
             meta_none = _allgather_pyobj(space.comm, (False, [], fb_self))
@@ -2041,13 +2200,14 @@ def adapt_contributions_for_subdomain(
             else:
                 fb_info = next((m[2] for m in meta_none if m[2] is not None), None)
                 if fb_info is not None:
-                    n_ed_fb, _, _, _ = fb_info
+                    n_ed_fb = int(fb_info[0])
                     per_contrib_specs.append(
                         (None, False, np.empty((0,), dtype=np.int32), np.empty((0, n_ed_fb), dtype=np.int32), fb_info)
                     )
             continue
 
-        is_xfem_sb = isinstance(
+        is_xfem_coh = isinstance(c, _SingleBatchXFEMCohesiveContribution)
+        is_xfem_sb = is_xfem_coh or isinstance(
             c, (_SingleBatchInterfaceJumpContribution, _SingleBatchNitscheInterfaceContribution)
         )
         edofs_raw = np.asarray(c.elem_dofs_np, dtype=np.int32)
@@ -2089,6 +2249,8 @@ def adapt_contributions_for_subdomain(
             c.default_params(),
             bool(c.is_linear),
             bool(c.is_symmetric),
+            bool(c.is_stateful),
+            getattr(c, "law", None) if is_xfem_coh else None,
         )
 
         all_c_meta = _allgather_pyobj(space.comm, (is_glob_cand, my_row_keys, fb_meta))
@@ -2097,7 +2259,10 @@ def adapt_contributions_for_subdomain(
         if is_glob:
             if edofs_raw.shape[0] > 0:
                 if is_xfem_sb:
-                    gc_batch = np.asarray(c.batch.global_cell_indices, dtype=np.int32)  # type: ignore[attr-defined]
+                    gc_batch = np.asarray(
+                        getattr(c, "global_cell_indices", c.batch.global_cell_indices),  # type: ignore[attr-defined]
+                        dtype=np.int32,
+                    )
                     idx_c = np.array(
                         [i for i, gc in enumerate(gc_batch.tolist()) if gc in my_gcell_set],
                         dtype=np.int32,
@@ -2163,6 +2328,7 @@ def adapt_contributions_for_subdomain(
                 SubdomainCohesiveContribution,
                 SubdomainGenericContribution,
                 SubdomainXFEMInterfaceContribution,
+                SubdomainXFEMCohesiveContribution,
             ),
         ):
             adapted.append(c)
@@ -2176,16 +2342,33 @@ def adapt_contributions_for_subdomain(
         else:
             edofs_part = np.empty(g_edofs_sub.shape, dtype=np.int32)
 
-        if c is None or isinstance(
+        _, fb_def_p, fb_lin, fb_sym, fb_st, fb_law = (
+            fb_meta if fb_meta is not None else (0, None, True, True, False, None)
+        )
+        if isinstance(c, _SingleBatchXFEMCohesiveContribution) or (
+            c is None and fb_law is not None
+        ):
+            adapted.append(
+                SubdomainXFEMCohesiveContribution(
+                    c,
+                    idx_c,
+                    edofs_part,
+                    space.n_components,
+                    is_global_cells=is_glob,
+                    fallback_default_params=fb_def_p,
+                    fallback_is_linear=fb_lin,
+                    fallback_is_symmetric=fb_sym,
+                    fallback_is_stateful=fb_st,
+                    fallback_law=fb_law,
+                )
+            )
+        elif c is None or isinstance(
             c,
             (
                 _SingleBatchInterfaceJumpContribution,
                 _SingleBatchNitscheInterfaceContribution,
             ),
         ):
-            _, fb_def_p, fb_lin, fb_sym = (
-                fb_meta if fb_meta is not None else (0, None, True, True)
-            )
             adapted.append(
                 SubdomainXFEMInterfaceContribution(
                     c,
@@ -5792,6 +5975,7 @@ __all__ = [
     "SubdomainGenericContribution",
     "SubdomainHeterogeneousPhysics",
     "SubdomainRegionPhysics",
+    "SubdomainXFEMCohesiveContribution",
     "SubdomainXFEMInterfaceContribution",
     "adapt_contributions_for_subdomain",
     "adapt_physics_for_subdomain",

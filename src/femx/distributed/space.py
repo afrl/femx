@@ -826,11 +826,13 @@ def _build_distributed_xfem_local_space(
                 smin = np.minimum(np.min(psi_e, axis=1), psi_c)
                 smax = np.maximum(np.max(psi_e, axis=1), psi_c)
                 strad = sb == CUT
-                sb = np.where(strad & (smin < 0.0) & (smax > 0.0), TIP, sb)
+                ahead_only = smin >= 0.0
+                straddles_front = strad & (smin <= 0.0) & (smax >= 0.0)
+                uncut_fallback = np.where(phi_c < 0.0, UNCUT_NEG, UNCUT_POS)
                 sb = np.where(
-                    strad & (smin >= 0.0),
-                    np.where(np.mean(phi_e, axis=1) < 0.0, UNCUT_NEG, UNCUT_POS),
-                    sb,
+                    straddles_front,
+                    TIP,
+                    np.where(ahead_only & strad, uncut_fallback, sb),
                 )
             st_loc[s_off:e_off] = sb.astype(np.int32)
 
@@ -953,6 +955,7 @@ def _finalize_distributed_xfem_space(
     global_xfem_space: Any,
     elements_are_global: bool,
 ) -> tuple[Any, int, np.ndarray, np.ndarray, np.ndarray, tuple[Any, ...], Any]:
+    from ..xfem.cohesive_crack import CohesiveHeavisideEnrichment
     from ..xfem.enrichment import (
         CrackTipBranchEnrichment,
         CustomEnrichment,
@@ -960,7 +963,7 @@ def _finalize_distributed_xfem_space(
         HeavisideEnrichment,
         RidgeEnrichment,
     )
-    from ..xfem.levelset import CUT, TIP
+    from ..xfem.levelset import CUT, TIP, CrackLevelSet
     from ..xfem.space import XFEMSpace
 
     loc_mesh = subdomain.mesh
@@ -1043,7 +1046,32 @@ def _finalize_distributed_xfem_space(
         for e_i, enr in enumerate(enr_tuple):
             if isinstance(enr, CrackTipBranchEnrichment):
                 continue
-            if isinstance(enr, HeavisideEnrichment):
+            if isinstance(enr, CohesiveHeavisideEnrichment):
+                ls_idx = ls_id_to_idx[id(enr.level_set)]
+                loc_st = loc_classifications[ls_idx].cell_status
+                cp = [
+                    g_verts[
+                        blk.cells[
+                            np.flatnonzero(
+                                (loc_st[loc_mesh.block_offsets[bi] : loc_mesh.block_offsets[bi + 1]] == CUT)
+                                | (loc_st[loc_mesh.block_offsets[bi] : loc_mesh.block_offsets[bi + 1]] == TIP)
+                            )
+                        ]
+                    ].ravel()
+                    for bi, blk in enumerate(loc_mesh.cell_blocks)
+                    if blk.n_cells > 0
+                ]
+                loc_c = np.unique(np.concatenate(cp)).astype(np.int32) if cp else np.empty((0,), dtype=np.int32)
+                all_c = [a for a in _allgather_pyobj(comm, loc_c) if a.size > 0]
+                cg = np.unique(np.concatenate(all_c)).astype(np.int32) if all_c else np.empty((0,), dtype=np.int32)
+                if cg.size > 0 and isinstance(enr.level_set, CrackLevelSet):
+                    psi_cands = enr.level_set.evaluate_front_host(g_coords[cg]).ravel()
+                    cg = cg[psi_cands < -float(enr.snap_tol) * h_vert_glob[cg]].astype(np.int32)
+                excl = branch_by_ls.get(id(enr.level_set))
+                if excl is not None and excl.size > 0 and cg.size > 0:
+                    cg = np.setdiff1d(cg, excl, assume_unique=True).astype(np.int32)
+                raw_cands_g[e_i] = cg
+            elif isinstance(enr, HeavisideEnrichment):
                 ls_idx = ls_id_to_idx[id(enr.level_set)]
                 loc_st = loc_classifications[ls_idx].cell_status
                 cp = [
@@ -2212,6 +2240,7 @@ class DistributedFunctionSpace:
             )
         )
         self._vertex_partition: DistributedPartition | None = None
+        self._eager_halo_cache: dict[tuple[Any, ...], Callable[..., jax.Array]] = {}
 
     def _compute_local_can_assemble_nodal_blocks(self) -> bool:
         return (
@@ -2264,6 +2293,7 @@ class DistributedFunctionSpace:
         self._dof_partition = DistributedPartition.from_global_ids(
             self._owned_global_ids_np, full_halo, self._n_dofs_global, self._comm
         )
+        self._eager_halo_cache.clear()
         self._can_assemble_nodal_blocks = all(
             bool(f)
             for f in _allgather_pyobj(
@@ -2550,25 +2580,53 @@ class DistributedFunctionSpace:
             )
         if self._comm.size == 1 and plan.n_halo == 0:
             return x_arr
-        send_buf = x_arr[plan.send_indices]
-        anc_dtype = x_arr.dtype if jnp.issubdtype(x_arr.dtype, jnp.inexact) else jnp.float32
-        anc = jnp.sum(x_arr.astype(anc_dtype))
-        recv_buf, out_anc = _raw_halo_exchange_with_anchor(
-            send_buf,
-            anc,
-            send_ranks=plan.send_ranks,
-            send_counts=plan.send_counts,
-            send_displs=plan.send_displs,
-            recv_ranks=plan.recv_ranks,
-            recv_counts=plan.recv_counts,
-            recv_displs=plan.recv_displs,
-            comm=self._comm,
-        )
-        u_halo = recv_buf if plan.recv_perm is None else recv_buf[plan.recv_perm]
-        u_part = jnp.concatenate([x_arr, u_halo], axis=0)
-        if jnp.issubdtype(x_arr.dtype, jnp.inexact):
-            u_part = u_part + out_anc.astype(x_arr.dtype)
-        return u_part
+
+        def _halo_body(x_in: jax.Array) -> jax.Array:
+            send_buf = x_in[plan.send_indices]
+            anc_dtype = x_in.dtype if jnp.issubdtype(x_in.dtype, jnp.inexact) else jnp.float32
+            anc = jnp.sum(x_in.astype(anc_dtype))
+            recv_buf, out_anc = _raw_halo_exchange_with_anchor(
+                send_buf,
+                anc,
+                send_ranks=plan.send_ranks,
+                send_counts=plan.send_counts,
+                send_displs=plan.send_displs,
+                recv_ranks=plan.recv_ranks,
+                recv_counts=plan.recv_counts,
+                recv_displs=plan.recv_displs,
+                comm=self._comm,
+            )
+            u_halo = recv_buf if plan.recv_perm is None else recv_buf[plan.recv_perm]
+            u_part = jnp.concatenate([x_in, u_halo], axis=0)
+            if jnp.issubdtype(x_in.dtype, jnp.inexact):
+                u_part = u_part + out_anc.astype(x_in.dtype)
+            return u_part
+
+        if isinstance(jnp.zeros((), dtype=jnp.float32), jax.core.Tracer) or isinstance(
+            x_arr, jax.core.Tracer
+        ):
+            return _halo_body(x_arr)
+
+        cache_key = (tuple(int(s) for s in x_arr.shape), str(x_arr.dtype))
+        compiled = self._eager_halo_cache.get(cache_key)
+        barrier_fn = getattr(self._comm, "barrier", None)
+        do_sync = int(self._comm.size) > 1 and callable(barrier_fn)
+        if compiled is None:
+            lowered = jax.jit(_halo_body).lower(x_arr)
+            if do_sync:
+                barrier_fn()
+            lock = getattr(self._comm, "compile_lock", None)
+            if lock is not None:
+                with lock:
+                    compiled = lowered.compile()
+            else:
+                compiled = lowered.compile()
+            if do_sync:
+                barrier_fn()
+            self._eager_halo_cache[cache_key] = compiled
+        elif do_sync:
+            barrier_fn()
+        return compiled(x_arr)
 
     def owned_to_local_space(self, u_owned: jax.Array) -> jax.Array:
         """Exchange halo DOFs and return ``u_local`` in ``local_space`` DOF layout."""

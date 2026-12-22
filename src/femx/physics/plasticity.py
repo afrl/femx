@@ -456,6 +456,24 @@ class OrthotropicPlasticity(PhysicsModel):
             "epbar": jnp.zeros((n_elements, n_quad), dtype=jnp.float64),
         }
 
+    def sanitize_projected_state(
+        self,
+        state: Any,
+        params: Any = None,
+    ) -> dict[str, jax.Array] | None:
+        """Enforce ``epbar >= 0`` and zero volumetric plastic trace across all Hill parameters."""
+        del params
+        if state is None:
+            return None
+        eps_p = jnp.asarray(state["eps_p"], dtype=jnp.float64)
+        epbar = jnp.maximum(jnp.asarray(state["epbar"], dtype=jnp.float64), 0.0)
+        vol_third = jnp.sum(eps_p[..., :3], axis=-1, keepdims=True) / 3.0
+        eps_p_dev = eps_p.at[..., :3].set(eps_p[..., :3] - vol_third)
+        return {
+            "eps_p": eps_p_dev,
+            "epbar": epbar,
+        }
+
     def _return_map(
         self,
         grad_u_q: jax.Array,

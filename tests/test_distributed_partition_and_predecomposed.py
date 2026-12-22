@@ -80,6 +80,10 @@ EXPECTED_FEMX_DISTRIBUTED_ALL = {
     "mark_elements_distributed",
     "mark_hp_elements_distributed",
     "transfer_distributed_solution",
+    "transfer_distributed_state",
+    "transfer_distributed_xfem_cohesive_state",
+    "SubdomainXFEMCohesiveContribution",
+    "DistributedEvolvingCohesiveCrackProblem",
 }
 
 

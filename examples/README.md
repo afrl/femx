@@ -1,6 +1,6 @@
 # `femx` Examples Gallery
 
-A curated suite of twelve self-contained, quantitatively verified multi-physics finite element gallery demonstrations plus an isolated-process single-GPU scaling benchmark suite (`11_single_gpu_scaling`, spanning small-to-moderate 3D meshes up to `823,875` `float64` DOFs on a 6 GiB laptop GPU) powered by `femx` (`0.2.0`) and `jetsci` (`float64`, CPU and CUDA GPU). *(Mesh-scale convention: `< 1M` DOFs are small-to-moderate scale; **large** meshes are on the order of tens of millions of DOFs.)* Every gallery example includes publication-quality solution and derived-field figures, analytical or finite-difference verification, and a reproducible single-file script.
+A curated suite of seventeen self-contained, quantitatively verified multi-physics, adaptive-$hp$, XFEM, distributed-SPMD, and composite-micromechanics finite element gallery demonstrations plus an isolated-process single-GPU scaling benchmark suite (`11_single_gpu_scaling`, spanning small-to-moderate 3D meshes up to `823,875` `float64` DOFs on a 6 GiB laptop GPU) powered by `femx` (`0.2.0`) and `jetsci` (`float64`, CPU and CUDA GPU). *(Mesh-scale convention: `< 1M` DOFs are small-to-moderate scale; **large** meshes are on the order of tens of millions of DOFs.)* Every gallery example includes publication-quality solution and derived-field figures, analytical or multi-rank parity verification, and a reproducible single-file script. For cross-feature compatibility and mathematical foundations, see [`docs/FEATURES_AND_LIMITATIONS.md`](../docs/FEATURES_AND_LIMITATIONS.md).
 
 ---
 
@@ -21,6 +21,11 @@ A curated suite of twelve self-contained, quantitatively verified multi-physics 
 | **11** | [Isolated-Process Single-GPU Scaling](11_single_gpu_scaling/README.md) ([`run_scaling.py`](11_single_gpu_scaling/run_scaling.py)) | 3D Halpin–Tsai `Hex8` Composite (CSR vs Matrix-Free) & 3D ML-Initialized Finite-Strain Hyperelasticity | Moderate-scale 3D up to $64^3$ `Hex8` (`823,875` DOFs) & $36^3$ ML hyperelasticity (`151,959` DOFs) | Isolated subprocesses (`--mem-fraction` / env VRAM cap), Block-Jacobi PCG & Matrix-Free Newton–PCG | Throughput, Krylov/Newton iterations, `jax_peak_vram_mib`, `nvidia_smi_used_mib`, `host_rss_mib` | `64^3` `Hex8` (`823,875` DOFs) in `3,209 MiB` VRAM (`74.7s`); `36^3` ML-init Newton `6 -> 4` iters (`86.4s -> 64.7s`) |
 | **12** | [Differentiable & Machine-Learned Quadrature](12_ml_learned_quadrature/README.md) ([`run.py`](12_ml_learned_quadrature/run.py)) | `MockLearnedQuadrature`, `ParameterizedQuadrature`, & per-element `AdaptiveMLPQuadrature` with exact centroid projection (`HeterogeneousPhysics` + `LinearElasticity` patch test) | $6 \times 6$ `Q1` quads with localized high-$k$ inclusion | Direct CSR + `Problem.differentiable_solve(wrt="quadrature")` + Adam | Learned `(xi_q, w_q)` reference/physical maps, nodal error vs 16-pt Gauss | `MockLearnedQuadrature` vs Gauss err $8.88\times 10^{-16}$; AD vs FD err $4.45\times 10^{-8}$; Q1 patch test $3.32\times 10^{-18}$; `AdaptiveMLPQuadrature` beats 2×2 Gauss by `2.52x` (`1.04e-09` vs `2.63e-09`) at 4 pts/cell |
 | **13** | [Bulk Mixed Grids & Top-Level JAX JIT](13_mixed_grids_and_top_level_jit/README.md) ([`run.py`](13_mixed_grids_and_top_level_jit/run.py)) | Multi-block `Mesh` (`CellBlock`/`FacetBlock`, lossless VTU I/O), `RegionPhysics`, dynamic `vertices`/BCs under `@jax.jit(Problem.solve)`, `solve_load_steps` `lax.scan`, sparse `PeriodicBC`+MPC, & JIT AMG | 2D mixed `Q2+P2` & `Q1+P1` (`QUAD+TRI`), 3D mixed `Hex8+Tet4` (`FunctionSpace.batches`) | Top-level `@jax.jit` CG + Symbolic-Numeric `amg` & `block_jacobi` | `stress` ($\sigma_{yy}$ jump), `von_mises`, shape/BC `jax.grad` | Exact `6.000000x` $\sigma_{yy}$ jump (`6.28e-13`); 3D mixed patch err `8.05e-16`; dynamic sweep `traces=1` (`1.45e-13`); shape/BC AD err $\le 6.98\times 10^{-8}$; 8-step Neo-Hookean JIT AMG scan `111.7 ms` (`7.34e-17`) |
+| **14** | [Non-Conforming $hp$-AMR & Bound-Preserving State Projection](14_hp_amr_and_state_projection/README.md) ([`run.py`](14_hp_amr_and_state_projection/run.py)) | Hill 1948 `OrthotropicPlasticity`, `AdaptiveMesh` ($h$-refine, $p$-enrich, sibling $h$-coarsening), `kelly_error_estimator`, `zz_error_estimator`, `estimate_hp_smoothness`, `transfer_state`, & 2-rank `DistributedAdaptiveProblem` | Perforated Ti-6Al-4V aerospace quarter-lug (`Q1`/`Q2` non-conforming $hp$ forest with hanging MPCs) | Direct CSR Newton–Raphson & 2-rank `GMRES + RAS` (`InProcessCommGroup`) | `von_mises`, `equivalent_plastic_strain`, Kelly/ZZ/$hp$-smoothness indicators | Strict $0 \le \tilde{\bar{\varepsilon}}^p \le \bar{\varepsilon}^p_{\max}$ & $|\operatorname{tr}(\boldsymbol{\varepsilon}^p)| < 10^{-15}$; 2-rank state projection diff $< 10^{-12}$ & nonlinear equilibrium parity $< 10^{-8}$ |
+| **15** | [Unfitted XFEM Interfaces, Incremental Reuse, & Subdomain AD](15_xfem_interfaces_and_incremental_reuse/README.md) ([`run.py`](15_xfem_interfaces_and_incremental_reuse/run.py)) | `SphereLevelSet` / `AnalyticalLevelSet` (`RidgeEnrichment` + `BimaterialPhysics`), `NitscheInterfaceContribution`, `CrackLevelSet` (`Heaviside` + `CrackTipBranchEnrichment`), `IncrementalProblem`, & 2-rank `from_subdomain` AD | Unfitted Cartesian `Q1` grids (`8x8`..`10x6`) & negotiated 2-rank subdomains | Direct CSR, Block-Jacobi PCG, & 2-rank `GMRES + RAS` + `differentiable_solve(gather=True)` | `von_mises`, `ReuseStats.cache_hit_ratio`, SPMD $\partial\mathcal{J}/\partial(E,\nu)$ | Mode-I LEFM `23.4x` $L^2$ error drop; `95.0%` (`57/60`) incremental element reuse (`7.30e-15` 2-rank err); `from_subdomain` AD parity `1.56e-13` |
+| **16** | [Evolving Cohesive XFEM Cracks in 2D & 3D](16_evolving_cohesive_xfem_cracks/README.md) ([`run.py`](16_evolving_cohesive_xfem_cracks/run.py)) | `EvolvingCrack2D` & `EvolvingCrack3D`, `CohesiveHeavisideEnrichment`, `XFEMCohesiveContribution(BilinearCohesiveLaw)`, `EvolvingCohesiveCrackProblem`, & 2-rank `DistributedEvolvingCohesiveCrackProblem` | 2D edge-notched / mixed-mode coupons & 3D edge-cracked `Hex8` block | Damped Newton–Raphson + 2-rank distributed Krylov/Schwarz | `von_mises`, `CrackFrontMetrics`, cohesive opening & damage, active $|\Gamma_c|$ | Strict stationarity below $\delta_{\mathrm{crit}}$, multi-element 2D coplanar/kinking & 3D front propagation above $\delta_{\mathrm{crit}}$, 2-rank cross-rank parity $\le 10^{-7}$ |
+| **17** | [PMC Microscale Discrete Cohesive XFEM & Raghava Plasticity](17_pmc_microscale_discrete_damage_plasticity/README.md) ([`run.py`](17_pmc_microscale_discrete_damage_plasticity/run.py)) | Carbon/epoxy RVE (`LinearElasticity` fiber + `TsaiWuPlasticity.polymer_raghava` matrix via `RegionPhysics`) + `EvolvingCrack2D` & `BilinearCohesiveLaw` + `transfer_xfem_state` | `[0, 10 um]^2` single-fiber O-grid RVE ($R_f=3.78\,\mu\mathrm{m}$, $V_f \approx 0.44$) | Damped Newton–Raphson (`GMRES + block_jacobi`) across multi-step transverse strain | Homogenized $\bar{\sigma}_{xx}$, `stress`, `equivalent_plastic_strain`, cohesive jump `[[u_x]]`, energy budget | Reaction vs homogenized $\bar{\sigma}_{xx}$ err $< 10^{-8}$; discrete multi-element crack growth + wake stress relief; projected $\bar{\varepsilon}^p \ge 0$ |
+| **18** | [PMC Microscale Continuum vs. Discrete Head-to-Head Comparison](18_pmc_microscale_continuum_vs_discrete_comparison/README.md) ([`run.py`](18_pmc_microscale_continuum_vs_discrete_comparison/run.py)) | Matched carbon/epoxy RVE with crack-band-calibrated `ChennieMatrixDamage` ($g_f = G_c / h_b$) compared quantitatively against Example 17's discrete cohesive XFEM model | Matched `[0, 10 um]^2` single-fiber O-grid RVE ($R_f=3.78\,\mu\mathrm{m}$, $V_f \approx 0.44$) | Damped Newton–Raphson continuation ($\bar{\varepsilon}_{xx} \in [0, 3\%]$) | Homogenized $\bar{\sigma}_{xx}(\bar{\varepsilon}_{xx})$, `damage`, energy partition ($\Psi_e, \mathcal{D}_p, \mathcal{D}_{\mathrm{frac}}$), equatorial $u_x(x)$ | Initial transverse modulus $\bar{E}_T$ match `< 0.5%`; quantitative comparison of peak strength, post-peak softening, sharp jump vs smeared band width $h_b$, and DOF/solver cost |
 
 ---
 
@@ -141,6 +146,51 @@ Demonstrates bulk 2D (`Q2 Quad + P2 Tri`) and 3D (`Hex8 + Tet4`) mixed-element m
 
 ---
 
+### 14 — Non-Conforming $hp$-AMR, Error Estimators, & Bound-Preserving State Projection
+Adapts a perforated Ti-6Al-4V aerospace attachment lug modeled with Hill 1948 `OrthotropicPlasticity` across $h$-refinement, $p$-enrichment ($Q_1 \to Q_2$), and sibling $h$-coarsening cycles driven by `kelly_error_estimator`, `zz_error_estimator`, and Legendre `estimate_hp_smoothness`. Enforces hanging-node continuity ($\mathbf{u} = \mathbf{C}\mathbf{u}_r + \mathbf{g}$), guarantees $0 \le \tilde{\bar{\varepsilon}}^p \le \bar{\varepsilon}^p_{\max}$ and $\operatorname{tr}(\boldsymbol{\varepsilon}^p) = 0$ via `transfer_state`, and verifies `< 10^{-12}` state-projection and `< 10^{-8}` nonlinear equilibrium parity against 2-rank `DistributedAdaptiveProblem`. See [14_hp_amr_and_state_projection/README.md](14_hp_amr_and_state_projection/README.md) and [`run.py`](14_hp_amr_and_state_projection/run.py).
+
+| Kelly / ZZ Estimators & Non-Conforming $hp$-Lug Meshes | Bound-Preserving Plastic Strain Projection & 2-Rank Parity |
+| :---: | :---: |
+| ![14 hp-AMR Lug Meshes](14_hp_amr_and_state_projection/figures/hp_amr_lug_meshes_and_estimators.png) | ![14 State Projection & Parity](14_hp_amr_and_state_projection/figures/state_projection_bounds_and_distributed_parity.png) |
+
+---
+
+### 15 — Unfitted XFEM Interfaces, Stationary LEFM Fracture, Incremental Reuse, & Subdomain AD
+Benchmarks Moës `RidgeEnrichment` + `BimaterialPhysics` (`SphereLevelSet` and curved `AnalyticalLevelSet`), `NitscheInterfaceContribution`, and stationary Mode-I Westergaard `CrackTipBranchEnrichment` (`23.4x` $L^2$ error reduction), demonstrates `95.0%` uncut element & preconditioner reuse across localized XFEM updates (`IncrementalProblem` & `DistributedIncrementalProblem`), and verifies pre-decomposed 2-rank `negotiate_subdomain_mesh` + `DistributedProblem.from_subdomain` (`GMRES + RAS`) forward and `differentiable_solve(gather=True)` `jax.grad` sensitivities to `1.56e-13`. See [15_xfem_interfaces_and_incremental_reuse/README.md](15_xfem_interfaces_and_incremental_reuse/README.md) and [`run.py`](15_xfem_interfaces_and_incremental_reuse/run.py).
+
+| Unfitted Rosette Inclusion, Mode-I LEFM Crack, & Accuracy | Incremental Reuse Telemetry & 2-Rank Subdomain AD Parity |
+| :---: | :---: |
+| ![15 XFEM Benchmarks](15_xfem_interfaces_and_incremental_reuse/figures/xfem_interfaces_and_lefm_benchmarks.png) | ![15 Incremental & Subdomain AD](15_xfem_interfaces_and_incremental_reuse/figures/incremental_reuse_and_distributed_subdomain_ad.png) |
+
+---
+
+### 16 — Evolving Cohesive XFEM Cracks in 2D & 3D (Single-Process & Distributed Parity)
+Propagates unfitted cohesive cracks in 2D (`EvolvingCrack2D`, both coplanar Mode-I and mixed-mode max-hoop-stress kinking) and 3D (`EvolvingCrack3D`) using `CohesiveHeavisideEnrichment` ($\psi(\mathbf{x}_I) < 0$ zero-tip-jump closure) and `XFEMCohesiveContribution(BilinearCohesiveLaw)`, verifying strict stationarity below $\delta_{\mathrm{crit}}$, cohesive history retention on pre-existing faces, virgin initialization on newly extended segments, and 2-rank `DistributedEvolvingCohesiveCrackProblem` cross-rank parity. See [16_evolving_cohesive_xfem_cracks/README.md](16_evolving_cohesive_xfem_cracks/README.md) and [`run.py`](16_evolving_cohesive_xfem_cracks/run.py).
+
+| 2D Cohesive Crack Propagation, Kinking, & 2-Rank Parity | 3D Planar Cohesive Crack-Front Evolution |
+| :---: | :---: |
+| ![16 2D Cohesive XFEM](16_evolving_cohesive_xfem_cracks/figures/cohesive_xfem_2d_propagation_and_parity.png) | ![16 3D Cohesive XFEM](16_evolving_cohesive_xfem_cracks/figures/cohesive_xfem_3d_front_evolution.png) |
+
+---
+
+### 17 — PMC Microscale Discrete Cohesive XFEM Damage & Raghava Matrix Plasticity
+Simulates transverse tensile failure of a `[0, 10 um]^2` unidirectional carbon/epoxy single-fiber RVE ($R_f = 3.78\,\mu\mathrm{m}$, $V_f \approx 0.44$, stiffness contrast $E_f / E_m \approx 65.7$) coupling elastic carbon fiber (`LinearElasticity`) with pressure-sensitive Raghava epoxy plasticity (`TsaiWuPlasticity.polymer_raghava`) via `RegionPhysics` and a propagating discrete matrix micro-crack (`EvolvingCrack2D` + `BilinearCohesiveLaw`, $G_{Ic} = 5.0\,\mathrm{J/m^2}$) with `transfer_xfem_state` plastic history projection. See [17_pmc_microscale_discrete_damage_plasticity/README.md](17_pmc_microscale_discrete_damage_plasticity/README.md) and [`run.py`](17_pmc_microscale_discrete_damage_plasticity/run.py).
+
+| PMC RVE Schematic, Homogenized $\bar{\sigma}_{xx}$, & Crack Growth | Post-Peak Wake Stress Relief, Projected $\bar{\varepsilon}^p$, & Energy Partition |
+| :---: | :---: |
+| ![17 PMC Discrete Curve](17_pmc_microscale_discrete_damage_plasticity/figures/pmc_discrete_rve_schematic_and_curve.png) | ![17 PMC Discrete Fields](17_pmc_microscale_discrete_damage_plasticity/figures/pmc_discrete_fields_and_energies.png) |
+
+---
+
+### 18 — PMC Microscale Continuum Damage-Plasticity vs. Discrete Cohesive XFEM Comparison
+Performs a self-contained head-to-head comparison on the exact matched carbon/epoxy RVE between Bažant crack-band-calibrated `ChennieMatrixDamage` ($g_f = G_c / h_b$) and Example 17's discrete cohesive XFEM + Raghava plasticity model—verifying `< 0.5%` agreement in initial homogenized transverse modulus $\bar{E}_T$ while contrasting peak transverse strength, post-peak softening, sharp displacement jump `[[u_x]]` vs. finite-width continuum damage band $d(\mathbf{x})$, energy budgets, and solver cost. See [18_pmc_microscale_continuum_vs_discrete_comparison/README.md](18_pmc_microscale_continuum_vs_discrete_comparison/README.md) and [`run.py`](18_pmc_microscale_continuum_vs_discrete_comparison/run.py).
+
+| Direct Quantitative Discrete vs. Continuum Comparison | Continuum Damage Band, Deformed RVE, & Equatorial Stress |
+| :---: | :---: |
+| ![18 PMC Head-to-Head Comparison](18_pmc_microscale_continuum_vs_discrete_comparison/figures/pmc_discrete_vs_continuum_comparison.png) | ![18 PMC Continuum Fields](18_pmc_microscale_continuum_vs_discrete_comparison/figures/pmc_continuum_damage_plasticity_fields.png) |
+
+---
+
 ## 3. Running the Examples (CPU & CUDA GPU)
 
 All commands below are run from the repository root using the project virtual environment (`.venv/bin/python`) with headless Matplotlib (`MPLBACKEND=Agg`).
@@ -160,6 +210,11 @@ JAX_PLATFORMS=cpu MPLBACKEND=Agg .venv/bin/python examples/10_structural_beams_a
 JAX_PLATFORMS=cpu MPLBACKEND=Agg .venv/bin/python examples/11_single_gpu_scaling/run_scaling.py --quick
 JAX_PLATFORMS=cpu MPLBACKEND=Agg .venv/bin/python examples/12_ml_learned_quadrature/run.py
 JAX_PLATFORMS=cpu MPLBACKEND=Agg .venv/bin/python examples/13_mixed_grids_and_top_level_jit/run.py
+JAX_PLATFORMS=cpu MPLBACKEND=Agg .venv/bin/python examples/14_hp_amr_and_state_projection/run.py
+JAX_PLATFORMS=cpu MPLBACKEND=Agg .venv/bin/python examples/15_xfem_interfaces_and_incremental_reuse/run.py
+JAX_PLATFORMS=cpu MPLBACKEND=Agg .venv/bin/python examples/16_evolving_cohesive_xfem_cracks/run.py
+JAX_PLATFORMS=cpu MPLBACKEND=Agg .venv/bin/python examples/17_pmc_microscale_discrete_damage_plasticity/run.py
+JAX_PLATFORMS=cpu MPLBACKEND=Agg .venv/bin/python examples/18_pmc_microscale_continuum_vs_discrete_comparison/run.py
 ```
 
 ### CUDA GPU Execution (Shared-GPU VRAM Hygiene)
@@ -171,9 +226,9 @@ XLA_PYTHON_CLIENT_PREALLOCATE=false XLA_PYTHON_CLIENT_MEM_FRACTION=0.45 MPLBACKE
 ```
 
 ### Verified Execution Timings & Peak VRAM
-All six scripts execute cleanly end-to-end (solve + verification + all 4 figures at `dpi=200`) on both CPU and CUDA GPU:
+All gallery scripts execute cleanly end-to-end (solve + verification + publication-grade figures at `dpi >= 200`) on both CPU (`JAX_PLATFORMS=cpu`) and CUDA GPU:
 
-| Example | CPU Wall Time | CUDA Wall Time (incl. JIT) | Peak GPU VRAM |
+| Example | CPU Wall Time | CUDA Wall Time (incl. cold PTX JIT) | Peak GPU VRAM |
 | :--- | :---: | :---: | :---: |
 | `01_cantilever_2d` | 12.2 s | 21.9 s | 2,320 MiB |
 | `02_plate_hole_orthotropic` | 16.8 s | 19.0 s | 2,320 MiB |
@@ -185,3 +240,8 @@ All six scripts execute cleanly end-to-end (solve + verification + all 4 figures
 | `08_heterogeneous_ml_mechanics` | — | 60.0 s | <= 45% VRAM cap |
 | `09_composite_damage_cohesive` | — | 88.7 s | <= 45% VRAM cap |
 | `10_structural_beams_and_trusses` | — | < 10 s | <= 45% VRAM cap |
+| `14_hp_amr_and_state_projection` | ~52 s | ~238 s | <= 20% VRAM cap |
+| `15_xfem_interfaces_and_incremental_reuse` | ~38 s | ~162–258 s | <= 20% VRAM cap |
+| `16_evolving_cohesive_xfem_cracks` | — | ~210 s | <= 20% VRAM cap |
+| `17_pmc_microscale_discrete_damage_plasticity` | ~58 s | ~170 s | <= 20% VRAM cap |
+| `18_pmc_microscale_continuum_vs_discrete_comparison` | ~16 s | 23.3 s | <= 20% VRAM cap |

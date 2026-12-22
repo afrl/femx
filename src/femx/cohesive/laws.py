@@ -174,6 +174,23 @@ class TractionSeparationLaw(ABC):
         """Allocate initial quadrature state for ``(n_elements, n_quad)`` interface points."""
         return None
 
+    def sanitize_projected_state(
+        self,
+        state: Any,
+        params: Any = None,
+    ) -> Any:
+        """Enforce physical bounds and algebraic invariants on a projected cohesive state PyTree."""
+        del params
+        return state
+
+    def initiation_opening(self, params: Any = None) -> float:
+        """Return characteristic damage-initiation / peak-traction opening $\\delta_0$."""
+        del params
+        raise ValueError(
+            f"Cannot infer default initiation_opening for {type(self).__name__}; "
+            "specify CrackPropagationConfig(opening_threshold=...) explicitly."
+        )
+
     def param_element_axes(self, params: Any, n_elem: int) -> Any:
         """Return ``vmap`` ``in_axes`` over elements ``0 .. n_elem - 1`` for ``params``."""
         return jax.tree_util.tree_map(
@@ -511,6 +528,61 @@ class BilinearCohesiveLaw(TractionSeparationLaw):
         t_out, _ = _restore_batch_shape(t3, None, orig_batch)
         return t_out
 
+    def initiation_opening(self, params: Any = None) -> float:
+        p = self._default_params if params is None else params
+        kn = float(jnp.mean(jnp.asarray(p.get("K_n", self._default_params["K_n"]), dtype=jnp.float64)))
+        smax = float(
+            jnp.mean(jnp.asarray(p.get("sigma_max", self._default_params["sigma_max"]), dtype=jnp.float64))
+        )
+        return float(smax / kn)
+
+    def sanitize_projected_state(
+        self,
+        state: Any,
+        params: Any = None,
+    ) -> Any:
+        if state is None:
+            return None
+        kappa = jnp.maximum(jnp.asarray(state["kappa"], dtype=jnp.float64), 0.0)
+        damage = jnp.asarray(state["damage"], dtype=jnp.float64)
+        p = self._default_params if params is None else params
+        d = self._default_params
+        if kappa.ndim == 2:
+            n_elem, n_quad = int(kappa.shape[0]), int(kappa.shape[1])
+            K_n, K_t, sigma_max, tau_max, G_Ic, G_IIc, _, eta_visc, max_damage = (
+                self._unpack_params(params, n_elem, n_quad)
+            )
+        else:
+            K_n = jnp.asarray(p.get("K_n", d["K_n"]), dtype=jnp.float64)
+            K_t = jnp.asarray(p.get("K_t", d["K_t"]), dtype=jnp.float64)
+            sigma_max = jnp.asarray(p.get("sigma_max", d["sigma_max"]), dtype=jnp.float64)
+            tau_max = jnp.asarray(p.get("tau_max", d["tau_max"]), dtype=jnp.float64)
+            G_Ic = jnp.asarray(p.get("G_Ic", d["G_Ic"]), dtype=jnp.float64)
+            G_IIc = jnp.asarray(p.get("G_IIc", d["G_IIc"]), dtype=jnp.float64)
+            eta_visc = jnp.asarray(p.get("eta_visc", d["eta_visc"]), dtype=jnp.float64)
+            max_damage = jnp.asarray(p.get("max_damage", d["max_damage"]), dtype=jnp.float64)
+
+        dn0 = sigma_max / K_n
+        dt0 = tau_max / K_t
+        dm0_lo = jnp.minimum(dn0, dt0)
+        dmf_lo = jnp.maximum(
+            dm0_lo * (1.0 + 1e-6),
+            2.0 * jnp.minimum(G_Ic, G_IIc) / jnp.maximum(sigma_max, tau_max),
+        )
+        kappa_safe = jnp.where(kappa > dm0_lo, kappa, dm0_lo * (1.0 + 1e-6))
+        d_upper_inv = jnp.where(
+            kappa > dm0_lo,
+            jnp.minimum(
+                max_damage,
+                jnp.maximum(0.0, (dmf_lo * (kappa_safe - dm0_lo)) / (kappa_safe * (dmf_lo - dm0_lo))),
+            ),
+            0.0,
+        )
+        del eta_visc
+        damage_clean = jnp.clip(damage, 0.0, jnp.minimum(max_damage, d_upper_inv))
+        damage_clean = jnp.where(kappa <= dm0_lo, 0.0, damage_clean)
+        return {"kappa": kappa, "damage": damage_clean}
+
 
 def _ortiz_pandolfi_g_from_usq(u_sq: jax.Array) -> jax.Array:
     """Evaluate ``1 - (1 + u) * exp(-u)`` from ``u_sq = u^2`` with exact C^2 Hessian at ``u = 0``."""
@@ -598,6 +670,11 @@ class ExponentialCohesiveLaw(TractionSeparationLaw):
         """Analytical fracture energy ``e * sigma_c * delta_c``."""
         return float(math.e * self._default_params["sigma_c"] * self._default_params["delta_c"])
 
+    @property
+    def beta(self) -> float:
+        """Shear mode-mixity weighting parameter ``beta``."""
+        return float(self._default_params["beta"])
+
     def default_params(self) -> dict[str, jax.Array]:
         return dict(self._default_params)
 
@@ -652,6 +729,22 @@ class ExponentialCohesiveLaw(TractionSeparationLaw):
         t_t = (beta * beta * secant)[..., None] * delta_t
         t3 = jnp.concatenate([t_n[..., None], t_t], axis=-1)
         return _restore_batch_shape(t3, st_new, orig_batch)
+
+    def initiation_opening(self, params: Any = None) -> float:
+        p = self._default_params if params is None else params
+        return float(
+            jnp.mean(jnp.asarray(p.get("delta_c", self._default_params["delta_c"]), dtype=jnp.float64))
+        )
+
+    def sanitize_projected_state(
+        self,
+        state: Any,
+        params: Any = None,
+    ) -> Any:
+        del params
+        if state is None or not self.is_stateful:
+            return None
+        return {"kappa": jnp.maximum(jnp.asarray(state["kappa"], dtype=jnp.float64), 0.0)}
 
 
 def _smooth_ramp_over_kappa(kappa: jax.Array, center: jax.Array, eps: jax.Array) -> jax.Array:
@@ -804,6 +897,22 @@ class TrapezoidalCohesiveLaw(TractionSeparationLaw):
         t_t = (omega * K_t0)[..., None] * delta_t
         t3 = jnp.concatenate([t_n[..., None], t_t], axis=-1)
         return _restore_batch_shape(t3, {"kappa": kappa_new}, orig_batch)
+
+    def initiation_opening(self, params: Any = None) -> float:
+        p = self._default_params if params is None else params
+        return float(
+            jnp.mean(jnp.asarray(p.get("delta_1", self._default_params["delta_1"]), dtype=jnp.float64))
+        )
+
+    def sanitize_projected_state(
+        self,
+        state: Any,
+        params: Any = None,
+    ) -> Any:
+        del params
+        if state is None:
+            return None
+        return {"kappa": jnp.maximum(jnp.asarray(state["kappa"], dtype=jnp.float64), 0.0)}
 
 
 def _adapt_ml_fn_3args(fn: Callable[..., Any], *, is_potential: bool) -> Callable[[jax.Array, Any, Any], tuple[jax.Array, Any]]:

@@ -56,12 +56,22 @@ from ..amr.estimators import (
 from ..amr.hierarchy import AdaptationResult, AdaptiveMesh, CoarsenMode
 from ..amr.marking import MarkingStrategy, mark_elements, mark_hp_elements
 from ..amr.transfer import (
+    SourceCellStatePacket,
+    TargetCellDescriptor,
     _build_cell_batch_index,
     _det_jacobian_np,
     _get_p_transfer_matrix,
     _get_ref_quad_projector,
     _invert_cell_xi,
+    _is_bimaterial_physics,
+    _unpack_bimaterial_batch_states,
+    extract_source_state_packets,
+    extract_target_cell_descriptors,
+    reconstruct_bimaterial_batches_from_packets,
+    reconstruct_constitutive_batches_from_packets,
+    reconstruct_region_state_from_packets,
 )
+from ..cohesive.laws import TractionSeparationLaw
 from ..fem.assembly import (
     ElementContribution,
     _eval_body_force,
@@ -88,7 +98,7 @@ from ..fem.space import ElementBatch, FunctionSpace
 from ..mesh.mesh import CellType, Mesh
 from ..physics.base import PhysicsModel
 from ..physics.regions import RegionPhysics
-from ..problem import Solution
+from ..problem import Solution, SolverConfig
 from ..reference.elements import get_reference_element
 from ..reference.quadrature import make_quadrature
 from ..xfem.enrichment import XFEMEnrichment
@@ -97,7 +107,10 @@ from .assembly import (
     CompiledDistributedDirichletBC,
     CompiledDistributedNeumannBC,
     DistributedConstraintPlan,
+    SubdomainElementKernelPhysics,
+    SubdomainHeterogeneousPhysics,
     SubdomainRegionPhysics,
+    SubdomainXFEMCohesiveContribution,
     adapt_contributions_for_subdomain,
     adapt_physics_for_subdomain,
     adapt_subdomain_params,
@@ -109,6 +122,7 @@ from .assembly import (
     collect_contribution_extra_halo_vertices,
     compile_distributed_dirichlet_bcs,
     compile_distributed_neumann_bcs,
+    init_subdomain_physics_state,
     resolve_subdomain_vertices,
     unwrap_subdomain_batch_pytree,
     unwrap_subdomain_body_force,
@@ -126,6 +140,7 @@ from .problem import (
     DistributedProblem,
     DistributedSolution,
     DistributedSolverConfig,
+    _coerce_distributed_solver_config,
 )
 from .space import DistributedFunctionSpace
 
@@ -2105,6 +2120,516 @@ def transfer_distributed_solution(
     return u_own_raw
 
 
+def _rebind_subdomain_physics_to_space(
+    physics: PhysicsModel,
+    space: DistributedFunctionSpace,
+) -> PhysicsModel:
+    """Adapt ``physics`` freshly onto ``space`` even if ``physics`` was bound to an older subdomain."""
+    if isinstance(physics, SubdomainRegionPhysics):
+        return SubdomainRegionPhysics(physics, space)
+    if isinstance(physics, SubdomainElementKernelPhysics):
+        return adapt_physics_for_subdomain(physics.base_physics, space)
+    if isinstance(physics, SubdomainHeterogeneousPhysics):
+        return adapt_physics_for_subdomain(physics.base_physics, space)
+    return adapt_physics_for_subdomain(physics, space)
+
+
+def _merge_rank_cell_dicts(
+    rank_dicts: Sequence[dict[int, Any]],
+) -> dict[int, Any]:
+    merged: dict[int, Any] = {}
+    for rd in rank_dicts:
+        for gc, val in rd.items():
+            if gc not in merged:
+                merged[gc] = val
+    return merged
+
+
+def transfer_distributed_state(
+    state_old: Any,
+    old_space: DistributedFunctionSpace,
+    new_space: DistributedFunctionSpace,
+    physics: PhysicsModel,
+    delta: AdaptationResult | None = None,
+    *,
+    params: Any = None,
+    bound_preserving: bool = True,
+) -> Any:
+    """Project quadrature-point internal state across ``femx.distributed`` spaces.
+
+    Supports 1D, 2D, and 3D across unchanged cells, $p$-refinement/$p$-coarsening,
+    $h$-refinement, $h$-coarsening, ``rebalance=True`` rank migration, and XFEM
+    enrichment / cut-quadrature updates, returning the exact rank-local container
+    matching :func:`~femx.distributed.assembly.init_subdomain_physics_state`.
+    """
+    if not physics.is_stateful:
+        return None
+    comm = new_space.comm
+    any_state = any(bool(f) for f in _allgather_pyobj(comm, state_old is not None))
+    if not any_state:
+        return None
+
+    ls_old = old_space.local_space
+    ls_new = new_space.local_space
+    g_cids_old = old_space.subdomain.global_cell_ids
+    g_cids_new = new_space.subdomain.global_cell_ids
+    adapted_new_phys = _rebind_subdomain_physics_to_space(physics, new_space)
+    params_loc = adapt_subdomain_params(adapted_new_phys, params, new_space)
+
+    if isinstance(adapted_new_phys, RegionPhysics):
+        if state_old is not None and not isinstance(state_old, Mapping):
+            raise TypeError(
+                f"RegionPhysics state_old must be a mapping keyed by region {adapted_new_phys.region_keys}, "
+                f"got {type(state_old).__name__}."
+            )
+        loc_reg_src: dict[str | int, Any] = {}
+        loc_reg_dst: dict[str | int, dict[int, TargetCellDescriptor]] = {}
+        for rb in adapted_new_phys.blocks:
+            if not rb.physics.is_stateful:
+                continue
+            reg_st_old = state_old.get(rb.key) if isinstance(state_old, Mapping) else None
+            if _is_bimaterial_physics(rb.physics):
+                st_n, st_p = _unpack_bimaterial_batch_states(reg_st_old, ls_old)
+                ls_rb = rb.physics.level_set  # type: ignore[attr-defined]
+                pkts_n = (
+                    extract_source_state_packets(
+                        st_n,
+                        ls_old,
+                        rb.physics.physics_neg,  # type: ignore[attr-defined]
+                        global_cell_ids=g_cids_old,
+                        cell_filter_tag=rb.tag,
+                        side_level_set=ls_rb,
+                        active_side="neg",
+                    )
+                    if rb.physics.physics_neg.is_stateful  # type: ignore[attr-defined]
+                    else None
+                )
+                pkts_p = (
+                    extract_source_state_packets(
+                        st_p,
+                        ls_old,
+                        rb.physics.physics_pos,  # type: ignore[attr-defined]
+                        global_cell_ids=g_cids_old,
+                        cell_filter_tag=rb.tag,
+                        side_level_set=ls_rb,
+                        active_side="pos",
+                    )
+                    if rb.physics.physics_pos.is_stateful  # type: ignore[attr-defined]
+                    else None
+                )
+                loc_reg_src[rb.key] = (pkts_n, pkts_p)
+                loc_reg_dst[rb.key] = extract_target_cell_descriptors(
+                    ls_new,
+                    global_cell_ids=g_cids_new,
+                    cell_filter_tag=rb.tag,
+                    side_level_set=ls_rb,
+                )
+            else:
+                loc_reg_src[rb.key] = extract_source_state_packets(
+                    reg_st_old,
+                    ls_old,
+                    rb.physics,
+                    global_cell_ids=g_cids_old,
+                    cell_filter_tag=rb.tag,
+                )
+                loc_reg_dst[rb.key] = extract_target_cell_descriptors(
+                    ls_new,
+                    global_cell_ids=g_cids_new,
+                    cell_filter_tag=rb.tag,
+                )
+
+        all_reg_bundles = _allgather_pyobj(comm, (loc_reg_src, loc_reg_dst))
+        merged_reg_src: dict[str | int, Any] = {}
+        merged_reg_dst: dict[str | int, dict[int, TargetCellDescriptor]] = {}
+        for rb in adapted_new_phys.blocks:
+            if not rb.physics.is_stateful:
+                continue
+            merged_reg_dst[rb.key] = _merge_rank_cell_dicts(
+                [b[1].get(rb.key, {}) for b in all_reg_bundles]
+            )
+            if _is_bimaterial_physics(rb.physics):
+                m_n = (
+                    _merge_rank_cell_dicts(
+                        [b[0][rb.key][0] for b in all_reg_bundles if rb.key in b[0] and b[0][rb.key][0] is not None]
+                    )
+                    if rb.physics.physics_neg.is_stateful  # type: ignore[attr-defined]
+                    else None
+                )
+                m_p = (
+                    _merge_rank_cell_dicts(
+                        [b[0][rb.key][1] for b in all_reg_bundles if rb.key in b[0] and b[0][rb.key][1] is not None]
+                    )
+                    if rb.physics.physics_pos.is_stateful  # type: ignore[attr-defined]
+                    else None
+                )
+                merged_reg_src[rb.key] = (m_n, m_p)
+            else:
+                merged_reg_src[rb.key] = _merge_rank_cell_dicts(
+                    [b[0].get(rb.key, {}) for b in all_reg_bundles]
+                )
+
+        return _finish_dist_state_sync(
+            reconstruct_region_state_from_packets(
+                merged_reg_src,
+                ls_new,
+                adapted_new_phys,
+                delta=delta,
+                params=params_loc,
+                bound_preserving=bound_preserving,
+                global_cell_ids_new=g_cids_new,
+                all_target_descriptors_by_region=merged_reg_dst,
+                include_empty_region_batches=True,
+                unwrap_single_batch_xfem_region=True,
+            ),
+            comm,
+        )
+
+    if _is_bimaterial_physics(adapted_new_phys):
+        st_n_old, st_p_old = _unpack_bimaterial_batch_states(state_old, ls_old)
+        ls_bm = adapted_new_phys.level_set  # type: ignore[attr-defined]
+        loc_n = (
+            extract_source_state_packets(
+                st_n_old,
+                ls_old,
+                adapted_new_phys.physics_neg,  # type: ignore[attr-defined]
+                global_cell_ids=g_cids_old,
+                side_level_set=ls_bm,
+                active_side="neg",
+            )
+            if adapted_new_phys.physics_neg.is_stateful  # type: ignore[attr-defined]
+            else None
+        )
+        loc_p = (
+            extract_source_state_packets(
+                st_p_old,
+                ls_old,
+                adapted_new_phys.physics_pos,  # type: ignore[attr-defined]
+                global_cell_ids=g_cids_old,
+                side_level_set=ls_bm,
+                active_side="pos",
+            )
+            if adapted_new_phys.physics_pos.is_stateful  # type: ignore[attr-defined]
+            else None
+        )
+        loc_dst_bm = extract_target_cell_descriptors(
+            ls_new,
+            global_cell_ids=g_cids_new,
+            side_level_set=ls_bm,
+        )
+        all_bm = _allgather_pyobj(comm, (loc_n, loc_p, loc_dst_bm))
+        merged_n = (
+            _merge_rank_cell_dicts([b[0] for b in all_bm if b[0] is not None])
+            if adapted_new_phys.physics_neg.is_stateful  # type: ignore[attr-defined]
+            else None
+        )
+        merged_p = (
+            _merge_rank_cell_dicts([b[1] for b in all_bm if b[1] is not None])
+            if adapted_new_phys.physics_pos.is_stateful  # type: ignore[attr-defined]
+            else None
+        )
+        merged_dst_bm = _merge_rank_cell_dicts([b[2] for b in all_bm])
+        if len(ls_new.batches) == 0:
+            return _finish_dist_state_sync(
+                init_subdomain_physics_state(new_space, adapted_new_phys), comm
+            )
+        b_map_bm = reconstruct_bimaterial_batches_from_packets(
+            merged_n,
+            merged_p,
+            ls_new,
+            adapted_new_phys,
+            delta=delta,
+            params=params_loc,
+            bound_preserving=bound_preserving,
+            global_cell_ids_new=g_cids_new,
+            all_target_descriptors=merged_dst_bm,
+        )
+        res_bm = b_map_bm[0] if not ls_new.is_mixed else tuple(
+            b_map_bm[i] for i in range(len(ls_new.batches))
+        )
+        return _finish_dist_state_sync(res_bm, comm)
+
+    loc_pkts = extract_source_state_packets(
+        state_old,
+        ls_old,
+        adapted_new_phys,
+        global_cell_ids=g_cids_old,
+    )
+    loc_dst = extract_target_cell_descriptors(
+        ls_new,
+        global_cell_ids=g_cids_new,
+    )
+    all_std = _allgather_pyobj(comm, (loc_pkts, loc_dst))
+    merged_pkts: dict[int, SourceCellStatePacket] = _merge_rank_cell_dicts(
+        [b[0] for b in all_std]
+    )
+    merged_dst: dict[int, TargetCellDescriptor] = _merge_rank_cell_dicts(
+        [b[1] for b in all_std]
+    )
+    if len(ls_new.batches) == 0:
+        return _finish_dist_state_sync(
+            init_subdomain_physics_state(new_space, adapted_new_phys), comm
+        )
+    b_map = reconstruct_constitutive_batches_from_packets(
+        merged_pkts,
+        ls_new,
+        adapted_new_phys,
+        delta=delta,
+        params=params_loc,
+        bound_preserving=bound_preserving,
+        global_cell_ids_new=g_cids_new,
+        all_target_descriptors=merged_dst,
+    )
+    res_std = b_map[0] if not ls_new.is_mixed else tuple(
+        b_map[i] for i in range(len(ls_new.batches))
+    )
+    return _finish_dist_state_sync(res_std, comm)
+
+
+def _sync_comm_barrier(comm: Any) -> None:
+    if int(getattr(comm, "size", 1)) <= 1:
+        return
+    if isinstance(jnp.zeros((), dtype=jnp.float32), jax.core.Tracer):
+        return
+    barrier_fn = getattr(comm, "barrier", None)
+    if callable(barrier_fn):
+        barrier_fn()
+    else:
+        _allgather_pyobj(comm, True)
+
+
+def _finish_dist_state_sync(res: Any, comm: Any) -> Any:
+    if int(getattr(comm, "size", 1)) > 1 and not isinstance(
+        jnp.zeros((), dtype=jnp.float32), jax.core.Tracer
+    ):
+        if res is not None:
+            jax.block_until_ready(res)
+        _sync_comm_barrier(comm)
+    return res
+
+
+def transfer_distributed_xfem_cohesive_state(
+    state_old: Any,
+    old_space: DistributedFunctionSpace,
+    old_contrib: Any,
+    new_space: DistributedFunctionSpace,
+    new_contrib: Any,
+    *,
+    delta: AdaptationResult | None = None,
+    params: Any = None,
+    bound_preserving: bool = True,
+    cells_are_global: bool | None = None,
+) -> tuple[Any, ...]:
+    """Project cohesive interface history across distributed crack extension and/or AMR updates."""
+    from ..xfem.cohesive_crack import (
+        CohesiveCellStatePacket,
+        XFEMCohesiveContribution,
+        extract_cohesive_cell_packets,
+        reconstruct_cohesive_state_from_packets,
+    )
+
+    comm = new_space.comm
+    if isinstance(new_contrib, XFEMCohesiveContribution):
+        new_slots: list[Any] = list(new_contrib.to_batch_contributions())
+        new_parent_glob: bool | None = (
+            bool(cells_are_global)
+            if cells_are_global is not None
+            else (getattr(new_contrib, "space", None) is not new_space.local_space)
+        )
+    elif isinstance(new_contrib, (tuple, list)):
+        new_slots = list(new_contrib)
+        new_parent_glob = None
+    elif new_contrib is None:
+        new_slots = []
+        new_parent_glob = None
+    else:
+        new_slots = [new_contrib]
+        new_parent_glob = None
+
+    law = getattr(new_contrib, "law", None)
+    if law is None:
+        law = next(
+            (getattr(c, "law", None) for c in new_slots if getattr(c, "law", None) is not None),
+            None,
+        )
+    all_laws = _allgather_pyobj(comm, law)
+    law = next((lw for lw in all_laws if lw is not None), None)
+    if law is None or not law.is_stateful:
+        return tuple(None for _ in new_slots)
+
+    any_state = any(bool(f) for f in _allgather_pyobj(comm, state_old is not None))
+    if not any_state:
+        return _finish_dist_state_sync(
+            tuple(
+                (item.init_state() if item is not None else law.init_state(0, 1))
+                for item in new_slots
+            ),
+            comm,
+        )
+
+    loc_packets: dict[int, CohesiveCellStatePacket] = {}
+    old_crack: Any = None
+    if isinstance(old_contrib, XFEMCohesiveContribution):
+        old_subs = old_contrib.to_batch_contributions()
+        old_crack = old_contrib.crack_level_set
+        old_is_glob = (
+            bool(cells_are_global)
+            if cells_are_global is not None
+            else (getattr(old_contrib, "space", None) is not old_space.local_space)
+        )
+        k_old = len(old_subs)
+        if k_old == 0 or state_old is None:
+            old_sub_states: tuple[Any, ...] = ()
+        elif isinstance(state_old, (tuple, list)) and len(state_old) >= k_old:
+            old_sub_states = tuple(state_old[:k_old])
+        elif k_old == 1:
+            old_sub_states = (state_old,)
+        else:
+            old_sub_states = old_contrib.init_state()
+        loc_packets.update(
+            extract_cohesive_cell_packets(
+                old_subs,
+                old_sub_states,
+                law,
+                local_to_global_cells=(
+                    None if old_is_glob else old_space.subdomain.global_cell_ids
+                ),
+            )
+        )
+    elif isinstance(old_contrib, (tuple, list)):
+        st_seq = (
+            tuple(state_old)
+            if isinstance(state_old, (tuple, list))
+            else ((state_old,) if state_old is not None and len(old_contrib) == 1 else ())
+        )
+        for idx_c, c_item in enumerate(old_contrib):
+            if old_crack is None and getattr(c_item, "crack_level_set", None) is not None:
+                old_crack = c_item.crack_level_set
+            if isinstance(c_item, SubdomainXFEMCohesiveContribution):
+                sc = c_item.sliced_contrib
+                is_g = (
+                    bool(cells_are_global)
+                    if cells_are_global is not None
+                    else bool(c_item.cells_are_global)
+                )
+            else:
+                sc = c_item
+                is_g = (
+                    bool(cells_are_global)
+                    if cells_are_global is not None
+                    else (getattr(sc, "space", None) is not old_space.local_space)
+                )
+            if (
+                sc is not None
+                and getattr(sc, "_n_elements", 0) > 0
+                and idx_c < len(st_seq)
+                and st_seq[idx_c] is not None
+            ):
+                loc_packets.update(
+                    extract_cohesive_cell_packets(
+                        (sc,),
+                        (st_seq[idx_c],),
+                        law,
+                        local_to_global_cells=(
+                            None if is_g else old_space.subdomain.global_cell_ids
+                        ),
+                    )
+                )
+    elif old_contrib is not None:
+        old_crack = getattr(old_contrib, "crack_level_set", None)
+        if state_old is not None:
+            st_0 = (
+                state_old[0]
+                if (isinstance(state_old, (tuple, list)) and len(state_old) >= 1)
+                else state_old
+            )
+            if isinstance(old_contrib, SubdomainXFEMCohesiveContribution):
+                sc = old_contrib.sliced_contrib
+                is_g = (
+                    bool(cells_are_global)
+                    if cells_are_global is not None
+                    else bool(old_contrib.cells_are_global)
+                )
+            else:
+                sc = old_contrib
+                is_g = (
+                    bool(cells_are_global)
+                    if cells_are_global is not None
+                    else (getattr(sc, "space", None) is not old_space.local_space)
+                )
+            if sc is not None and getattr(sc, "_n_elements", 0) > 0 and st_0 is not None:
+                loc_packets.update(
+                    extract_cohesive_cell_packets(
+                        (sc,),
+                        (st_0,),
+                        law,
+                        local_to_global_cells=(
+                            None if is_g else old_space.subdomain.global_cell_ids
+                        ),
+                    )
+                )
+
+    all_src = _allgather_pyobj(comm, (old_crack, loc_packets))
+    old_crack_eff = next((b[0] for b in all_src if b[0] is not None), None)
+    merged_packets: dict[int, CohesiveCellStatePacket] = _merge_rank_cell_dicts(
+        [b[1] for b in all_src]
+    )
+
+    out_slots: list[Any] = [None] * len(new_slots)
+    grouped_active: dict[tuple[int, bool], tuple[Mesh, np.ndarray | None, list[int], list[Any]]] = {}
+    for slot_i, item in enumerate(new_slots):
+        if isinstance(item, SubdomainXFEMCohesiveContribution):
+            if item.sliced_contrib is None or item._n_elements == 0:
+                out_slots[slot_i] = item.init_state()
+                continue
+            sc = item.sliced_contrib
+            is_g = (
+                bool(cells_are_global)
+                if cells_are_global is not None
+                else bool(item.cells_are_global)
+            )
+        elif item is None:
+            out_slots[slot_i] = law.init_state(0, 1)
+            continue
+        else:
+            sc = item
+            if getattr(sc, "_n_elements", 0) == 0:
+                out_slots[slot_i] = sc.init_state()
+                continue
+            is_g = (
+                bool(cells_are_global)
+                if cells_are_global is not None
+                else (
+                    bool(new_parent_glob)
+                    if new_parent_glob is not None
+                    else (getattr(sc, "space", None) is not new_space.local_space)
+                )
+            )
+        t_mesh = sc.space.mesh if is_g else new_space.local_space.mesh
+        l2g = None if is_g else new_space.subdomain.global_cell_ids
+        gkey = (id(t_mesh), is_g)
+        if gkey not in grouped_active:
+            grouped_active[gkey] = (t_mesh, l2g, [], [])
+        grouped_active[gkey][2].append(slot_i)
+        grouped_active[gkey][3].append(sc)
+
+    for t_mesh, l2g, idxs, scs in grouped_active.values():
+        rec_tup = reconstruct_cohesive_state_from_packets(
+            merged_packets,
+            scs,
+            law,
+            t_mesh,
+            old_crack=old_crack_eff,
+            delta=delta,
+            params=params,
+            bound_preserving=bound_preserving,
+            local_to_global_cells=l2g,
+        )
+        for pos, st_val in zip(idxs, rec_tup):
+            out_slots[pos] = st_val
+
+    return _finish_dist_state_sync(tuple(out_slots), comm)
+
+
 # ---------------------------------------------------------------------------
 # 3. DistributedXFEMSpace, DistributedXFEMProblem, & DistributedAdaptiveProblem
 # ---------------------------------------------------------------------------
@@ -2168,6 +2693,39 @@ class DistributedXFEMProblem(DistributedProblem):
         contributions_are_global: bool | None = None,
         global_problem: Any = None,
     ) -> None:
+        if (
+            global_problem is not None
+            and hasattr(global_problem, "_raw_contrib_counts")
+            and hasattr(global_problem, "_raw_contributions")
+        ):
+            self._aligned_raw_slot_counts: tuple[int, ...] = tuple(
+                int(cnt) for cnt in global_problem._raw_contrib_counts
+            )
+            self._aligned_raw_is_multi: tuple[bool, ...] = tuple(
+                hasattr(rc, "to_batch_contributions")
+                for rc in global_problem._raw_contributions
+            )
+        else:
+            raw_list = [c for c in contributions if c is not None]
+            all_raw_counts = _allgather_pyobj(space.comm, len(raw_list))
+            max_raw = max(all_raw_counts) if all_raw_counts else 0
+            per_raw_info = [
+                (
+                    (len(raw_list[r].to_batch_contributions()), True)  # type: ignore[attr-defined]
+                    if (r < len(raw_list) and hasattr(raw_list[r], "to_batch_contributions"))
+                    else ((1, False) if r < len(raw_list) else (0, False))
+                )
+                for r in range(max_raw)
+            ]
+            all_slot_info = _allgather_pyobj(space.comm, per_raw_info)
+            self._aligned_raw_slot_counts = tuple(
+                max(si[r][0] for si in all_slot_info) if all_slot_info else 0
+                for r in range(max_raw)
+            )
+            self._aligned_raw_is_multi = tuple(
+                any(bool(si[r][1]) for si in all_slot_info) if all_slot_info else False
+                for r in range(max_raw)
+            )
         super().__init__(
             space,
             physics,
@@ -2183,6 +2741,249 @@ class DistributedXFEMProblem(DistributedProblem):
             contributions_are_global=contributions_are_global,
             global_problem=global_problem,
         )
+
+    def _resolve_contrib_params(
+        self, contrib_params: Sequence[Any] | None
+    ) -> tuple[Any, ...]:
+        n_c = len(self._adapted_contributions)
+        n_raw = len(self._aligned_raw_slot_counts)
+        if contrib_params is None:
+            return super()._resolve_contrib_params(None)
+        if n_c == 0:
+            if len(contrib_params) == 0 or (n_raw > 0 and len(contrib_params) == n_raw):
+                return ()
+            return super()._resolve_contrib_params(contrib_params)
+        if len(contrib_params) == n_c:
+            return super()._resolve_contrib_params(contrib_params)
+        if n_raw > 0 and len(contrib_params) == n_raw:
+            exp_p: list[Any] = []
+            cursor = 0
+            for slot_cnt, p_item in zip(self._aligned_raw_slot_counts, contrib_params):
+                for k in range(slot_cnt):
+                    c_ad = self._adapted_contributions[cursor + k]
+                    exp_p.append(c_ad.default_params() if p_item is None else p_item)
+                cursor += slot_cnt
+            return tuple(exp_p)
+        return super()._resolve_contrib_params(contrib_params)
+
+    def _resolve_contrib_states(
+        self, contrib_states: Sequence[Any] | None
+    ) -> tuple[Any, ...]:
+        n_c = len(self._adapted_contributions)
+        n_raw = len(self._aligned_raw_slot_counts)
+        if n_c == 0:
+            if contrib_states is None or len(contrib_states) == 0:
+                return ()
+            if n_raw > 0 and len(contrib_states) == n_raw and all(
+                s_r is None or (isinstance(s_r, (tuple, list)) and len(s_r) == 0)
+                for s_r in contrib_states
+            ):
+                return ()
+            raise ValueError(
+                f"DistributedXFEMProblem has 0 active contributions, got {len(contrib_states)} contrib_states."
+            )
+
+        def _local_slot_wrap_flags(seq: Sequence[Any] | None) -> tuple[bool, list[bool]]:
+            if seq is None or n_raw == 0 or len(seq) != n_raw:
+                return False, [False] * n_raw
+            flags: list[bool] = []
+            cur = 0
+            is_raw_non1 = False
+            for slot_cnt, is_multi, s_item in zip(
+                self._aligned_raw_slot_counts, self._aligned_raw_is_multi, seq
+            ):
+                if slot_cnt == 0:
+                    if s_item is None or (
+                        isinstance(s_item, (tuple, list)) and len(s_item) == 0
+                    ):
+                        flags.append(True)
+                        is_raw_non1 = True
+                    else:
+                        flags.append(False)
+                    continue
+                c_ad0 = self._adapted_contributions[cur]
+                cur += slot_cnt
+                if not is_multi:
+                    flags.append(False)
+                    continue
+                if isinstance(s_item, (tuple, list)):
+                    if slot_cnt > 1:
+                        flags.append(True)
+                        is_raw_non1 = True
+                    elif len(s_item) == 0:
+                        flags.append(True)
+                    elif len(s_item) == 1:
+                        proto = c_ad0.init_state() if c_ad0.is_stateful else None
+                        if not isinstance(proto, (tuple, list)) or isinstance(
+                            s_item[0], (tuple, list)
+                        ):
+                            flags.append(True)
+                        else:
+                            flags.append(False)
+                    else:
+                        flags.append(False)
+                else:
+                    flags.append(False)
+            return is_raw_non1, flags
+
+        loc_raw_non1, loc_wrap_flags = _local_slot_wrap_flags(contrib_states)
+        if int(self._comm.size) > 1:
+            all_meta = _allgather_pyobj(self._comm, (loc_raw_non1, loc_wrap_flags))
+            glob_raw_non1 = any(bool(m[0]) for m in all_meta)
+            glob_wrap_flags = [
+                any(bool(m[1][r]) for m in all_meta) for r in range(n_raw)
+            ]
+        else:
+            glob_raw_non1 = loc_raw_non1
+            glob_wrap_flags = loc_wrap_flags
+
+        if contrib_states is None:
+            return self.init_contrib_states()
+
+        def _adapt_slot_state_for_contrib(
+            c_ad: ElementContribution, s_val: Any
+        ) -> Any:
+            if not c_ad.is_stateful:
+                return None
+            if s_val is None:
+                return c_ad.init_state()
+            if isinstance(c_ad, SubdomainXFEMCohesiveContribution):
+                if c_ad._n_elements == 0 or c_ad.sliced_contrib is None:
+                    return c_ad.init_state()
+                if c_ad.cells_are_global and c_ad._base_contrib is not None:
+                    base_nel = int(getattr(c_ad._base_contrib, "_n_elements", -1))
+                    leaves = [
+                        lf
+                        for lf in jax.tree_util.tree_leaves(
+                            s_val, is_leaf=lambda x: x is None
+                        )
+                        if lf is not None and hasattr(lf, "shape") and len(lf.shape) >= 2
+                    ]
+                    if leaves and int(leaves[0].shape[0]) == base_nel and (
+                        base_nel != c_ad._n_elements
+                        or not np.array_equal(
+                            c_ad._idx_np, np.arange(base_nel, dtype=np.int32)
+                        )
+                    ):
+                        idx_j = c_ad._idx_jax
+                        return jax.tree_util.tree_map(
+                            lambda lf: lf[idx_j]
+                            if (lf is not None and hasattr(lf, "ndim") and lf.ndim >= 2)
+                            else lf,
+                            s_val,
+                            is_leaf=lambda x: x is None,
+                        )
+            return s_val
+
+        def _unpack_raw_slots(seq: Sequence[Any]) -> tuple[Any, ...]:
+            exp_s: list[Any] = []
+            cursor = 0
+            for slot_cnt, is_multi, s_item in zip(
+                self._aligned_raw_slot_counts, self._aligned_raw_is_multi, seq
+            ):
+                if slot_cnt == 0:
+                    if s_item is not None and not (
+                        isinstance(s_item, (tuple, list)) and len(s_item) == 0
+                    ):
+                        raise ValueError(
+                            f"Expected None or empty tuple for 0-batch contribution slot, "
+                            f"got {type(s_item).__name__}."
+                        )
+                    continue
+                if is_multi:
+                    if s_item is None:
+                        for k in range(slot_cnt):
+                            c_ad = self._adapted_contributions[cursor + k]
+                            exp_s.append(_adapt_slot_state_for_contrib(c_ad, None))
+                    elif isinstance(s_item, (tuple, list)):
+                        if len(s_item) > slot_cnt or any(
+                            getattr(self._adapted_contributions[cursor + k], "_n_elements", 1)
+                            > 0
+                            for k in range(len(s_item), slot_cnt)
+                        ):
+                            raise ValueError(
+                                f"Expected <= {slot_cnt}-tuple state covering local cut batches, "
+                                f"got length {len(s_item)}."
+                            )
+                        for k in range(slot_cnt):
+                            c_ad = self._adapted_contributions[cursor + k]
+                            s_k = s_item[k] if k < len(s_item) else None
+                            exp_s.append(_adapt_slot_state_for_contrib(c_ad, s_k))
+                    else:
+                        raise ValueError(
+                            f"Expected None or tuple state for multi-batch contribution, "
+                            f"got {type(s_item).__name__}."
+                        )
+                else:
+                    c_ad = self._adapted_contributions[cursor]
+                    exp_s.append(_adapt_slot_state_for_contrib(c_ad, s_item))
+                cursor += slot_cnt
+            return tuple(exp_s)
+
+        if n_raw > 0 and len(contrib_states) == n_raw and len(contrib_states) != n_c:
+            return _unpack_raw_slots(contrib_states)
+
+        if n_raw > 0 and len(contrib_states) == n_raw == n_c:
+            if self._aligned_raw_slot_counts != (1,) * n_c:
+                if glob_raw_non1:
+                    return _unpack_raw_slots(contrib_states)
+                return super()._resolve_contrib_states(
+                    [
+                        _adapt_slot_state_for_contrib(c_ad, s_i)
+                        for c_ad, s_i in zip(self._adapted_contributions, contrib_states)
+                    ]
+                )
+
+            resolved_flat: list[Any] = []
+            for r_idx, (c_ad, s_item) in enumerate(
+                zip(self._adapted_contributions, contrib_states)
+            ):
+                if glob_wrap_flags[r_idx]:
+                    if s_item is None:
+                        resolved_flat.append(_adapt_slot_state_for_contrib(c_ad, None))
+                    elif isinstance(s_item, (tuple, list)) and len(s_item) == 0:
+                        if getattr(c_ad, "_n_elements", 0) > 0:
+                            raise ValueError(
+                                "Cannot pass empty tuple () state on rank with active cohesive elements."
+                            )
+                        resolved_flat.append(_adapt_slot_state_for_contrib(c_ad, None))
+                    elif isinstance(s_item, (tuple, list)) and len(s_item) == 1:
+                        resolved_flat.append(
+                            _adapt_slot_state_for_contrib(c_ad, s_item[0])
+                        )
+                    else:
+                        raise ValueError(
+                            f"Expected None or 1-tuple state for wrapped contribution slot {r_idx}, "
+                            f"got {type(s_item).__name__}."
+                        )
+                else:
+                    resolved_flat.append(_adapt_slot_state_for_contrib(c_ad, s_item))
+            return super()._resolve_contrib_states(resolved_flat)
+
+        if len(contrib_states) < n_c and all(
+            getattr(self._adapted_contributions[k], "_n_elements", 1) == 0
+            for k in range(len(contrib_states), n_c)
+        ):
+            padded = list(contrib_states) + [
+                self._adapted_contributions[k].init_state()
+                for k in range(len(contrib_states), n_c)
+            ]
+            return super()._resolve_contrib_states(
+                [
+                    _adapt_slot_state_for_contrib(c_ad, s_i)
+                    for c_ad, s_i in zip(self._adapted_contributions, padded)
+                ]
+            )
+
+        if len(contrib_states) == n_c:
+            return super()._resolve_contrib_states(
+                [
+                    _adapt_slot_state_for_contrib(c_ad, s_i)
+                    for c_ad, s_i in zip(self._adapted_contributions, contrib_states)
+                ]
+            )
+
+        return super()._resolve_contrib_states(contrib_states)
 
 
 def _derive_adapted_cell_owners(
@@ -2316,6 +3117,9 @@ class DistributedAdaptiveProblem:
         self.problem: DistributedProblem = self._build_problem(
             self._global_mesh, old_space=None, delta=None, repartition=True
         )
+        self._state: Any = self.problem.init_state()
+        self._contrib_states: tuple[Any, ...] = self.problem.init_contrib_states()
+        self._last_params: Any = None
 
     def _build_problem(
         self,
@@ -2373,10 +3177,53 @@ class DistributedAdaptiveProblem:
     def comm(self) -> Communicator:
         return self._comm
 
+    @property
+    def physics(self) -> PhysicsModel:
+        return self._physics
+
+    @property
+    def state(self) -> Any:
+        return self._state
+
+    @property
+    def contrib_states(self) -> tuple[Any, ...]:
+        return self._contrib_states
+
+    def reset_state(
+        self,
+        state: Any = None,
+        contrib_states: Sequence[Any] | None = None,
+    ) -> None:
+        """Reset or override tracked internal constitutive and contribution history states."""
+        self._state = self.problem.init_state() if state is None else state
+        self._contrib_states = (
+            self.problem.init_contrib_states()
+            if contrib_states is None
+            else self.problem._resolve_contrib_states(contrib_states)
+        )
+
     def solve(
-        self, solver: DistributedSolverConfig | None = None, params: Any = None, **kwargs: Any
+        self,
+        solver: DistributedSolverConfig | None = None,
+        params: Any = None,
+        *,
+        state: Any = None,
+        contrib_states: Sequence[Any] | None = None,
+        **kwargs: Any,
     ) -> DistributedSolution:
-        return self.problem.solve(solver=solver, params=params, **kwargs)
+        st_eff = self._state if state is None else state
+        cst_eff = self._contrib_states if contrib_states is None else contrib_states
+        sol = self.problem.solve(
+            solver=solver,
+            params=params,
+            state=st_eff,
+            contrib_states=cst_eff,
+            **kwargs,
+        )
+        self._state = sol.state
+        self._contrib_states = sol.contrib_states
+        self._last_params = params
+        return sol
 
     def adapt(
         self,
@@ -2388,14 +3235,21 @@ class DistributedAdaptiveProblem:
         coarsen_mask: np.ndarray | Sequence[bool] | None = None,
         solution: DistributedSolution | jax.Array | None = None,
         repartition: bool = False,
+        rebalance: bool | None = None,
         balance: bool = True,
         max_level: int | None = None,
         min_degree: int = 1,
         max_degree: int = 8,
         coarsen_mode: CoarsenMode = "all_siblings",
     ) -> tuple[AdaptationResult, jax.Array | None]:
+        repart_eff = bool(repartition) if rebalance is None else bool(rebalance)
         old_mesh = self._global_mesh
         old_space = self.problem.space
+        src_state = (
+            solution.state
+            if (isinstance(solution, DistributedSolution) and solution.state is not None)
+            else self._state
+        )
         ref_eff = refine_cells if refine_mask is None else refine_mask
         coar_eff = coarsen_cells if coarsen_mask is None else coarsen_mask
         delta = self.hierarchy.adapt(
@@ -2413,8 +3267,27 @@ class DistributedAdaptiveProblem:
         self._neumann_bcs = _remap_neumann_bcs_for_mesh(self._neumann_bcs, old_mesh, new_mesh)
         self._global_mesh = new_mesh
         self.problem = self._build_problem(
-            new_mesh, old_mesh=old_mesh, old_space=old_space, delta=delta, repartition=repartition
+            new_mesh,
+            old_mesh=old_mesh,
+            old_space=old_space,
+            delta=delta,
+            repartition=repart_eff,
         )
+        if self._physics.is_stateful and any(
+            bool(f) for f in _allgather_pyobj(self._comm, src_state is not None)
+        ):
+            self._state = transfer_distributed_state(
+                src_state,
+                old_space,
+                self.problem.space,
+                self._physics,
+                delta,
+                params=self._last_params,
+            )
+        else:
+            self._state = self.problem.init_state()
+        self._contrib_states = self.problem.init_contrib_states()
+
         u_tr = (
             None
             if solution is None
@@ -2752,11 +3625,17 @@ def _split_xfem_interface_contributions(
     if_out: list[Any] = []
     sb_jump_groups: dict[tuple[Any, ...], set[int]] = {}
     sb_nit_groups: dict[tuple[Any, ...], set[int]] = {}
+    seen_rebind_parents: set[int] = set()
 
     for c in contributions:
         if c is None:
             continue
-        if callable(c) and not isinstance(c, ElementContribution):
+        if hasattr(c, "rebind_xfem_space"):
+            parent_c = getattr(c, "_parent_xfem_cohesive", c)
+            if id(parent_c) not in seen_rebind_parents:
+                seen_rebind_parents.add(id(parent_c))
+                if_out.append(parent_c)
+        elif callable(c) and not isinstance(c, ElementContribution):
             if_out.append(c)
         elif isinstance(c, (InterfaceJumpContribution, NitscheInterfaceContribution)):
             if_out.append(c)
@@ -2816,6 +3695,7 @@ def _resolve_dist_interface_contribs(
     ls = dspace.local_space
     adapted_phys = adapt_physics_for_subdomain(physics, dspace)
     resolved: list[ElementContribution] = []
+    seen_rebind_parents: set[int] = set()
     any_local = False
     for item in raw_contribs:
         if callable(item) and not isinstance(item, ElementContribution):
@@ -2825,6 +3705,17 @@ def _resolve_dist_interface_contribs(
                 if p.kind in (inspect.Parameter.POSITIONAL_ONLY, inspect.Parameter.POSITIONAL_OR_KEYWORD)
             )
             obj = item(ls, adapted_phys) if n_pos >= 2 else item(ls)
+            any_local = True
+        elif hasattr(item, "rebind_xfem_space"):
+            parent_item = getattr(item, "_parent_xfem_cohesive", item)
+            if id(parent_item) in seen_rebind_parents:
+                continue
+            seen_rebind_parents.add(id(parent_item))
+            obj = (
+                parent_item
+                if getattr(parent_item, "space", None) is ls
+                else parent_item.rebind_xfem_space(ls)
+            )
             any_local = True
         elif isinstance(item, InterfaceJumpContribution):
             if item.space is not ls or item.physics is not adapted_phys:
@@ -2882,6 +3773,87 @@ def _resolve_dist_interface_contribs(
     return tuple(resolved), (False if any_local else None)
 
 
+def _prepare_dist_bulk_state_for_physics_transition(
+    old_state: Any,
+    old_params: Any,
+    old_space: DistributedFunctionSpace,
+    old_physics: PhysicsModel,
+    new_physics: PhysicsModel,
+) -> tuple[Any, Any, bool]:
+    """Return ``(effective_old_state, effective_params, can_project)`` across ``old_physics -> new_physics``."""
+    old_is_bm = hasattr(old_physics, "physics_neg") and hasattr(old_physics, "physics_pos")
+    new_is_bm = hasattr(new_physics, "physics_neg") and hasattr(new_physics, "physics_pos")
+    any_st = (
+        any(bool(f) for f in _allgather_pyobj(old_space.comm, old_state is not None))
+        if int(old_space.comm.size) > 1
+        else bool(old_state is not None)
+    )
+
+    if old_physics is new_physics or (
+        type(old_physics) is type(new_physics)
+        and not isinstance(old_physics, RegionPhysics)
+        and (
+            not old_is_bm
+            or (
+                type(old_physics.physics_neg) is type(new_physics.physics_neg)  # type: ignore[attr-defined]
+                and type(old_physics.physics_pos) is type(new_physics.physics_pos)  # type: ignore[attr-defined]
+            )
+        )
+    ):
+        can_proj = bool(any_st and new_physics.is_stateful and old_physics.is_stateful)
+        return (old_state if can_proj else None), old_params, can_proj
+
+    if isinstance(old_physics, RegionPhysics) and isinstance(new_physics, RegionPhysics):
+        if set(old_physics.region_keys) != set(new_physics.region_keys):
+            return None, None, False
+        for k in new_physics.region_keys:
+            if type(old_physics.regions[k]) is not type(new_physics.regions[k]):
+                return None, None, False
+        can_proj = bool(any_st and new_physics.is_stateful and old_physics.is_stateful)
+        return (old_state if can_proj else None), old_params, can_proj
+
+    if new_is_bm and not old_is_bm:
+        match_neg = new_physics.physics_neg is old_physics  # type: ignore[attr-defined]
+        match_pos = new_physics.physics_pos is old_physics  # type: ignore[attr-defined]
+        if match_neg or match_pos:
+            eff_params = (
+                None
+                if old_params is None
+                else {
+                    "neg": (
+                        old_params
+                        if match_neg
+                        else new_physics.physics_neg.default_params()  # type: ignore[attr-defined]
+                    ),
+                    "pos": (
+                        old_params
+                        if match_pos
+                        else new_physics.physics_pos.default_params()  # type: ignore[attr-defined]
+                    ),
+                }
+            )
+            can_proj = bool(any_st and new_physics.is_stateful and old_physics.is_stateful)
+            if not can_proj:
+                return None, eff_params, False
+            if old_state is None:
+                return None, eff_params, True
+            if old_space.local_space.is_mixed:
+                wrapped: Any = tuple(
+                    {
+                        "neg": (sb if match_neg else None),
+                        "pos": (sb if match_pos else None),
+                    }
+                    for sb in old_state
+                )
+            else:
+                wrapped = {
+                    "neg": (old_state if match_neg else None),
+                    "pos": (old_state if match_pos else None),
+                }
+            return wrapped, eff_params, True
+    return None, None, False
+
+
 def _transfer_dist_warm_u_for_xfem(
     old_space: DistributedFunctionSpace,
     new_space: DistributedFunctionSpace,
@@ -2895,6 +3867,41 @@ def _transfer_dist_warm_u_for_xfem(
     _, _, gdof_map = _compute_kept_global_dofs(
         old_space, gmesh, new_space, gmesh, c_id, c_id
     )
+    if (
+        old_space.is_xfem
+        and new_space.is_xfem
+        and old_gmesh_matches_for_xfem(old_space, new_space)
+    ):
+        u_comp = new_space.n_components
+        old_enrs = old_space.local_space.enrichments  # type: ignore[attr-defined]
+        new_enrs = new_space.local_space.enrichments  # type: ignore[attr-defined]
+        old_by_slot: dict[tuple[int, type, int, int, int], int] = {
+            (
+                int(r.enrichment_index),
+                type(old_enrs[r.enrichment_index]),
+                int(r.mode_index),
+                int(r.node_id),
+                int(r.element_id),
+            ): int(r.dof_offset)
+            for r in old_space.global_enrichment_records
+            if int(r.enrichment_index) < len(old_enrs)
+        }
+        for r_new in new_space.global_enrichment_records:
+            if int(r_new.enrichment_index) >= len(new_enrs):
+                continue
+            key_s = (
+                int(r_new.enrichment_index),
+                type(new_enrs[r_new.enrichment_index]),
+                int(r_new.mode_index),
+                int(r_new.node_id),
+                int(r_new.element_id),
+            )
+            old_off = old_by_slot.get(key_s)
+            if old_off is not None:
+                for comp in range(u_comp):
+                    if int(old_off + comp) not in gdof_map:
+                        gdof_map[int(old_off + comp)] = int(r_new.dof_offset + comp)
+
     my_pkt = (
         old_space.dof_partition.owned_global_ids.astype(np.int32),
         np.asarray(u_old_owned, dtype=np.float64),
@@ -2922,6 +3929,16 @@ def _transfer_dist_warm_u_for_xfem(
         prob.compiled_dirichlet.owned_constrained_mask,
         prob.compiled_dirichlet.owned_full_values,
         u_own_raw,
+    )
+
+
+def old_gmesh_matches_for_xfem(
+    old_space: DistributedFunctionSpace,
+    new_space: DistributedFunctionSpace,
+) -> bool:
+    return (
+        old_space.subdomain.n_global_vertices == new_space.subdomain.n_global_vertices
+        and old_space.subdomain.n_global_cells == new_space.subdomain.n_global_cells
     )
 
 
@@ -2964,6 +3981,8 @@ class DistributedIncrementalProblem:
         base_c, raw_if_c = _split_xfem_interface_contributions(contributions)
         self._base_contributions: tuple[ElementContribution, ...] = base_c
         self._raw_interface_contributions: tuple[Any, ...] = raw_if_c
+        self._resolved_if_contributions: tuple[ElementContribution, ...] = ()
+        self._aligned_slot_counts: tuple[int, ...] = ()
         self._bcs_are_global: bool = bool(bcs_are_global)
         self._constraints_are_global: bool | None = constraints_are_global
         self._contributions_are_global: bool | None = contributions_are_global
@@ -3002,6 +4021,9 @@ class DistributedIncrementalProblem:
         self._elements_are_global: bool = True
 
         self._problem: DistributedProblem = self._build_distributed_problem()
+        self._state: Any = self._problem.init_state()
+        self._contrib_states: tuple[Any, ...] = self._problem.init_contrib_states()
+        self._last_params: Any = None
         self._anchor: _DistLinearCacheAnchor | None = None
         n_gc = int(space.subdomain.n_global_cells)
         self._kept_old_gcells: np.ndarray = np.arange(n_gc, dtype=np.int32)
@@ -3112,14 +4134,34 @@ class DistributedIncrementalProblem:
             if_contribs, is_glob_if = _resolve_dist_interface_contribs(
                 self._raw_interface_contributions, self._space, self.physics
             )
+            self._resolved_if_contributions = if_contribs
             all_contribs = (*self._base_contributions, *if_contribs)
             c_glob: bool | None = (
                 None if is_glob_if is False else self._contributions_are_global
             )
         else:
+            self._resolved_if_contributions = ()
             all_contribs = self._base_contributions
             c_glob = self._contributions_are_global
-        return DistributedProblem(
+
+        raw_list = [c for c in all_contribs if c is not None]
+        all_raw_cnt = _allgather_pyobj(self._comm, len(raw_list))
+        max_raw = max(all_raw_cnt) if all_raw_cnt else 0
+        loc_lens = [
+            (
+                len(raw_list[r].to_batch_contributions())  # type: ignore[attr-defined]
+                if (r < len(raw_list) and hasattr(raw_list[r], "to_batch_contributions"))
+                else (1 if r < len(raw_list) else 0)
+            )
+            for r in range(max_raw)
+        ]
+        all_slot_lens = _allgather_pyobj(self._comm, loc_lens)
+        self._aligned_slot_counts = tuple(
+            max(sl[r] for sl in all_slot_lens) if all_slot_lens else 0
+            for r in range(max_raw)
+        )
+        prob_cls = DistributedXFEMProblem if self._space.is_xfem else DistributedProblem
+        return prob_cls(
             self._space,
             self.physics,
             dirichlet_bcs=self.dirichlet_bcs,
@@ -3133,6 +4175,82 @@ class DistributedIncrementalProblem:
             contributions_are_global=c_glob,
         )
 
+    def _project_dist_contrib_states(
+        self,
+        old_space: DistributedFunctionSpace,
+        old_if_contribs: tuple[ElementContribution, ...],
+        old_slot_counts: tuple[int, ...],
+        old_contrib_states: tuple[Any, ...],
+        new_space: DistributedFunctionSpace,
+        new_if_contribs: tuple[ElementContribution, ...],
+        *,
+        delta: AdaptationResult | None = None,
+    ) -> tuple[Any, ...]:
+        new_ad = self._problem.adapted_contributions
+        if not new_ad or not self._problem._has_stateful_contributions:
+            return self._problem.init_contrib_states()
+
+        n_base = len(self._base_contributions)
+        old_slices: list[tuple[Any, ...]] = []
+        off = 0
+        for scnt in old_slot_counts:
+            old_slices.append(tuple(old_contrib_states[off : off + scnt]))
+            off += scnt
+
+        old_cohesive_pairs: list[tuple[ElementContribution, tuple[Any, ...]]] = []
+        for idx_if, oc in enumerate(old_if_contribs):
+            s_idx = n_base + idx_if
+            if hasattr(oc, "project_state_from") and s_idx < len(old_slices):
+                old_cohesive_pairs.append((oc, old_slices[s_idx]))
+
+        used_coh: set[int] = set()
+        out_states: list[Any] = []
+        cur_ad = 0
+        raw_all_new = (*self._base_contributions, *new_if_contribs)
+        for s_idx, scnt in enumerate(self._aligned_slot_counts):
+            new_rc = raw_all_new[s_idx] if s_idx < len(raw_all_new) else None
+            if s_idx < n_base and delta is None and s_idx < len(old_slices) and len(old_slices[s_idx]) == scnt:
+                out_states.extend(old_slices[s_idx])
+            elif new_rc is not None and hasattr(new_rc, "project_state_from") and old_cohesive_pairs:
+                matched_ci: int | None = None
+                for ci, (oc, _) in enumerate(old_cohesive_pairs):
+                    if ci not in used_coh and getattr(oc, "law", None) is getattr(new_rc, "law", None):
+                        matched_ci = ci
+                        break
+                if matched_ci is None:
+                    for ci in range(len(old_cohesive_pairs)):
+                        if ci not in used_coh:
+                            matched_ci = ci
+                            break
+                if matched_ci is not None:
+                    used_coh.add(matched_ci)
+                    old_rc, old_raw_st = old_cohesive_pairs[matched_ci]
+                    proj_loc = transfer_distributed_xfem_cohesive_state(
+                        old_raw_st,
+                        old_space,
+                        old_rc,
+                        new_space,
+                        new_rc,
+                        delta=delta,
+                    )
+                    for k in range(scnt):
+                        c_ad = new_ad[cur_ad + k]
+                        if not c_ad.is_stateful:
+                            out_states.append(None)
+                        elif k < len(proj_loc) and proj_loc[k] is not None:
+                            out_states.append(proj_loc[k])
+                        else:
+                            out_states.append(c_ad.init_state())
+                else:
+                    for k in range(scnt):
+                        c_ad = new_ad[cur_ad + k]
+                        out_states.append(c_ad.init_state() if c_ad.is_stateful else None)
+            else:
+                for k in range(scnt):
+                    c_ad = new_ad[cur_ad + k]
+                    out_states.append(c_ad.init_state() if c_ad.is_stateful else None)
+            cur_ad += scnt
+        return tuple(out_states)
 
     @property
     def space(self) -> DistributedFunctionSpace:
@@ -3145,6 +4263,29 @@ class DistributedIncrementalProblem:
     @property
     def problem(self) -> DistributedProblem:
         return self._problem
+
+    @property
+    def state(self) -> Any:
+        return self._state
+
+    @property
+    def contrib_states(self) -> tuple[Any, ...]:
+        return self._contrib_states
+
+    def reset_state(
+        self,
+        state: Any = None,
+        contrib_states: Sequence[Any] | None = None,
+    ) -> None:
+        """Reset or override tracked internal constitutive and contribution history states."""
+        self._state = self._problem.init_state() if state is None else state
+        self._contrib_states = (
+            self._problem.init_contrib_states()
+            if contrib_states is None
+            else self._problem._resolve_contrib_states(contrib_states)
+        )
+        self._last_params = None
+        self._warm_u = None
 
     @property
     def hierarchy(self) -> AdaptiveMesh | None:
@@ -3244,6 +4385,12 @@ class DistributedIncrementalProblem:
     ) -> DistributedIncrementalProblem:
         """Transition to or update distributed ``XFEMSpace`` recomputing only dirty/cut elements."""
         old_space = self._space
+        old_physics = self.physics
+        old_state = self._state
+        old_if_contribs = self._resolved_if_contributions
+        old_slot_counts = self._aligned_slot_counts
+        old_contrib_states = self._contrib_states
+
         enr_in = (
             (enrichments,)
             if isinstance(enrichments, XFEMEnrichment)
@@ -3302,16 +4449,44 @@ class DistributedIncrementalProblem:
         self._snap_tol = float(snap_tol)
         self._elements_are_global = bool(elements_are_global)
         if interface_contributions is not None:
-            if append and self._raw_interface_contributions and interface_contributions:
+            _, split_new_if = _split_xfem_interface_contributions(interface_contributions)
+            eff_new_if = split_new_if if split_new_if else tuple(interface_contributions)
+            if append and self._raw_interface_contributions and eff_new_if:
                 self._raw_interface_contributions = (
                     *self._raw_interface_contributions,
-                    *tuple(interface_contributions),
+                    *eff_new_if,
                 )
             else:
-                self._raw_interface_contributions = tuple(interface_contributions)
+                self._raw_interface_contributions = eff_new_if
         self._space = new_space
         self._problem = self._build_distributed_problem()
         self._pending_local_geom_evals += n_mod_loc
+
+        eff_old_st, eff_params, can_proj_st = _prepare_dist_bulk_state_for_physics_transition(
+            old_state, self._last_params, old_space, old_physics, self.physics
+        )
+        self._last_params = eff_params
+        if can_proj_st:
+            self._state = transfer_distributed_state(
+                eff_old_st,
+                old_space,
+                new_space,
+                self.physics,
+                delta=None,
+                params=self._last_params,
+            )
+        else:
+            self._state = self._problem.init_state()
+
+        self._contrib_states = self._project_dist_contrib_states(
+            old_space,
+            old_if_contribs,
+            old_slot_counts,
+            old_contrib_states,
+            new_space,
+            self._resolved_if_contributions,
+            delta=None,
+        )
 
         if self._warm_u is not None:
             self._warm_u = _transfer_dist_warm_u_for_xfem(
@@ -3388,6 +4563,7 @@ class DistributedIncrementalProblem:
         refine_mask: np.ndarray | Sequence[bool] | None = None,
         coarsen_mask: np.ndarray | Sequence[bool] | None = None,
         repartition: bool = False,
+        rebalance: bool | None = None,
         partition_method: PartitionMethod = "graph",
         balance: bool = True,
         max_level: int | None = None,
@@ -3398,10 +4574,15 @@ class DistributedIncrementalProblem:
         neumann_bcs: Sequence[NeumannBC] | None = None,
     ) -> AdaptationResult:
         """Execute distributed $h$-/$p$-/$hp$-adaptation reusing untouched elements & ranks."""
+        repart_eff = bool(repartition) if rebalance is None else bool(rebalance)
         if self._hierarchy is None:
             self._hierarchy = AdaptiveMesh(self._global_mesh)
         old_gmesh = self._global_mesh
         old_space = self._space
+        old_state = self._state
+        old_if_contribs = self._resolved_if_contributions
+        old_slot_counts = self._aligned_slot_counts
+        old_contrib_states = self._contrib_states
         ref_eff = refine_cells if refine_mask is None else refine_mask
         coar_eff = coarsen_cells if coarsen_mask is None else coarsen_mask
 
@@ -3416,7 +4597,7 @@ class DistributedIncrementalProblem:
             coarsen_mode=coarsen_mode,
         )
         self._last_adaptation = delta
-        if not delta.has_topology_or_degree_change and delta.mesh is old_gmesh:
+        if not delta.has_topology_or_degree_change and delta.mesh is old_gmesh and not repart_eff:
             n_loc_same = int(old_space.local_space.n_elements)
             n_reu_same = n_loc_same if self._last_solution is not None else 0
             self._record_stats_collective(
@@ -3454,7 +4635,7 @@ class DistributedIncrementalProblem:
             old_mesh=old_gmesh,
             old_space=old_space,
             delta=delta,
-            repartition=repartition,
+            repartition=repart_eff,
             partition_method=partition_method,
             contributions=self._base_contributions if self._contributions_are_global else (),
         )
@@ -3482,6 +4663,30 @@ class DistributedIncrementalProblem:
         self._global_mesh = new_gmesh
         self._space = new_space
         self._problem = self._build_distributed_problem()
+
+        if self.physics.is_stateful and any(
+            bool(f) for f in _allgather_pyobj(self._comm, old_state is not None)
+        ):
+            self._state = transfer_distributed_state(
+                old_state,
+                old_space,
+                new_space,
+                self.physics,
+                delta=delta,
+                params=self._last_params,
+            )
+        else:
+            self._state = self._problem.init_state()
+
+        self._contrib_states = self._project_dist_contrib_states(
+            old_space,
+            old_if_contribs,
+            old_slot_counts,
+            old_contrib_states,
+            new_space,
+            self._resolved_if_contributions,
+            delta=delta,
+        )
 
         if self._warm_u is not None:
             self._warm_u = transfer_distributed_solution(
@@ -3838,12 +5043,32 @@ class DistributedIncrementalProblem:
         self,
         params: Any = None,
         *,
+        u: jax.Array | None = None,
+        state: Any = None,
+        contrib_params: Sequence[Any] | None = None,
+        contrib_states: Sequence[Any] | None = None,
         include_overlap: bool = True,
     ) -> tuple[DistributedCSRMatrix, jax.Array]:
-        """Assemble constrained distributed linear system ``(K, rhs)`` incrementally."""
+        """Assemble constrained distributed linear or tangent system ``(K, rhs)``."""
         prob = self._problem
-        if not (prob.effective_is_linear and not prob.effective_is_stateful):
-            return prob.assemble_system(params=params, include_overlap=include_overlap)
+        if not (
+            prob.effective_is_linear
+            and not prob.effective_is_stateful
+            and u is None
+            and state is None
+            and contrib_params is None
+            and contrib_states is None
+        ):
+            st_eff = self._state if state is None else state
+            cst_eff = self._contrib_states if contrib_states is None else contrib_states
+            return prob.assemble_system(
+                params=params,
+                u=u,
+                state=st_eff,
+                contrib_params=contrib_params,
+                contrib_states=cst_eff,
+                include_overlap=include_overlap,
+            )
         K_sys, rhs_sys, n_reused, n_recomp, n_geom = self._assemble_linear_incremental_core(
             params, include_overlap=include_overlap
         )
@@ -3866,6 +5091,8 @@ class DistributedIncrementalProblem:
         params: Any = None,
         *,
         u0: jax.Array | None = None,
+        state: Any = None,
+        contrib_states: Sequence[Any] | None = None,
         **kwargs: Any,
     ) -> DistributedSolution:
         """Solve incrementally, reusing untouched element assembly & subdomain preconditioners."""
@@ -3878,9 +5105,20 @@ class DistributedIncrementalProblem:
         if (
             not (prob.effective_is_linear and not prob.effective_is_stateful)
             or cfg.operator != "csr"
+            or state is not None
+            or contrib_states is not None
             or kwargs
         ):
-            sol = prob.solve(solver=cfg, params=params, u0=u0_eff, **kwargs)
+            st_eff = self._state if state is None else state
+            cst_eff = self._contrib_states if contrib_states is None else contrib_states
+            sol = prob.solve(
+                solver=cfg,
+                params=params,
+                u0=u0_eff,
+                state=st_eff,
+                contrib_states=cst_eff,
+                **kwargs,
+            )
             n_loc = int(space.local_space.n_elements)
             n_g = self._pending_local_geom_evals
             self._pending_local_geom_evals = 0
@@ -3894,7 +5132,13 @@ class DistributedIncrementalProblem:
                     residual_evaluations=n_loc,
                 )
             )
-            self._warm_u = None
+            is_lin_stateless = bool(
+                prob.effective_is_linear and not prob.effective_is_stateful
+            )
+            self._warm_u = None if is_lin_stateless else sol.u_owned
+            self._state = sol.state
+            self._contrib_states = sol.contrib_states
+            self._last_params = params
             self._last_solution = sol
             return sol
 
@@ -3988,6 +5232,8 @@ class DistributedIncrementalProblem:
                     if mask_sys is None
                     else np.asarray(mask_sys, dtype=bool)
                 )
+            jax.block_until_ready((K_sys.diag_csr.data, rhs_sys))
+            _sync_comm_barrier(comm)
             u_sys, info = solve_distributed_linear(
                 K_sys,
                 rhs_sys,
@@ -4041,6 +5287,7 @@ class DistributedIncrementalProblem:
             )
         )
         self._warm_u = None
+        self._last_params = params
         self._last_solution = sol
         return sol
 
@@ -4053,8 +5300,934 @@ class DistributedIncrementalProblem:
             self._petsc_nonlinear_solver = None
 
 
+# ---------------------------------------------------------------------------
+# 5. DistributedEvolvingCohesiveCrackProblem (Collective SPMD Crack Growth)
+# ---------------------------------------------------------------------------
+
+
+def _transfer_distributed_crack_displacement(
+    u_old_owned: jax.Array,
+    old_space: DistributedFunctionSpace,
+    new_space: DistributedFunctionSpace,
+) -> jax.Array:
+    """Map distributed warm-start DOFs across same-mesh XFEM crack extension."""
+    ogids_old = old_space.dof_partition.owned_global_ids.astype(np.int32)
+    u_old_loc_np = np.asarray(u_old_owned, dtype=np.float64)
+    if int(new_space.comm.size) <= 1:
+        u_old_glob = np.zeros((old_space.n_dofs_global,), dtype=np.float64)
+        if ogids_old.size > 0:
+            u_old_glob[ogids_old] = u_old_loc_np
+    else:
+        u_old_glob = np.zeros((old_space.n_dofs_global,), dtype=np.float64)
+        for og_r, uv_r in _allgather_pyobj(new_space.comm, (ogids_old, u_old_loc_np)):
+            if og_r.size > 0:
+                u_old_glob[og_r] = uv_r
+    u_new_glob = np.zeros((new_space.n_dofs_global,), dtype=np.float64)
+    n_std = min(int(old_space.n_std_dofs_global), int(new_space.n_std_dofs_global))
+    u_new_glob[:n_std] = u_old_glob[:n_std]
+
+    u_comp = int(new_space.n_components)
+    old_rec_map: dict[tuple[int, int, int, int], int] = {
+        (int(r.enrichment_index), int(r.node_id), int(r.element_id), int(r.mode_index)): int(
+            r.dof_offset
+        )
+        for r in old_space.global_enrichment_records
+    }
+    for r_new in new_space.global_enrichment_records:
+        key = (
+            int(r_new.enrichment_index),
+            int(r_new.node_id),
+            int(r_new.element_id),
+            int(r_new.mode_index),
+        )
+        old_off = old_rec_map.get(key)
+        if old_off is not None:
+            u_new_glob[int(r_new.dof_offset) : int(r_new.dof_offset) + u_comp] = u_old_glob[
+                old_off : old_off + u_comp
+            ]
+
+    ogids_new = new_space.dof_partition.owned_global_ids
+    u_new_owned = u_new_glob[ogids_new] if ogids_new.size > 0 else np.empty((0,), dtype=np.float64)
+    return jnp.asarray(u_new_owned, dtype=jnp.float64)
+
+
+def _merge_cohesive_interface_samples_collective(
+    rank_samples: Sequence[Any],
+    dim: int,
+    domain_bbox: np.ndarray,
+) -> Any:
+    from ..xfem.cohesive_crack import CohesiveInterfaceSamples
+
+    nonempty = [s for s in rank_samples if s.x_q.shape[0] > 0]
+    if not nonempty:
+        return CohesiveInterfaceSamples(
+            g_cells=np.empty((0,), dtype=np.int32),
+            q_indices=np.empty((0,), dtype=np.int32),
+            x_q=np.empty((0, dim), dtype=np.float64),
+            dsW=np.empty((0,), dtype=np.float64),
+            psi_q=np.empty((0,), dtype=np.float64),
+            delta_m=np.empty((0,), dtype=np.float64),
+            damage=np.empty((0,), dtype=np.float64),
+            cell_h=np.empty((0,), dtype=np.float64),
+            domain_bbox=domain_bbox,
+        )
+    gc_all = np.concatenate([s.g_cells for s in nonempty])
+    qi_all = np.concatenate([s.q_indices for s in nonempty])
+    xq_all = np.vstack([s.x_q for s in nonempty])
+    w_all = np.concatenate([s.dsW for s in nonempty])
+    psi_all = np.concatenate([s.psi_q for s in nonempty])
+    dm_all = np.concatenate([s.delta_m for s in nonempty])
+    dmg_all = np.concatenate([s.damage for s in nonempty])
+    ch_all = np.concatenate([s.cell_h for s in nonempty])
+
+    order = np.lexsort((qi_all, gc_all))
+    return CohesiveInterfaceSamples(
+        g_cells=gc_all[order],
+        q_indices=qi_all[order],
+        x_q=xq_all[order],
+        dsW=w_all[order],
+        psi_q=psi_all[order],
+        delta_m=dm_all[order],
+        damage=dmg_all[order],
+        cell_h=ch_all[order],
+        domain_bbox=domain_bbox,
+    )
+
+
+def _merge_bulk_stress_samples_collective(
+    rank_samples: Sequence[Any],
+    dim: int,
+) -> Any:
+    from ..xfem.cohesive_crack import BulkStressSamples
+
+    nonempty = [s for s in rank_samples if s.x_q.shape[0] > 0]
+    if not nonempty:
+        return BulkStressSamples(
+            g_cells=np.empty((0,), dtype=np.int32),
+            q_indices=np.empty((0,), dtype=np.int32),
+            x_q=np.empty((0, dim), dtype=np.float64),
+            JxW=np.empty((0,), dtype=np.float64),
+            sigma=np.empty((0, dim, dim), dtype=np.float64),
+        )
+    gc_all = np.concatenate([s.g_cells for s in nonempty])
+    qi_all = np.concatenate([s.q_indices for s in nonempty])
+    order = np.lexsort((qi_all, gc_all))
+    return BulkStressSamples(
+        g_cells=gc_all[order],
+        q_indices=qi_all[order],
+        x_q=np.vstack([s.x_q for s in nonempty])[order],
+        JxW=np.concatenate([s.JxW for s in nonempty])[order],
+        sigma=np.concatenate([s.sigma for s in nonempty], axis=0)[order],
+    )
+
+
+class DistributedEvolvingCohesiveCrackProblem:
+    """SPMD distributed orchestrator for 2D & 3D evolving XFEM cracks with cohesive elements."""
+
+    def __init__(
+        self,
+        subdomain_or_decomp: (
+            SubdomainMesh | DomainDecomposition | Sequence[SubdomainMesh] | Mesh | FunctionSpace
+        ),
+        comm: Communicator,
+        physics: PhysicsModel,
+        crack: Any,
+        cohesive_law: TractionSeparationLaw,
+        propagation: Any = None,
+        *,
+        dirichlet_bcs: Sequence[DirichletBC] = (),
+        neumann_bcs: Sequence[NeumannBC] = (),
+        body_force: Any = None,
+        constraints: Sequence[MultiPointConstraint | PeriodicBC] = (),
+        n_subrefinements: int | None = 0,
+        enrichment: XFEMEnrichment | Sequence[XFEMEnrichment] | None = None,
+        extra_contributions: Sequence[ElementContribution] = (),
+        quadrature_degree: int | Mapping[Any, int] | None = None,
+        snap_tol: float = 1.0e-12,
+        enforce_hanging_constraints: bool = True,
+        bcs_are_global: bool | None = None,
+        constraints_are_global: bool | None = None,
+        contributions_are_global: bool | None = None,
+        global_mesh: Mesh | None = None,
+        partition_method: PartitionMethod = "graph",
+    ) -> None:
+        from ..xfem.cohesive_crack import (
+            CrackPropagationConfig,
+            CrackStepResult,
+            EvolvingCrack2D,
+            EvolvingCrack3D,
+            _effective_cell_spacings_for_mesh,
+        )
+
+        if not isinstance(crack, (EvolvingCrack2D, EvolvingCrack3D)):
+            raise TypeError(
+                f"Expected EvolvingCrack2D or EvolvingCrack3D, got {type(crack).__name__}."
+            )
+        prop_cfg = CrackPropagationConfig() if propagation is None else propagation
+        if not isinstance(prop_cfg, CrackPropagationConfig):
+            raise TypeError(
+                f"Expected CrackPropagationConfig, got {type(prop_cfg).__name__}."
+            )
+
+        rk = int(comm.rank)
+        g_mesh_ref: Mesh | None = global_mesh
+        inferred_global_bcs = False
+
+        if isinstance(subdomain_or_decomp, SubdomainMesh):
+            sub_raw = subdomain_or_decomp
+            inferred_global_bcs = global_mesh is not None
+        elif isinstance(subdomain_or_decomp, DomainDecomposition):
+            sub_raw = subdomain_or_decomp.subdomain(rk)
+            inferred_global_bcs = True
+        elif isinstance(subdomain_or_decomp, (Mesh, FunctionSpace)):
+            m_glob = (
+                subdomain_or_decomp.mesh
+                if isinstance(subdomain_or_decomp, FunctionSpace)
+                else subdomain_or_decomp
+            )
+            g_mesh_ref = m_glob if g_mesh_ref is None else g_mesh_ref
+            if int(comm.size) == 1:
+                dd_m = decompose_mesh(m_glob, 1, method=partition_method)
+            else:
+                dd_root = (
+                    decompose_mesh(m_glob, int(comm.size), method=partition_method)
+                    if rk == 0
+                    else None
+                )
+                dd_m = comm.bcast_pyobj(dd_root, root=0)
+            sub_raw = dd_m.subdomain(rk)
+            inferred_global_bcs = True
+        elif isinstance(subdomain_or_decomp, Sequence):
+            subs_seq = tuple(subdomain_or_decomp)
+            if len(subs_seq) != int(comm.size):
+                raise ValueError(
+                    f"Expected {comm.size} SubdomainMesh entries, got {len(subs_seq)}."
+                )
+            sub_raw = subs_seq[rk]
+            inferred_global_bcs = True
+        else:
+            raise TypeError(
+                "Expected SubdomainMesh, DomainDecomposition, sequence of SubdomainMesh, "
+                f"Mesh, or FunctionSpace, got {type(subdomain_or_decomp).__name__}."
+            )
+
+        sub = sub_raw if sub_raw._negotiated else negotiate_subdomain_mesh(sub_raw, comm)
+        if crack.dim != sub.mesh.dim or physics.dim != sub.mesh.dim or cohesive_law.dim != sub.mesh.dim:
+            raise ValueError(
+                f"Dimension mismatch: mesh.dim={sub.mesh.dim}, physics.dim={physics.dim}, "
+                f"crack.dim={crack.dim}, cohesive_law.dim={cohesive_law.dim}."
+            )
+
+        if bcs_are_global is None:
+            if inferred_global_bcs:
+                eff_bcs_glob = True
+            else:
+                loc_exceeds = any(
+                    bc.nodes.size > 0 and int(np.max(bc.nodes)) >= sub.mesh.n_vertices
+                    for bc in dirichlet_bcs
+                )
+                eff_bcs_glob = any(bool(f) for f in _allgather_pyobj(comm, loc_exceeds))
+        else:
+            eff_bcs_glob = bool(bcs_are_global)
+
+        self._subdomain: SubdomainMesh = sub
+        self._global_mesh: Mesh | None = g_mesh_ref
+        self._comm: Communicator = comm
+        self.physics: PhysicsModel = physics
+        self._initial_crack = crack
+        self._crack = crack
+        self.cohesive_law: TractionSeparationLaw = cohesive_law
+        self.propagation: CrackPropagationConfig = prop_cfg
+
+        self._dirichlet_bcs = tuple(dirichlet_bcs)
+        self._neumann_bcs = tuple(neumann_bcs)
+        self._body_force = body_force
+        self._constraints = tuple(constraints)
+        self._n_subrefinements = n_subrefinements
+        self._enrichment_template = enrichment
+        self._raw_extra_contributions = tuple(extra_contributions)
+        self._quadrature_degree = quadrature_degree
+        self._snap_tol = float(snap_tol)
+        self._enforce_hanging = bool(enforce_hanging_constraints)
+        self._bcs_are_global = eff_bcs_glob
+        self._constraints_are_global = constraints_are_global
+        self._contributions_are_global = contributions_are_global
+
+        verts_np = np.asarray(sub.mesh.vertices, dtype=np.float64)
+        loc_bmin = (
+            np.min(verts_np, axis=0)
+            if verts_np.shape[0] > 0
+            else np.full((crack.dim,), np.inf, dtype=np.float64)
+        )
+        loc_bmax = (
+            np.max(verts_np, axis=0)
+            if verts_np.shape[0] > 0
+            else np.full((crack.dim,), -np.inf, dtype=np.float64)
+        )
+        loc_h = (
+            _effective_cell_spacings_for_mesh(sub.mesh)
+            if sub.mesh.n_cells > 0
+            else np.empty((0,), dtype=np.float64)
+        )
+        init_pkts = _allgather_pyobj(
+            comm,
+            (rk, loc_bmin, loc_bmax, sub.global_cell_ids.astype(np.int32), loc_h),
+        )
+        if g_mesh_ref is not None:
+            gv = np.asarray(g_mesh_ref.vertices, dtype=np.float64)
+            self._domain_bbox: np.ndarray = np.vstack([np.min(gv, axis=0), np.max(gv, axis=0)])
+        else:
+            self._domain_bbox = np.vstack(
+                [
+                    np.min([p[1] for p in init_pkts], axis=0),
+                    np.max([p[2] for p in init_pkts], axis=0),
+                ]
+            )
+
+        cell_owner_map: dict[int, int] = {}
+        global_h_map: dict[int, float] = {}
+        for r_i, _, _, gc_r, h_r in init_pkts:
+            for gc_val, h_val in zip(gc_r.tolist(), h_r.tolist()):
+                if int(gc_val) not in cell_owner_map:
+                    cell_owner_map[int(gc_val)] = int(r_i)
+                    global_h_map[int(gc_val)] = float(h_val)
+        self._owned_gcell_set: set[int] = {
+            gc for gc, ow in cell_owner_map.items() if ow == rk
+        }
+        self._fallback_h_front: float = (
+            float(np.median([global_h_map[k] for k in sorted(global_h_map)]))
+            if global_h_map
+            else 0.1
+        )
+
+        (
+            self._space,
+            self._cohesive_contrib,
+            self._extra_contributions,
+            self._problem,
+            n_glob_if_pts,
+        ) = self._build_crack_state_objects(crack)
+        if n_glob_if_pts < 1 or int(self._space.n_enr_dofs_global) < 1:
+            raise ValueError(
+                "Initial crack does not resolve active cohesive jump DOFs on the distributed mesh "
+                f"(active_interface_points={n_glob_if_pts}, "
+                f"n_enr_dofs_global={self._space.n_enr_dofs_global}). Ensure the initial crack "
+                "cuts through at least one element interior and extends past at least one vertex behind the front."
+            )
+
+        self.bulk_state: Any = self._problem.init_state()
+        self.cohesive_state: tuple[Any, ...] = self._cohesive_contrib.init_state()
+        self._extra_contrib_states: tuple[Any, ...] = self._init_extra_contrib_states()
+        self.u_owned: jax.Array = jnp.zeros((self._space.n_owned,), dtype=jnp.float64)
+        self.step_history: list[CrackStepResult] = []
+
+    def _build_enrichments_for_crack(self, crack: Any) -> tuple[XFEMEnrichment, ...]:
+        from ..xfem.cohesive_crack import CohesiveHeavisideEnrichment
+        from ..xfem.enrichment import HeavisideEnrichment
+
+        if self._enrichment_template is None:
+            return (CohesiveHeavisideEnrichment(crack, snap_tol=self._snap_tol),)
+        items = (
+            (self._enrichment_template,)
+            if isinstance(self._enrichment_template, XFEMEnrichment)
+            else tuple(self._enrichment_template)
+        )
+        out: list[XFEMEnrichment] = []
+        for enr in items:
+            if isinstance(enr, CohesiveHeavisideEnrichment):
+                out.append(
+                    CohesiveHeavisideEnrichment(
+                        crack, support_tol=enr.support_tol, snap_tol=enr.snap_tol
+                    )
+                )
+            elif isinstance(enr, HeavisideEnrichment):
+                out.append(
+                    HeavisideEnrichment(
+                        crack, support_tol=enr.support_tol, snap_tol=enr.snap_tol
+                    )
+                )
+            else:
+                out.append(enr)
+        return tuple(out)
+
+    def _count_owned_active_if_points(self, coh: Any) -> int:
+        g_cids = self._subdomain.global_cell_ids
+        cnt = 0
+        for sc in coh.to_batch_contributions():
+            vm_np = np.asarray(sc._valid_mask, dtype=bool)
+            for e, loc_c in enumerate(sc.global_cell_indices.tolist()):
+                if int(g_cids[int(loc_c)]) in self._owned_gcell_set:
+                    cnt += int(np.count_nonzero(vm_np[e]))
+        return cnt
+
+    def _build_crack_state_objects(
+        self, crack: Any
+    ) -> tuple[
+        DistributedXFEMSpace,
+        Any,
+        tuple[ElementContribution, ...],
+        DistributedXFEMProblem,
+        int,
+    ]:
+        from ..xfem.cohesive_crack import XFEMCohesiveContribution
+        from ..xfem.interface import BimaterialPhysics
+
+        enrs = self._build_enrichments_for_crack(crack)
+        if isinstance(self.physics, BimaterialPhysics) and self.physics.level_set is self._crack:
+            self.physics = BimaterialPhysics(
+                self.physics.physics_neg, self.physics.physics_pos, crack
+            )
+
+        dspace = DistributedXFEMSpace(
+            self._subdomain,
+            self._comm,
+            n_components=self.physics.n_components,
+            enrichments=enrs,
+            level_set=crack,
+            quadrature_degree=self._quadrature_degree,
+            n_subrefinements=self._n_subrefinements,
+            snap_tol=self._snap_tol,
+            enforce_hanging_constraints=self._enforce_hanging,
+        )
+        coh = XFEMCohesiveContribution(
+            dspace.local_space,  # type: ignore[arg-type]
+            self.cohesive_law,
+            crack_level_set=crack,
+        )
+        extras = tuple(
+            c.rebind_xfem_space(dspace.local_space, crack_level_set=crack)  # type: ignore[attr-defined]
+            if hasattr(c, "rebind_xfem_space")
+            else c
+            for c in self._raw_extra_contributions
+        )
+        dprob = DistributedXFEMProblem(
+            dspace,
+            self.physics,
+            dirichlet_bcs=self._dirichlet_bcs,
+            neumann_bcs=self._neumann_bcs,
+            body_force=self._body_force,
+            constraints=self._constraints,
+            contributions=(coh, *extras),
+            enforce_hanging_constraints=self._enforce_hanging,
+            bcs_are_global=self._bcs_are_global,
+            constraints_are_global=self._constraints_are_global,
+            contributions_are_global=None,
+        )
+        loc_pts = self._count_owned_active_if_points(coh)
+        glob_pts = sum(int(p) for p in _allgather_pyobj(self._comm, loc_pts))
+        return dspace, coh, extras, dprob, glob_pts
+
+    def _coh_adapted_slot_count(self) -> int:
+        slots = self._problem._aligned_raw_slot_counts
+        return int(slots[0]) if len(slots) > 0 else 0
+
+    def _init_extra_contrib_states(self) -> tuple[Any, ...]:
+        coh_slots = self._coh_adapted_slot_count()
+        return tuple(self._problem.init_contrib_states()[coh_slots:])
+
+    def _pack_contrib_args(
+        self,
+        cohesive_params: Any,
+        coh_state_local: tuple[Any, ...],
+        extra_states: tuple[Any, ...],
+    ) -> tuple[tuple[Any, ...], tuple[Any, ...]]:
+        coh_slots = self._coh_adapted_slot_count()
+        ad_contribs = self._problem.adapted_contributions
+        cp_coh = [
+            ad_contribs[k].default_params() if cohesive_params is None else cohesive_params
+            for k in range(coh_slots)
+        ]
+        cp_ext = [
+            ad_contribs[coh_slots + j].default_params()
+            for j in range(len(extra_states))
+        ]
+
+        cst_coh: list[Any] = []
+        loc_subs = self._cohesive_contrib.to_batch_contributions()
+        for k in range(coh_slots):
+            c_ad = ad_contribs[k]
+            if not c_ad.is_stateful:
+                cst_coh.append(None)
+            elif (
+                k < len(coh_state_local)
+                and coh_state_local[k] is not None
+                and getattr(c_ad, "_n_elements", 0) > 0
+            ):
+                st_k = coh_state_local[k]
+                if k < len(loc_subs) and c_ad._n_elements < loc_subs[k]._n_elements:
+                    idx_j = c_ad._idx_jax
+                    st_k = jax.tree_util.tree_map(
+                        lambda lf: lf[idx_j]
+                        if (lf is not None and hasattr(lf, "ndim") and lf.ndim >= 2)
+                        else lf,
+                        st_k,
+                        is_leaf=lambda x: x is None,
+                    )
+                cst_coh.append(st_k)
+            else:
+                cst_coh.append(c_ad.init_state())
+
+        return (*cp_coh, *cp_ext), (*cst_coh, *extra_states)
+
+    def _evaluate_collective_metrics(
+        self,
+        u_owned: jax.Array,
+        bulk_state: Any,
+        coh_state_local: tuple[Any, ...],
+        params: Any,
+        cohesive_params: Any,
+    ) -> Any:
+        from ..xfem.cohesive_crack import (
+            EvolvingCrack2D,
+            evaluate_crack_front_metrics_from_samples,
+            extract_cohesive_interface_samples,
+            extract_tip_bulk_stress_samples,
+        )
+
+        ogids = self._space.dof_partition.owned_global_ids.astype(np.int32)
+        u_own_np = np.asarray(u_owned, dtype=np.float64)
+        if int(self._comm.size) <= 1:
+            u_glob_np = np.zeros((self._space.n_dofs_global,), dtype=np.float64)
+            if ogids.size > 0:
+                u_glob_np[ogids] = u_own_np
+        else:
+            u_glob_np = np.zeros((self._space.n_dofs_global,), dtype=np.float64)
+            for og_r, uv_r in _allgather_pyobj(self._comm, (ogids, u_own_np)):
+                if og_r.size > 0:
+                    u_glob_np[og_r] = uv_r
+        ls_gids = self._space.local_space_global_dof_ids
+        u_local = jnp.asarray(
+            u_glob_np[ls_gids] if ls_gids.size > 0 else np.empty((0,), dtype=np.float64),
+            dtype=jnp.float64,
+        )
+        ls = self._space.local_space
+        g_cids = self._subdomain.global_cell_ids
+
+        loc_if = extract_cohesive_interface_samples(
+            ls,  # type: ignore[arg-type]
+            self._cohesive_contrib.to_batch_contributions(),
+            self.cohesive_law,
+            u_local,
+            coh_state_local,
+            cohesive_params,
+            crack=self._crack,
+            local_to_global_cells=g_cids,
+            owned_global_cells=self._owned_gcell_set,
+            domain_bbox=self._domain_bbox,
+        )
+        all_if = _allgather_pyobj(self._comm, loc_if)
+        glob_if = _merge_cohesive_interface_samples_collective(
+            all_if, int(self._space.dim), self._domain_bbox
+        )
+        h_est = (
+            float(np.median(glob_if.cell_h))
+            if glob_if.cell_h.size > 0
+            else self._fallback_h_front
+        )
+
+        glob_stress = None
+        if isinstance(self._crack, EvolvingCrack2D) and self.propagation.direction_mode == "max_hoop_stress":
+            ad_phys = self._problem.adapted_physics
+            p_loc = adapt_subdomain_params(ad_phys, params, self._space)
+            st_for_stress = bulk_state
+            if (
+                isinstance(ad_phys, SubdomainRegionPhysics)
+                and not ls.is_mixed
+                and isinstance(bulk_state, Mapping)
+            ):
+                st_for_stress = {
+                    rk_k: (None if rv is None else {0: rv})
+                    for rk_k, rv in bulk_state.items()
+                }
+            loc_stress = extract_tip_bulk_stress_samples(
+                ls,  # type: ignore[arg-type]
+                ad_phys,
+                u_local,
+                st_for_stress,
+                p_loc,
+                crack=self._crack,
+                h_front=h_est,
+                local_to_global_cells=g_cids,
+                owned_global_cells=self._owned_gcell_set,
+            )
+            all_stress = _allgather_pyobj(self._comm, loc_stress)
+            glob_stress = _merge_bulk_stress_samples_collective(
+                all_stress, int(self._space.dim)
+            )
+
+        return evaluate_crack_front_metrics_from_samples(
+            self._crack,
+            self.cohesive_law,
+            glob_if,
+            self.propagation,
+            stress_samples=glob_stress,
+            cohesive_params=cohesive_params,
+            fallback_h_front=h_est,
+        )
+
+    @property
+    def subdomain(self) -> SubdomainMesh:
+        return self._subdomain
+
+    @property
+    def comm(self) -> Communicator:
+        return self._comm
+
+    @property
+    def crack(self) -> Any:
+        return self._crack
+
+    @property
+    def space(self) -> DistributedXFEMSpace:
+        return self._space
+
+    @property
+    def cohesive_contribution(self) -> Any:
+        return self._cohesive_contrib
+
+    @property
+    def problem(self) -> DistributedXFEMProblem:
+        return self._problem
+
+    @property
+    def state(self) -> Any:
+        return self.bulk_state
+
+    def reset_state(self) -> None:
+        """Reset crack geometry, distributed XFEM space, displacement, and states to initial."""
+        (
+            self._space,
+            self._cohesive_contrib,
+            self._extra_contributions,
+            self._problem,
+            _,
+        ) = self._build_crack_state_objects(self._initial_crack)
+        self._crack = self._initial_crack
+        self.bulk_state = self._problem.init_state()
+        self.cohesive_state = self._cohesive_contrib.init_state()
+        self._extra_contrib_states = self._init_extra_contrib_states()
+        self.u_owned = jnp.zeros((self._space.n_owned,), dtype=jnp.float64)
+        self.step_history.clear()
+
+    @staticmethod
+    def _default_solver_config() -> DistributedSolverConfig:
+        return DistributedSolverConfig(
+            backend="jax",
+            method="gmres",
+            preconditioner="block_jacobi",
+            rtol=1.0e-10,
+            atol=1.0e-12,
+            max_iter=600,
+            gmres_restart=180,
+            line_search=True,
+            line_search_max_steps=14,
+            nonlinear_max_iter=40,
+            nonlinear_rtol=1.0e-8,
+            nonlinear_atol=1.0e-10,
+        )
+
+    def _effective_step_solver_config(
+        self, solver: DistributedSolverConfig | SolverConfig | None
+    ) -> DistributedSolverConfig:
+        if solver is None:
+            base = self._default_solver_config()
+        else:
+            base = _coerce_distributed_solver_config(solver)
+        m_low = str(base.method).strip().lower()
+        if (
+            base.backend == "jax"
+            and m_low in ("gmres", "auto")
+            and int(base.gmres_restart) == 30
+            and int(base.max_iter) > 30
+        ):
+            target_r = min(max(int(self._space.n_dofs_global) + 16, 160), int(base.max_iter), 240)
+            if target_r > int(base.gmres_restart):
+                return DistributedSolverConfig(
+                    backend=base.backend,
+                    method=base.method,
+                    preconditioner=base.preconditioner,
+                    dd_preconditioner=base.dd_preconditioner,
+                    operator=base.operator,
+                    rtol=base.rtol,
+                    atol=base.atol,
+                    max_iter=base.max_iter,
+                    gmres_restart=target_r,
+                    nonlinear_method=base.nonlinear_method,
+                    nonlinear_max_iter=base.nonlinear_max_iter,
+                    nonlinear_rtol=base.nonlinear_rtol,
+                    nonlinear_atol=base.nonlinear_atol,
+                    line_search=base.line_search,
+                    line_search_c=base.line_search_c,
+                    line_search_max_steps=base.line_search_max_steps,
+                    picard_relaxation=base.picard_relaxation,
+                    picard_backtracking=base.picard_backtracking,
+                    picard_backtracking_max_steps=base.picard_backtracking_max_steps,
+                    petsc_ksp_type=base.petsc_ksp_type,
+                    petsc_pc_type=base.petsc_pc_type,
+                    petsc_mat_type=base.petsc_mat_type,
+                    petsc_module=base.petsc_module,
+                )
+        return base
+
+    def step(
+        self,
+        load_scale: float,
+        solver: DistributedSolverConfig | SolverConfig | None = None,
+        *,
+        params: Any = None,
+        cohesive_params: Any = None,
+        dirichlet_values: Any = None,
+        neumann_values: Any = None,
+    ) -> Any:
+        """Equilibrate at ``load_scale`` across ``comm`` and advance cohesive crack in lockstep."""
+        from ..xfem.cohesive_crack import CrackStepResult, EvolvingCrack2D
+
+        cfg = self._effective_step_solver_config(solver)
+        step_start_space = self._space
+        step_start_bulk_state = self.bulk_state
+
+        cp_in, cst_in = self._pack_contrib_args(
+            cohesive_params, self.cohesive_state, self._extra_contrib_states
+        )
+        _sync_comm_barrier(self._comm)
+        sol_eq = self._problem.solve(
+            cfg,
+            params=params,
+            contrib_params=cp_in,
+            u0=self.u_owned,
+            load_scale=load_scale,
+            state=step_start_bulk_state,
+            contrib_states=cst_in,
+            dirichlet_values=dirichlet_values,
+            neumann_values=neumann_values,
+        )
+        coh_loc_k = len(self._cohesive_contrib.to_batch_contributions())
+        coh_slots = self._coh_adapted_slot_count()
+        coh_state_trial = tuple(sol_eq.contrib_states[:coh_loc_k])
+        extra_states_trial = tuple(sol_eq.contrib_states[coh_slots:])
+
+        metrics = self._evaluate_collective_metrics(
+            sol_eq.u_owned,
+            sol_eq.state,
+            coh_state_trial,
+            params,
+            cohesive_params,
+        )
+        initial_metrics = metrics
+        n_ext = 0
+
+        while metrics.should_propagate and n_ext < self.propagation.max_extensions_per_step:
+            if isinstance(self._crack, EvolvingCrack2D):
+                crack_next = self._crack.advance(
+                    float(metrics.proposed_advance),
+                    direction=metrics.propagation_direction,
+                    delta_a_start=float(getattr(metrics, "proposed_advance_start", 0.0)),
+                    direction_start=getattr(metrics, "propagation_direction_start", None),
+                )
+            else:
+                crack_next = self._crack.advance(metrics.proposed_advance)
+
+            if crack_next is self._crack:
+                break
+
+            old_space = self._space
+            old_coh = self._cohesive_contrib
+            old_extras = self._extra_contributions
+            old_prob = self._problem
+
+            new_space, new_coh, new_extras, new_prob, new_glob_pts = (
+                self._build_crack_state_objects(crack_next)
+            )
+            if new_glob_pts < 1 or int(new_space.n_enr_dofs_global) < 1:
+                break
+
+            if self.physics.is_stateful and any(
+                bool(f) for f in _allgather_pyobj(self._comm, step_start_bulk_state is not None)
+            ):
+                proj_bulk_state = transfer_distributed_state(
+                    step_start_bulk_state,
+                    step_start_space,
+                    new_space,
+                    self.physics,
+                    params=params,
+                    bound_preserving=True,
+                )
+            else:
+                proj_bulk_state = None
+
+            proj_coh_state = transfer_distributed_xfem_cohesive_state(
+                coh_state_trial,
+                old_space,
+                old_coh,
+                new_space,
+                new_coh,
+                params=cohesive_params,
+                bound_preserving=True,
+            )
+
+            # Project or preserve extra contributions across aligned slots
+            new_coh_slots = int(new_prob._aligned_raw_slot_counts[0]) if new_prob._aligned_raw_slot_counts else 0
+            new_extra_total = len(new_prob.adapted_contributions) - new_coh_slots
+            if new_extra_total == 0:
+                proj_extra_states: tuple[Any, ...] = ()
+            elif not old_extras or not extra_states_trial:
+                proj_extra_states = tuple(
+                    c_ad.init_state() if c_ad.is_stateful else None
+                    for c_ad in new_prob.adapted_contributions[new_coh_slots:]
+                )
+            else:
+                old_ext_slots = old_prob._aligned_raw_slot_counts[1:]
+                new_ext_slots = new_prob._aligned_raw_slot_counts[1:]
+                out_ext: list[Any] = []
+                o_cur = 0
+                n_cur = new_coh_slots
+                for oc, nc, o_cnt, n_cnt in zip(old_extras, new_extras, old_ext_slots, new_ext_slots):
+                    o_slice = extra_states_trial[o_cur : o_cur + o_cnt]
+                    o_cur += o_cnt
+                    if hasattr(nc, "project_state_from"):
+                        p_loc_ext = transfer_distributed_xfem_cohesive_state(
+                            o_slice, old_space, oc, new_space, nc
+                        )
+                        for k in range(n_cnt):
+                            c_ad = new_prob.adapted_contributions[n_cur + k]
+                            out_ext.append(
+                                p_loc_ext[k]
+                                if (c_ad.is_stateful and k < len(p_loc_ext) and p_loc_ext[k] is not None)
+                                else (c_ad.init_state() if c_ad.is_stateful else None)
+                            )
+                    elif oc is nc and o_cnt == n_cnt:
+                        out_ext.extend(o_slice)
+                    else:
+                        for k in range(n_cnt):
+                            c_ad = new_prob.adapted_contributions[n_cur + k]
+                            out_ext.append(c_ad.init_state() if c_ad.is_stateful else None)
+                    n_cur += n_cnt
+                proj_extra_states = tuple(out_ext)
+
+            u0_new = _transfer_distributed_crack_displacement(
+                sol_eq.u_owned, old_space, new_space
+            )
+
+            self._crack = crack_next
+            self._space = new_space
+            self._cohesive_contrib = new_coh
+            self._extra_contributions = new_extras
+            self._problem = new_prob
+            cfg = self._effective_step_solver_config(solver)
+
+            cp_ext, cst_ext = self._pack_contrib_args(
+                cohesive_params, proj_coh_state, proj_extra_states
+            )
+            _sync_comm_barrier(self._comm)
+            sol_eq = self._problem.solve(
+                cfg,
+                params=params,
+                contrib_params=cp_ext,
+                u0=u0_new,
+                load_scale=load_scale,
+                state=proj_bulk_state,
+                contrib_states=cst_ext,
+                dirichlet_values=dirichlet_values,
+                neumann_values=neumann_values,
+            )
+            conv_all = all(
+                bool(f)
+                for f in _allgather_pyobj(self._comm, bool(sol_eq.solver_info.converged))
+            )
+            if not conv_all:
+                fallback_cfg = DistributedSolverConfig(
+                    backend=cfg.backend,
+                    method=cfg.method,
+                    preconditioner=cfg.preconditioner,
+                    dd_preconditioner=cfg.dd_preconditioner,
+                    operator=cfg.operator,
+                    rtol=cfg.rtol,
+                    atol=cfg.atol,
+                    max_iter=cfg.max_iter,
+                    gmres_restart=cfg.gmres_restart,
+                    nonlinear_method=cfg.nonlinear_method,
+                    nonlinear_max_iter=max(int(cfg.nonlinear_max_iter), 60),
+                    nonlinear_rtol=cfg.nonlinear_rtol,
+                    nonlinear_atol=cfg.nonlinear_atol,
+                    line_search=True,
+                    line_search_c=cfg.line_search_c,
+                    line_search_max_steps=max(int(cfg.line_search_max_steps), 20),
+                    petsc_ksp_type=cfg.petsc_ksp_type,
+                    petsc_pc_type=cfg.petsc_pc_type,
+                    petsc_mat_type=cfg.petsc_mat_type,
+                    petsc_module=cfg.petsc_module,
+                )
+                ogids = self._space.dof_partition.owned_global_ids
+                is_enr_owned = jnp.asarray(
+                    ogids >= int(self._space.n_std_dofs_global), dtype=jnp.bool_
+                )
+                u0_std_only = jnp.where(is_enr_owned, 0.0, u0_new)
+                sol_retry = self._problem.solve(
+                    fallback_cfg,
+                    params=params,
+                    contrib_params=cp_ext,
+                    u0=u0_std_only,
+                    load_scale=load_scale,
+                    state=proj_bulk_state,
+                    contrib_states=cst_ext,
+                    dirichlet_values=dirichlet_values,
+                    neumann_values=neumann_values,
+                )
+                retry_ok = all(
+                    bool(f)
+                    for f in _allgather_pyobj(
+                        self._comm,
+                        bool(sol_retry.solver_info.converged)
+                        or float(sol_retry.residual_norm) < float(sol_eq.residual_norm),
+                    )
+                )
+                if retry_ok:
+                    sol_eq = sol_retry
+
+            coh_loc_k_new = len(self._cohesive_contrib.to_batch_contributions())
+            coh_slots_new = self._coh_adapted_slot_count()
+            coh_state_trial = tuple(sol_eq.contrib_states[:coh_loc_k_new])
+            extra_states_trial = tuple(sol_eq.contrib_states[coh_slots_new:])
+            n_ext += 1
+
+            metrics = self._evaluate_collective_metrics(
+                sol_eq.u_owned,
+                sol_eq.state,
+                coh_state_trial,
+                params,
+                cohesive_params,
+            )
+
+        self.bulk_state = sol_eq.state
+        self.cohesive_state = coh_state_trial
+        self._extra_contrib_states = extra_states_trial
+        self.u_owned = sol_eq.u_owned
+
+        result = CrackStepResult(
+            load_scale=float(load_scale),
+            solution=sol_eq,  # type: ignore[arg-type]
+            crack=self._crack,
+            metrics=metrics,
+            n_extensions=n_ext,
+            crack_extended=(n_ext > 0),
+            initial_metrics=initial_metrics,
+        )
+        self.step_history.append(result)
+        return result
+
+    def solve_load_steps(
+        self,
+        load_scales: Sequence[float] | np.ndarray,
+        solver: DistributedSolverConfig | SolverConfig | None = None,
+        **kwargs: Any,
+    ) -> list[Any]:
+        """Execute a sequence of load steps across ``comm``, advancing the cohesive crack when triggered."""
+        return [self.step(float(s), solver=solver, **kwargs) for s in load_scales]
+
+
 __all__ = [
     "DistributedAdaptiveProblem",
+    "DistributedEvolvingCohesiveCrackProblem",
     "DistributedIncrementalProblem",
     "DistributedXFEMProblem",
     "DistributedXFEMSpace",
@@ -4064,4 +6237,6 @@ __all__ = [
     "mark_elements_distributed",
     "mark_hp_elements_distributed",
     "transfer_distributed_solution",
+    "transfer_distributed_state",
+    "transfer_distributed_xfem_cohesive_state",
 ]

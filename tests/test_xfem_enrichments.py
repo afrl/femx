@@ -23,7 +23,7 @@ def test_xfem_module_physics_neutrality_and_solver_delegation():
     """Verify src/femx/xfem/*.py has zero concrete physics names and zero forbidden solver calls."""
     xfem_dir = Path(xfem.__file__).resolve().parent
     py_files = sorted(xfem_dir.glob("*.py"))
-    assert len(py_files) == 6
+    assert len(py_files) == 7
 
     forbidden_physics = {
         "LinearElasticity",

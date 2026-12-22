@@ -2,9 +2,19 @@
 
 `femx` is a GPU-accelerated, differentiable, multi-physics Finite Element Analysis (FEA) library written from first principles in Python and JAX (`float64` precision by default), powered by [`jetsci`](https://github.com/AFRL-RY/jetsci) for all linear/nonlinear solvers and preconditioners.
 
+> **Feature Guide & Compatibility Matrix:** See **[`docs/FEATURES_AND_LIMITATIONS.md`](docs/FEATURES_AND_LIMITATIONS.md)** for a dual-lens mathematical and engineering guide covering all Phase 1 & Phase 2 capabilities, constitutive/cohesive mesh-sizing rules, discrete XFEM vs. continuum damage-plasticity selection for composites, 2D plane-state compatibility, and explicit feature-combination limitations.
+
 ## Highlights
 
-- **Zero External FEA Frameworks & Bulk Mixed-Element Grids**: Reference elements (P1/P2/Q1/Q2 in 1D, 2D, and 3D), positive-weight Gauss/Duffy-Jacobi quadrature, single-shape and bulk mixed-element `Mesh`es (`CellBlock`, `FacetBlock`, `rectangle_mixed_tri_quad`, `box_mixed_tet_hex`, lossless multi-block VTU/Gmsh I/O), same-shape `ElementBatch` compilation (`FunctionSpace.batches`), and sparse CSR assembly patterns are implemented from first principles using `jax`, `jetsci`, `numpy`, and `scipy` (with optional `meshio` for VTU I/O).
+- **Zero External FEA Frameworks, Arbitrary-$p$ Spaces, & Bulk Mixed-Element Grids**: Reference elements (arbitrary polynomial degree $p \ge 1$ in 1D, 2D, and 3D), positive-weight Gauss/Duffy-Jacobi quadrature, single-shape and bulk mixed-element `Mesh`es (`CellBlock`, `FacetBlock`, `rectangle_mixed_tri_quad`, `box_mixed_tet_hex`, `Mesh.with_cell_degrees`, lossless multi-block VTU/Gmsh I/O), same-shape `ElementBatch` compilation (`FunctionSpace.batches`), and sparse CSR assembly patterns are implemented from first principles using `jax`, `jetsci`, `numpy`, and `scipy` (with optional `meshio` for VTU I/O).
+- **Non-Conforming $hp$-Adaptivity, Error Estimators, & Bound-Preserving State Projection (`femx.amr`)**:
+  - Automatic arbitrary-degree hanging-node/edge/face continuity constraints (`build_hp_constraints`, Minimum-Degree Rule + hierarchical bubble restriction) across 2D, 3D, and hybrid `TRI+QUAD` / `TET+HEX` meshes.
+  - Forest-of-trees `AdaptiveMesh` supporting 2:1-balanced $h$-refinement, $p$-enrichment/$p$-coarsening, and sibling $h$-coarsening paired with physics-agnostic `kelly_error_estimator`, `zz_error_estimator`, Legendre/PKD `estimate_hp_smoothness`, and Dörfler/fixed-fraction/threshold marking (`mark_elements`, `mark_hp_elements`).
+  - Bound- and invariant-preserving quadrature state projections (`transfer_state`, `transfer_xfem_state`, `transfer_distributed_state`, `PhysicsModel.sanitize_projected_state`) transferring history-dependent plasticity and continuum damage states across $h$-, $p$-, $hp$-coarsening, and XFEM cut updates without overshoots ($d \in [0, d_{\max}]$, $\bar{\varepsilon}^p \ge 0$) in both single-process and `femx.distributed` execution.
+- **Unfitted XFEM Interfaces, Evolving Cohesive Cracks, & Changing-DoF Reuse (`femx.xfem`, `IncrementalProblem`)**:
+  - Shifted Partition-of-Unity `XFEMSpace` & `XFEMProblem` (`HeavisideEnrichment`, `CohesiveHeavisideEnrichment`, `RidgeEnrichment`, 4-mode Westergaard `CrackTipBranchEnrichment`, `CustomEnrichment`) with two-stage `support_tol` sliver/Gram-Schur conditioning guards, recursive subcell simplex quadrature (`build_cut_quadrature`), `BimaterialPhysics`, and Annavarapu–Hansbo weighted `InterfaceJumpContribution` & `NitscheInterfaceContribution`.
+  - 2D and 3D evolving cohesive XFEM cracks (`EvolvingCrack2D`, `EvolvingCrack3D`, stateful `XFEMCohesiveContribution`, `transfer_xfem_cohesive_state`, `CrackPropagationConfig`, `EvolvingCohesiveCrackProblem`, `DistributedEvolvingCohesiveCrackProblem`) holding the crack stationary below $\delta_{\text{crit}}$ and extending + re-equilibrating the cohesive surface across elements (coplanar or `"max_hoop_stress"` kinking in 2D; bowed/polygonal fronts in 3D) when crack-front opening reaches $\delta_{\text{crit}}$.
+  - Changing-DoF `IncrementalProblem` and `DistributedIncrementalProblem` reusing unchanged element geometries, stiffnesses, `IncrementalCSRPlan` scatter maps, Jacobi/Block-Jacobi preconditioner blocks (`ReuseStats`), and projected history states across localized AMR and XFEM updates.
 - **End-to-End Top-Level `jax.jit`, GPU (CUDA) Assembly, & `jetsci`-Backed Solvers**:
   - Directly `@jax.jit`-traceable `Problem.solve(...)` and `jax.lax.scan`-compiled `Problem.solve_load_steps(...)` returning JAX PyTree `Solution` / `LoadStepSolutions`, with zero-retrace dynamic `vertices`, `dirichlet_values`, and `neumann_values` inputs and pure-JAX sparse `ConstraintReductionPlan` (`PeriodicBC`, `MultiPointConstraint`).
   - Precomputed `int32` CSR sparsity pattern & single-kernel GPU scatter-add assembly (`femx.fem.sparse`), producing `jetsci.jax_linear.CSRMatrix` operators across single-shape, mixed-grid, and `ElementContribution`-coupled problems.
@@ -22,19 +32,22 @@
   - Embedded 1D/2D/3D nonlinear structural trusses (`TrussPhysics`, `TrussStrainMeasure`) and 3D linear, Bhamidipati frozen-frame, and variational geodesic corotational structural beams (`Beam3DPhysics`, `BeamSection`, `BeamDof`, `BeamFormulation`) in `femx.physics` (with textile/tow mechanics and filament contact layered in the companion [`texmechx`](https://github.com/afrl/texmechx) package).
 - **Distributed GPU Domain Decomposition (`femx.distributed`)**:
   - Supports both **startup full-mesh decomposition** (`decompose_mesh`, `DistributedProblem.from_problem`) via first-principles multi-block graph/inertial/RCB/greedy partitioning and **pre-decomposed subdomain ingestion** (`SubdomainMesh.from_predecomposed`, `negotiate_subdomain_mesh`, `DistributedProblem.from_subdomain`) with inter-rank cut cancellation (`exterior_boundary_facet_blocks`) and cross-rank periodic matching (`match_periodic_boundaries_distributed`) across all 1D/2D/3D/mixed/manifold/Petrov–Galerkin meshes and physics models.
+  - Full SPMD parity for $hp$-AMR, state projection, unfitted XFEM, changing-DoF reuse, and evolving cohesive XFEM cracks (`DistributedAdaptiveProblem`, `DistributedXFEMSpace`, `DistributedXFEMProblem`, `DistributedIncrementalProblem`, `DistributedEvolvingCohesiveCrackProblem`, `transfer_distributed_state`).
   - Delegates 100% of CUDA-aware MPI communication, distributed Krylov/Newton/Picard + Additive Schwarz/RAS/Block-Jacobi solvers (`backend="jax"`), and distributed `PETSc.KSP`/`PETSc.SNES` (`backend="petsc"`) to `jetsci.distributed`, retaining single-trace top-level `@jax.jit` (`traces == 1`), `jax.lax.scan` load continuation, exact single-reduction SPMD automatic differentiation (`jax.grad`, `jax.jacfwd`), and collective post-processing / subdomain & gathered global `.vtu` export.
 
 ## Package Structure
 
 ```text
 src/femx/
-├── reference/   # CellType, ReferenceElement (deg 1 & 2), QuadratureRule, LearnedQuadrature, TrialBasis & Learned Bases
-├── mesh/        # Multi-block Mesh (CellBlock, FacetBlock), tags, refinement, elevation, generators, Gmsh/Exodus/VTU I/O
-├── fem/         # Manifold ElementGeometry, batched FunctionSpace (ElementBatch), ConstraintReductionPlan, Assembly, FieldOutput
-├── physics/     # PhysicsModel, Elasticity, Heat, TrussPhysics, Beam3DPhysics, Heterogeneous, Plasticity, & Damage
+├── reference/   # CellType, ReferenceElement (arbitrary p >= 1), QuadratureRule, LearnedQuadrature, TrialBasis & HierarchicalTestBasis
+├── mesh/        # Multi-block Mesh (CellBlock, FacetBlock), tags, refinement, degree elevation/with_cell_degrees, generators, Gmsh/Exodus/VTU I/O
+├── fem/         # Manifold ElementGeometry, batched FunctionSpace, hanging-node build_hp_constraints, ConstraintReductionPlan, IncrementalProblem
+├── amr/         # AdaptiveMesh forest, Kelly/ZZ/hp-smoothness estimators, Dörfler marking, transfer_solution, & bound-preserving transfer_state
+├── xfem/        # LevelSetGeometry, EvolvingCrack2D/3D, PU enrichments, CutElementQuadrature, XFEMSpace/Problem, & EvolvingCohesiveCrackProblem
+├── physics/     # PhysicsModel, Elasticity, Heat, TrussPhysics, Beam3DPhysics, Heterogeneous, RegionPhysics, Plasticity, & Continuum Damage
 ├── ml/          # MLConstitutiveModel, MockMLConstitutiveModel, MLSolverInitializer, MockMLSolverInitializer
 ├── cohesive/    # CohesiveInterface, insert_cohesive_interface, Standard & ML TractionSeparationLaws
-├── distributed/ # SubdomainMesh, decompose_mesh, DistributedFunctionSpace, DistributedConstraintPlan, DistributedProblem
+├── distributed/ # SubdomainMesh, DistributedFunctionSpace/XFEMSpace, DistributedProblem/Adaptive/Incremental/EvolvingCohesiveCrackProblem
 ├── problem.py   # SolverConfig, Problem, PyTree Solution & LoadStepSolutions (top-level JIT solve, scan load steps, AD via jetsci)
 └── __init__.py  # Authoritative top-level public API
 ```
@@ -178,13 +191,14 @@ def spmd_worker(comm):
     # (b) Or pre-decomposed subdomain ingestion (no global Mesh required on rank):
     sub = fx.negotiate_subdomain_mesh(dd.subdomain(comm.rank), comm)
     left_nodes = fx.exterior_boundary_vertices(sub, comm, lambda x: jnp.isclose(x[:, 0], 0.0))
+    local_bcs = [fx.DirichletBC(nodes=left_nodes, value=[0.0, 0.0])] if left_nodes.size > 0 else []
     dp_sub = fx.DistributedProblem.from_subdomain(
         sub, physics, comm=comm, n_components=2,
-        dirichlet_bcs=[fx.DirichletBC(nodes=left_nodes, value=[0.0, 0.0])],
+        dirichlet_bcs=local_bcs,
         bcs_are_global=False,
     )
 
-    cfg = fx.DistributedSolverConfig(backend="jax", method="cg", preconditioner="ras")
+    cfg = fx.DistributedSolverConfig(backend="jax", method="gmres", preconditioner="ras")
     jit_solve = jax.jit(lambda p: dp.solve(cfg, params=p))
     dsol = jit_solve(physics.default_params())  # traces == 1
 
@@ -197,9 +211,75 @@ def spmd_worker(comm):
 results = group.run_spmd(spmd_worker)
 ```
 
+### $hp$-Adaptive Mesh Refinement with Bound-Preserving Plasticity State Projection
+
+```python
+import jax.numpy as jnp
+import femx as fx
+
+mesh = fx.rectangle_quad(12, 12, bounds=((0.0, 1.0), (0.0, 1.0)), degree=1)
+hierarchy = fx.AdaptiveMesh(mesh)
+physics = fx.OrthotropicPlasticity.isotropic(
+    E=70_000.0, nu=0.33, sigma_y0=250.0, H_iso=1_500.0, dim=2, formulation="plane_strain"
+)
+
+ip = fx.IncrementalProblem(
+    mesh,
+    physics,
+    hierarchy=hierarchy,
+    dirichlet_bcs_fn=lambda m: [
+        fx.DirichletBC.from_predicate(m, lambda x: jnp.isclose(x[:, 0], 0.0), value=[0.0, 0.0]),
+        fx.DirichletBC.from_predicate(m, lambda x: jnp.isclose(x[:, 0], 1.0), value=[0.008, 0.0]),
+    ],
+)
+
+sol_0 = ip.solve(fx.SolverConfig(method="cg", preconditioner="block_jacobi", line_search=True))
+eta = fx.kelly_error_estimator(sol_0)
+alpha = fx.estimate_hp_smoothness(sol_0)
+ref_mask, coar_mask, p_changes = fx.mark_hp_elements(
+    eta, alpha, hierarchy.leaf_degrees, strategy="dorfler", refine_fraction=0.25, max_degree=3
+)
+
+# Adapts mesh with 2:1 balance + hanging-node MPCs and automatically projects ip.state
+# with Barth-Jespersen/Zhang-Shu bound limiting (epbar >= 0, tr(eps_p) == 0):
+delta = ip.adapt(refine_cells=ref_mask, coarsen_cells=coar_mask, p_changes=p_changes)
+sol_1 = ip.solve(fx.SolverConfig(method="cg", preconditioner="block_jacobi", line_search=True), load_scale=1.25)
+```
+
+### Evolving Cohesive XFEM Crack Propagation (2D & 3D)
+
+```python
+import jax.numpy as jnp
+import femx as fx
+
+mesh = fx.rectangle_quad(24, 15, bounds=((0.0, 3.0), (0.0, 2.0)), degree=1)
+physics = fx.LinearElasticity(E=3_500.0, nu=0.35, dim=2, formulation="plane_strain")
+crack = fx.EvolvingCrack2D([[0.0, 1.0], [0.65, 1.0]], is_open_start=True)
+law = fx.BilinearCohesiveLaw(K_n=1.0e5, sigma_max=45.0, tau_max=60.0, G_Ic=0.35, G_IIc=0.80, dim=2)
+
+bcs = [fx.DirichletBC.from_predicate(mesh, lambda x: jnp.isclose(x[:, 1], 0.0), value=[0.0, 0.0])]
+nbcs = [fx.NeumannBC.on_boundary(mesh, lambda x: jnp.isclose(x[:, 1], 2.0), value=[0.0, 35.0])]
+
+ecp = fx.EvolvingCohesiveCrackProblem(
+    mesh,
+    physics,
+    crack=crack,
+    cohesive_law=law,
+    propagation=fx.CrackPropagationConfig(direction_mode="coplanar", max_extensions_per_step=1),
+    dirichlet_bcs=bcs,
+    neumann_bcs=nbcs,
+)
+
+# Crack stays stationary below initiation opening and extends across elements above threshold:
+history = ecp.solve_load_steps(
+    [0.01, 0.45, 0.80, 1.15],
+    solver=fx.SolverConfig(method="gmres", preconditioner="block_jacobi", line_search=True),
+)
+```
+
 ## Examples Gallery & Single-GPU Scaling
 
-See [examples/README.md](examples/README.md) for a visual gallery of thirteen verified, self-contained multi-physics demonstrations and isolated-process single-GPU scaling benchmarks *(note: `< 1M` DOFs are small-to-moderate scale; **large** meshes refer to tens of millions of DOFs)*:
+See [examples/README.md](examples/README.md) for a visual gallery of eighteen verified, self-contained multi-physics demonstrations and isolated-process single-GPU scaling benchmarks *(note: `< 1M` DOFs are small-to-moderate scale; **large** meshes refer to tens of millions of DOFs)*:
 
 - [`01_cantilever_2d`](examples/01_cantilever_2d/README.md) — 2D Timoshenko cantilever beam (plane-stress Q2 quads, $O(h^3)$/$O(h^2)$ convergence)
 - [`02_plate_hole_orthotropic`](examples/02_plate_hole_orthotropic/README.md) — Plate with circular hole: isotropic Kirsch vs orthotropic composite Lekhnitskii stress concentration
@@ -214,6 +294,11 @@ See [examples/README.md](examples/README.md) for a visual gallery of thirteen ve
 - [`11_single_gpu_scaling`](examples/11_single_gpu_scaling/README.md) — Isolated-process moderate-scale single-GPU scaling up to $64^3$ `Hex8` (`823,875` `float64` DOFs on a 6 GiB laptop GPU) and 3D ML-initialized hyperelasticity (`151,959` DOFs)
 - [`12_ml_learned_quadrature`](examples/12_ml_learned_quadrature/README.md) — Differentiable & machine-learned quadrature (`MockLearnedQuadrature`, `ParameterizedQuadrature`, & element-adaptive `AdaptiveMLPQuadrature` with exact centroid projection)
 - [`13_mixed_grids_and_top_level_jit`](examples/13_mixed_grids_and_top_level_jit/README.md) — Bulk 2D/3D mixed-element grids (`Q2+P2` `QUAD+TRI`, `Hex8+Tet4`, lossless multi-block VTU I/O), direct `@jax.jit(Problem.solve)` with dynamic traced geometry/BCs & shape AD, `jax.lax.scan` `solve_load_steps()` with JIT AMG, & pure-JAX sparse `PeriodicBC`+MPC RVE
+- [`14_hp_amr_and_state_projection`](examples/14_hp_amr_and_state_projection/README.md) — Non-conforming $hp$-AMR with hanging-node constraints, Kelly/ZZ/$hp$-smoothness estimators, Dörfler refine/coarsen cycles, & bound-preserving `OrthotropicPlasticity` history projection (`transfer_state` & `transfer_distributed_state`)
+- [`15_xfem_interfaces_and_incremental_reuse`](examples/15_xfem_interfaces_and_incremental_reuse/README.md) — Unfitted `SphereLevelSet`/`AnalyticalLevelSet` `RidgeEnrichment` + `BimaterialPhysics`, curved `NitscheInterfaceContribution`, LEFM `CrackTipBranchEnrichment`, changing-DoF `IncrementalProblem`/`DistributedIncrementalProblem` reuse, & pre-decomposed RAS + SPMD AD parity
+- [`16_evolving_cohesive_xfem_cracks`](examples/16_evolving_cohesive_xfem_cracks/README.md) — 2D & 3D evolving cohesive XFEM cracks (`EvolvingCrack2D` coplanar & mixed-mode `"max_hoop_stress"` kinking, `EvolvingCrack3D` front extension, `EvolvingCohesiveCrackProblem`, & `DistributedEvolvingCohesiveCrackProblem` parity)
+- [`17_pmc_microscale_discrete_damage_plasticity`](examples/17_pmc_microscale_discrete_damage_plasticity/README.md) — Microscale carbon/epoxy PMC RVE discrete cohesive XFEM cracking (`EvolvingCrack2D` + `BilinearCohesiveLaw`) coupled with pressure-sensitive Raghava matrix plasticity (`TsaiWuPlasticity.polymer_raghava` + `transfer_xfem_state`)
+- [`18_pmc_microscale_continuum_vs_discrete_comparison`](examples/18_pmc_microscale_continuum_vs_discrete_comparison/README.md) — Crack-band-calibrated continuum epoxy damage-plasticity (`ChennieMatrixDamage`) on the matched PMC RVE with direct quantitative head-to-head comparison against discrete cohesive XFEM (Example 17)
 
 ## Running Tests
 
@@ -223,9 +308,10 @@ XLA_PYTHON_CLIENT_PREALLOCATE=false XLA_PYTHON_CLIENT_MEM_FRACTION=0.45 pytest t
 
 ## Architecture, Theory, & Implementation
 
+- [docs/FEATURES_AND_LIMITATIONS.md](docs/FEATURES_AND_LIMITATIONS.md) — Authoritative dual-lens feature reference, variational & fracture mechanics guide, 2D plane-state compatibility table, and explicit feature-combination compatibility matrix.
 - [docs/ARCHITECTURE_AND_ASSESSMENT.md](docs/ARCHITECTURE_AND_ASSESSMENT.md) — Comprehensive library assessment, branch audit, production API guide, and single-GPU scaling recommendations.
 - [docs/DISTRIBUTED_DOMAIN_DECOMPOSITION.md](docs/DISTRIBUTED_DOMAIN_DECOMPOSITION.md) — Distributed GPU domain decomposition architecture, subdomain/SPMD algorithms, top-level `@jax.jit` & autodiff design, and non-negotiable invariants for contributors and coding agents.
-- [docs/theory.md](docs/theory.md) — Mathematical conventions, weak-form formulations, boundary condition elimination, derived-quantity projection, and implicit differentiation details.
+- [docs/theory.md](docs/theory.md) — Mathematical conventions, weak-form formulations, $hp$ hanging-node constraints, shifted XFEM & cohesive crack mechanics, bound-preserving state projection, and implicit differentiation details.
 
 ## Public Release Information
 

@@ -1,5 +1,7 @@
 # Theory and Implementation Details
 
+> For a comprehensive dual-lens mathematical and engineering guide — including constitutive/cohesive mesh-sizing rules, discrete XFEM vs. continuum damage-plasticity selection, 2D plane-state compatibility, and the full Feature-Combination Compatibility Matrix — see **[`docs/FEATURES_AND_LIMITATIONS.md`](FEATURES_AND_LIMITATIONS.md)**.
+
 ## 1. Universal Tensor & Indexing Conventions
 
 Throughout `femx`, batched element-quadrature arrays follow consistent index ordering:
@@ -13,11 +15,11 @@ Throughout `femx`, batched element-quadrature arrays follow consistent index ord
 
 ## 2. General Multi-Physics Weak Form
 
-Every `PhysicsModel` defines a local constitutive map
+Every stateless `PhysicsModel` defines a local constitutive map
 
 $$\big(r_u(u, \nabla u, x; p),\; r_{\nabla u}(u, \nabla u, x; p)\big) = \text{residual\_integrand}(u_q, \nabla u_q, x_q, p)$$
 
-producing the element weak-form internal residual
+(and every history-dependent model with `is_stateful == True` defines $\big(r_u, r_{\nabla u}, s_{\text{new}}\big) = \text{constitutive\_update}(u_q, \nabla u_q, x_q, s_{\text{old}}, p)$), producing the element weak-form internal residual
 
 $$R_{e, a, i} = \sum_{q=0}^{Q-1} \left( \sum_{j=0}^{D-1} \frac{\partial \phi_a}{\partial x_j} (r_{\nabla u})_{e,q,i,j} + \phi_a (r_u)_{e,q,i} \right) \det(J_{e,q}) W_q.$$
 
@@ -77,3 +79,34 @@ Every derived quantity evaluates at quadrature points as a `FieldOutput` (storin
 3. **Nodal projection** (`nodal_values(method=...)`):
    - `"lumped_l2"`: row-sum lumped mass projection $\hat{q}_I = \frac{\sum_{e,q} \phi_{q,a} q_{e,q} \text{JxW}_{e,q}}{\sum_{e,q} \phi_{q,a} \text{JxW}_{e,q}}$ whenever all nodal lumped masses are strictly positive (linear elements and tensor-product Q2 quads/hexes). On quadratic simplex elements (P2 triangles and P2 tetrahedra), corner basis functions integrate to zero ($\int_{\hat{T}} \phi_a\, dA = 0$) or negative values ($\int_{\hat{K}} \phi_a\, dV = -1/120 < 0$), so row-sum mass lumping is singular/indefinite; `"lumped_l2"` automatically delegates to `"consistent_l2"` on such spaces (`not space.has_positive_lumped_mass`).
    - `"consistent_l2"`: solves the global scalar consistent mass system $M \hat{q} = b$ per tensor component in parallel via `jax.vmap` + matrix-free batched element mass matvecs + Jacobi-PCG preconditioned by the strictly positive consistent mass diagonal $M_{II} = \sum_{e,q} \phi_{q,a}^2 \text{JxW}_{e,q} > 0$ on GPU.
+
+## 7. Non-Conforming $hp$-Refinement & Hanging-Node Continuity
+
+On non-conforming $h$-refined, $p$-heterogeneous (`Mesh.with_cell_degrees`), or mixed-shape (`TRIANGLE+QUAD`, `TETRAHEDRON+HEXAHEDRON`) meshes (`AdaptiveMesh`), element-local polynomial spaces ($p_K \ge 1$) initially span a broken space $\prod_{K \in \mathcal{T}_h} [\mathcal{P}_{p_K}(\hat{K}) \circ F_K^{-1}]^U$. `build_hp_constraints` (`src/femx/fem/hanging.py`) restores exact global $H^1(\Omega)$ conformity via three algebraic steps:
+
+1. **Minimum-Degree Rule with Sub-Entity Dominance**: On every root edge $E$ and 3D root face $F$, the effective trace degree is $p_{\text{eff}}(E) = \min_{K' \supset E'} p_{K'}$ across all cells sharing $E$ or any refined descendant sub-entity $E' \subset E$.
+2. **Hierarchical Bubble Restriction ($p_c > p_{\text{eff}}$)**: When a coarse entity's degree $p_c$ exceeds $p_{\text{eff}}$, modal components of degree $> p_{\text{eff}}$ along that entity are eliminated via complete-pivoting RREF over interior entity nodes ($\mathbf{H}_{\text{int}}\mathbf{u}_I + \mathbf{H}_{\text{bnd}}\mathbf{u}_B = \mathbf{0}$).
+3. **Isoparametric Master-to-Slave Prolongation**: Every hanging/slave node $\mathbf{x}_s$ on a refined child entity is mapped into the root master entity's reference coordinates $\boldsymbol{\xi}_s = F_{\text{master}}^{-1}(\mathbf{x}_s)$ and constrained via $u_s = \sum_m \varphi_m^{(p_c)}(\boldsymbol{\xi}_s) u_m$, yielding the global prolongation $\mathbf{u} = \mathbf{T}\hat{\mathbf{u}} + \mathbf{g}$ assembled on GPU by `ConstraintReductionPlan`.
+
+## 8. Shifted Partition-of-Unity XFEM, Hansbo Nitsche Interfaces, & Evolving Cohesive Cracks
+
+### Shifted PU Enrichment & Conditioning Guards
+Given level-set geometry $\phi(\mathbf{x})$ (and crack-front coordinate $\psi(\mathbf{x})$ with open crack $\phi = 0, \psi \le 0$), `XFEMSpace` enriches standard nodal shape functions $N_I(\mathbf{x})$ with Kronecker-shifted modes:
+
+$$u_h(\mathbf{x}) = \sum_{I} N_I(\mathbf{x}) u_I + \sum_{k, I \in \mathcal{I}_k, m} N_I(\mathbf{x})\big(\Psi_{k,m}(\mathbf{x}) - \Psi_{k,m}(\mathbf{x}_I)\big) a_{I,k,m}.$$
+
+Built-in enrichments include normalized strong-jump `HeavisideEnrichment` ($\frac{1}{2}(H(\phi(\mathbf{x})) - H(\phi(\mathbf{x}_I)))$), Moës–Belytschko cohesive crack-front `CohesiveHeavisideEnrichment` (enriching only nodes strictly behind the front $\psi(\mathbf{x}_I) < -\text{snap\_tol}\cdot h_I$ so $\llbracket \mathbf{u}_h \rrbracket(\psi \ge 0) \equiv \mathbf{0}$), weak-kink `RidgeEnrichment` (`mode="moes"` vanishing identically on uncut cells for all $p \ge 1$, and Fries ramp-cutoff `mode="abs"`), and 4-mode Westergaard `CrackTipBranchEnrichment`. Ill-conditioned sliver DOFs are pruned via sub-volume ratio checks $\min(\mu_I^-, \mu_I^+)/(\mu_I^- + \mu_I^+) \ge \text{support\_tol}$ and orthogonalized $H^1 + L^2$ Gram Schur ratios $\rho_{I,m} = (g_{ee} - g_{es}^2/g_{ss})/g_{ss} \ge \text{support\_tol}$.
+
+### Annavarapu–Hansbo Nitsche & Stateful Cohesive Jump Virtual Work
+- **Unfitted Material/Jump Interfaces (`InterfaceJumpContribution`, `NitscheInterfaceContribution`)**: Weight interface tractions by $\kappa_s = (|K^s|/c_s) / (|K^-|/c_- + |K^+|/c_+)$ and effective penalty $\gamma_h = \gamma \bar{c} p^2 \max(|\Gamma \cap K|/|K|, |K|^{-1/D})$, ensuring uniform coercivity and conditioning regardless of sliver cut ratios or modulus contrast $c_+/c_-$.
+- **Evolving Cohesive Cracks (`XFEMCohesiveContribution`, `EvolvingCohesiveCrackProblem`)**: Evaluate local separation $\boldsymbol{\delta}_{\text{loc}} = \mathbf{R}\llbracket \mathbf{u}_h \rrbracket$ in local crack triad $\mathbf{R} \in SO(D)$ on clipped `InterfaceQuadrature`, contributing internal virtual work
+  $$\delta\Pi_{\text{coh}} = \int_{\Gamma_c} \llbracket \delta\mathbf{u}_h \rrbracket \cdot \mathbf{R}^\top \mathbf{t}_{\text{loc}}\big(\mathbf{R}\llbracket \mathbf{u}_h \rrbracket, \mathbf{s}_{\text{coh}}\big)\, d\Gamma$$
+  and exact rotated $D \times D$ tangent $(\mathbf{K}_{\text{coh},e})_{ai,bk} = \sum_q \Delta\Phi_{e,q,a} (\mathbf{R}^\top \mathbf{D}_{\text{loc}} \mathbf{R})_{e,q,ik} \Delta\Phi_{e,q,b}\,\mathrm{dsW}_{e,q}$. Under multi-step loading, `EvolvingCrack2D` and `EvolvingCrack3D` remain strictly stationary while front cohesive opening $\delta_{\text{front}} < \delta_{\text{crit}}$ and extend $\Gamma_c$ across elements when $\delta_{\text{front}} \ge \delta_{\text{crit}}$.
+
+## 9. Bound-Preserving Quadrature State Projection
+
+Across $h$-refinement, $p$-adaptation, $h$-coarsening, and XFEM cut-quadrature updates, `transfer_state`, `transfer_xfem_state`, and `transfer_distributed_state` map active source quadrature states $\{(\boldsymbol{\xi}_q^{\text{src}}, w_q^{\text{src}}, \mathbf{s}_q^{\text{src}})\}_{q=1}^{Q_{\text{act}}}$ ($w_q^{\text{src}} = \mathrm{JxW}_q^{\text{src}} > 0$, side-isolated by `side_sign` across cut interfaces) onto target quadrature points $\{\boldsymbol{\xi}_{q'}^{\text{dst}}\}$ in three steps:
+
+1. **Condition-Guarded Weighted $L^2(\hat{K})$ Reconstruction**: Solve $\hat{\mathbf{s}} = \mathbf{G}^+ \boldsymbol{\Phi}(\boldsymbol{\xi}^{\text{src}})^\top (\mathbf{w}^{\text{src}} \odot \mathbf{s}^{\text{src}})$ where $\mathbf{G} = \boldsymbol{\Phi}^\top \operatorname{diag}(\mathbf{w}^{\text{src}}) \boldsymbol{\Phi}$, cascading polynomial degree $p_{\text{rec}} \to 1 \to 0$ whenever $Q_{\text{act}} < N_b(p_{\text{rec}})$ or $\sigma_{\min}(\mathbf{G})/\sigma_{\max}(\mathbf{G}) < 10^{-10}$, and evaluate $\mathbf{s}_{\text{poly}}(\boldsymbol{\xi}^{\text{dst}}) = \boldsymbol{\Phi}(\boldsymbol{\xi}^{\text{dst}})\hat{\mathbf{s}}$.
+2. **Convex Mean-Preserving Limiter**: Around the source volume-weighted cell mean $\bar{s}_m = (\sum_q w_q^{\text{src}} s_{q,m}^{\text{src}})/(\sum_q w_q^{\text{src}})$, scale polynomial deviations $\Delta_{q',m} = s_{\text{poly},q',m} - \bar{s}_m$ by the maximal Barth–Jespersen / Zhang–Shu slope factor $\theta_m \in [0, 1]$ keeping $\tilde{s}_{q',m} = \operatorname{clip}(\bar{s}_m + \theta_m \Delta_{q',m},\; s_{m,\min},\; s_{m,\max})$ inside $[s_{m,\min}, s_{m,\max}]$. This reproduces constant and in-hull linear states exactly, guarantees the discrete local maximum principle ($d \in [0, d_{\max}]$, $\bar{\varepsilon}^p \ge 0$), and conserves cell integrals $\int_K \tilde{s}_m\, d\Omega = \int_K s_m^{\text{src}}\, d\Omega$ on affine elements.
+3. **Constitutive Invariant Sanitization**: Invoke `physics.sanitize_projected_state(state_new, params)` (and `law.sanitize_projected_state` on cohesive laws) to restore nonlinear multi-component invariants (zero plastic volume change in `OrthotropicPlasticity`, zero fiber-axis plastic strain in `SunChenCompositePlasticity`, $\kappa$–$d$ monotonicity, and unlatched zero-sentinel protection in `ChennieMatrixDamage`) prior to subsequent Newton–Raphson equilibrium iterations.

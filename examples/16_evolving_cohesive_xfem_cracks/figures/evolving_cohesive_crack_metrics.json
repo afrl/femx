@@ -1,0 +1,285 @@
+{
+  "example": "16_evolving_cohesive_xfem_cracks",
+  "units": {
+    "stress": "MPa",
+    "length": "mm",
+    "force": "N",
+    "fracture_energy": "N/mm"
+  },
+  "wall_clock_seconds": 143.82,
+  "part_a_2d": {
+    "L_mm": 12.0,
+    "H_mm": 6.0,
+    "y_crack_mm": 3.12,
+    "delta_0_mm": 0.001,
+    "delta_f_mm": 0.12571428571428572,
+    "hillerborg_l_cz_mm": 7.1073,
+    "coplanar_steps": [
+      {
+        "step": 1,
+        "u_grip_mm": 0.0018,
+        "total_opening_2u_mm": 0.0036,
+        "reaction_force_N_per_mm": 33.64562136427904,
+        "rice_strip_G_N_per_mm": 0.005818097014925372,
+        "crack_extended": false,
+        "n_extensions": 0,
+        "tip_x_mm": 3.9,
+        "crack_length_mm": 3.9,
+        "delta_front_initial_mm": 0.00012704924831409068,
+        "opening_ratio_initial": 0.12704924831409067,
+        "active_interface_area_mm": 3.8999999999999995,
+        "max_cohesive_damage": 0.0,
+        "n_dofs": 48,
+        "newton_iters": 1
+      },
+      {
+        "step": 2,
+        "u_grip_mm": 0.0032,
+        "total_opening_2u_mm": 0.0064,
+        "reaction_force_N_per_mm": 59.81443798094051,
+        "rice_strip_G_N_per_mm": 0.018388059701492536,
+        "crack_extended": false,
+        "n_extensions": 0,
+        "tip_x_mm": 3.9,
+        "crack_length_mm": 3.9,
+        "delta_front_initial_mm": 0.00022586533033616113,
+        "opening_ratio_initial": 0.22586533033616113,
+        "active_interface_area_mm": 3.8999999999999995,
+        "max_cohesive_damage": 0.0,
+        "n_dofs": 48,
+        "newton_iters": 1
+      },
+      {
+        "step": 3,
+        "u_grip_mm": 0.02,
+        "total_opening_2u_mm": 0.04,
+        "reaction_force_N_per_mm": 310.90221621969476,
+        "rice_strip_G_N_per_mm": 0.7182835820895521,
+        "crack_extended": true,
+        "n_extensions": 1,
+        "tip_x_mm": 6.5,
+        "crack_length_mm": 6.5,
+        "delta_front_initial_mm": 0.011447166652669667,
+        "opening_ratio_initial": 11.447166652669667,
+        "active_interface_area_mm": 6.5,
+        "max_cohesive_damage": 0.952980219326427,
+        "n_dofs": 52,
+        "newton_iters": 4
+      },
+      {
+        "step": 4,
+        "u_grip_mm": 0.032,
+        "total_opening_2u_mm": 0.064,
+        "reaction_force_N_per_mm": 268.0124692199222,
+        "rice_strip_G_N_per_mm": 1.8388059701492534,
+        "crack_extended": true,
+        "n_extensions": 1,
+        "tip_x_mm": 9.1,
+        "crack_length_mm": 9.1,
+        "delta_front_initial_mm": 0.05171751144492749,
+        "opening_ratio_initial": 51.71751144492749,
+        "active_interface_area_mm": 9.1,
+        "max_cohesive_damage": 0.9895275982068193,
+        "n_dofs": 56,
+        "newton_iters": 4
+      }
+    ],
+    "distributed_parity": {
+      "n_ranks": 2,
+      "partition_x_mm": 6.0,
+      "rank0_cut_cells_init_final": [
+        2,
+        2
+      ],
+      "rank1_cut_cells_init_final": [
+        0,
+        1
+      ],
+      "tips_x_mm": [
+        3.9,
+        6.5
+      ],
+      "step_rel_u_errors": [
+        7.07357077733871e-12,
+        3.545838736418152e-11
+      ],
+      "max_rel_u_error": 3.545838736418152e-11,
+      "max_psi_lockstep_diff": 0.0,
+      "n_dofs_final": 52
+    },
+    "mixed_mode_kinking": {
+      "grip_steps_mm": [
+        [
+          0.001,
+          0.0016
+        ],
+        [
+          0.022,
+          0.032
+        ]
+      ],
+      "extended_flags": [
+        false,
+        true
+      ],
+      "first_kink_angle_deg": -18.228591382703854,
+      "vertices_mm": [
+        [
+          -0.2,
+          3.12
+        ],
+        [
+          3.9,
+          3.12
+        ],
+        [
+          6.17955857718888,
+          2.369258571034867
+        ],
+        [
+          8.52086835731188,
+          1.8417469469919554
+        ]
+      ]
+    },
+    "timings_s": {
+      "part_a1_coplanar_s": 37.63,
+      "part_a2_distributed_s": 18.65,
+      "part_a3_kinking_s": 50.23
+    }
+  },
+  "part_b_3d": {
+    "bounds_mm": [
+      12.0,
+      2.0,
+      6.0
+    ],
+    "z_crack_mm": 3.12,
+    "delta_0_mm": 0.001,
+    "steps": [
+      {
+        "step": 1,
+        "u_grip_mm": 0.0018,
+        "total_opening_2u_mm": 0.0036,
+        "reaction_force_N": 57.5875853005744,
+        "crack_extended": false,
+        "n_extensions": 0,
+        "mean_front_x_mm": 3.9,
+        "front_x_stations_mm": [
+          3.9,
+          3.9,
+          3.9
+        ],
+        "delta_front_initial_mm": 0.00010757761623262818,
+        "opening_ratio_initial": 0.10757761623262817,
+        "active_interface_area_mm2": 7.800000000000001,
+        "max_cohesive_damage": 0.0,
+        "n_dofs": 144,
+        "newton_iters": 1
+      },
+      {
+        "step": 2,
+        "u_grip_mm": 0.02,
+        "total_opening_2u_mm": 0.04,
+        "reaction_force_N": 592.2463962095369,
+        "crack_extended": true,
+        "n_extensions": 1,
+        "mean_front_x_mm": 6.5,
+        "front_x_stations_mm": [
+          6.5,
+          6.5,
+          6.5
+        ],
+        "delta_front_initial_mm": 0.003206326684482795,
+        "opening_ratio_initial": 3.2063266844827947,
+        "active_interface_area_mm2": 13.0,
+        "max_cohesive_damage": 0.9134146596684495,
+        "n_dofs": 156,
+        "newton_iters": 6
+      },
+      {
+        "step": 3,
+        "u_grip_mm": 0.032,
+        "total_opening_2u_mm": 0.064,
+        "reaction_force_N": 556.7071310451366,
+        "crack_extended": true,
+        "n_extensions": 1,
+        "mean_front_x_mm": 9.1,
+        "front_x_stations_mm": [
+          9.1,
+          9.1,
+          9.1
+        ],
+        "delta_front_initial_mm": 0.04590718910165394,
+        "opening_ratio_initial": 45.90718910165394,
+        "active_interface_area_mm2": 18.2,
+        "max_cohesive_damage": 0.9883860900714355,
+        "n_dofs": 168,
+        "newton_iters": 4
+      }
+    ],
+    "fronts_uv": [
+      [
+        [
+          3.9,
+          -0.25
+        ],
+        [
+          3.9,
+          1.0
+        ],
+        [
+          3.9,
+          2.25
+        ]
+      ],
+      [
+        [
+          3.9,
+          -0.25
+        ],
+        [
+          3.9,
+          1.0
+        ],
+        [
+          3.9,
+          2.25
+        ]
+      ],
+      [
+        [
+          6.5,
+          -0.25
+        ],
+        [
+          6.5,
+          1.0
+        ],
+        [
+          6.5,
+          2.25
+        ]
+      ],
+      [
+        [
+          9.1,
+          -0.25
+        ],
+        [
+          9.1,
+          1.0
+        ],
+        [
+          9.1,
+          2.25
+        ]
+      ]
+    ],
+    "runtime_s": 33.35
+  },
+  "figures": [
+    "cohesive_xfem_2d_propagation_and_parity.png",
+    "cohesive_xfem_3d_front_evolution.png"
+  ]
+}

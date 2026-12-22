@@ -53,6 +53,36 @@ def _sym_strain(grad_u: jax.Array) -> jax.Array:
     return 0.5 * (grad_u + jnp.swapaxes(grad_u, -1, -2))
 
 
+def _safe_broadcast_param_field(
+    p: Any,
+    defaults: dict[str, jax.Array],
+    key: str,
+    n_elem: int,
+    n_quad: int,
+) -> jax.Array:
+    """Broadcast scalar, ``(E,)``, or ``(E, Q)`` parameter leaf safely onto ``(n_elem, n_quad)``."""
+    raw = p[key] if (isinstance(p, dict) and key in p) else defaults[key]
+    arr = jnp.asarray(raw, dtype=jnp.float64)
+    if (
+        arr.ndim == 0
+        or (arr.ndim == 1 and arr.shape[0] == n_elem)
+        or (arr.ndim == 2 and arr.shape == (n_elem, n_quad))
+    ):
+        return _broadcast_field(arr, n_elem, n_quad)
+    if _is_concrete(arr) and arr.size > 0:
+        arr_np = np.asarray(arr, dtype=np.float64)
+        if float(np.max(np.abs(arr_np - float(arr_np.flat[0])))) <= 1e-14:
+            return _broadcast_field(float(arr_np.flat[0]), n_elem, n_quad)
+    fb = jnp.asarray(defaults[key], dtype=jnp.float64)
+    if (
+        fb.ndim == 0
+        or (fb.ndim == 1 and fb.shape[0] == n_elem)
+        or (fb.ndim == 2 and fb.shape == (n_elem, n_quad))
+    ):
+        return _broadcast_field(fb, n_elem, n_quad)
+    return _broadcast_field(fb.reshape(-1)[0], n_elem, n_quad)
+
+
 def _strain_to_voigt(eps_dd: jax.Array, dim: int) -> jax.Array:
     """Convert symmetric strain ``(..., D, D)`` to engineering Voigt strain ``(..., S)``."""
     if dim == 2:
@@ -313,6 +343,72 @@ class ChennieMatrixDamage(PhysicsModel):
             "tau0": jnp.zeros((n_elements, n_quad), dtype=jnp.float64),
             "vM0": jnp.zeros((n_elements, n_quad), dtype=jnp.float64),
             "stress_curr": jnp.zeros((n_elements, n_quad, d, d), dtype=jnp.float64),
+        }
+
+    def sanitize_projected_state(
+        self,
+        state: Any,
+        params: Any = None,
+    ) -> dict[str, jax.Array] | None:
+        """Enforce damage/threshold bounds, sentinel protection, onset floors, and stress consistency."""
+        if state is None:
+            return None
+        p = self._default_params if params is None else params
+        eps_prev = jnp.asarray(state["eps_prev"], dtype=jnp.float64)
+        stress_prev = jnp.asarray(state["stress_prev"], dtype=jnp.float64)
+        eps_prev2 = jnp.asarray(state["eps_prev2"], dtype=jnp.float64)
+        stress_prev2 = jnp.asarray(state["stress_prev2"], dtype=jnp.float64)
+        d_raw = jnp.asarray(state["d"], dtype=jnp.float64)
+        Y_raw = jnp.asarray(state["Y"], dtype=jnp.float64)
+        tau0_raw = jnp.asarray(state["tau0"], dtype=jnp.float64)
+        vM0_raw = jnp.asarray(state["vM0"], dtype=jnp.float64)
+
+        n_elem, n_quad = int(d_raw.shape[0]), int(d_raw.shape[1])
+        defs = self._default_params
+        E = _safe_broadcast_param_field(p, defs, "E", n_elem, n_quad)
+        nu = _safe_broadcast_param_field(p, defs, "nu", n_elem, n_quad)
+        eps_c = _safe_broadcast_param_field(p, defs, "eps_c", n_elem, n_quad)
+        eps_t = _safe_broadcast_param_field(p, defs, "eps_t", n_elem, n_quad)
+        sig_c = _safe_broadcast_param_field(p, defs, "sigmay_c", n_elem, n_quad)
+        sig_t = _safe_broadcast_param_field(p, defs, "sigmay_t", n_elem, n_quad)
+        max_dmg = _safe_broadcast_param_field(p, defs, "max_damage", n_elem, n_quad)
+
+        C_ss = _build_isotropic_voigt_C(E, nu, self.dim, self.formulation)
+        c11 = C_ss[..., 0, 0]
+        tau_min_phys = 0.999 * jnp.minimum(eps_t, eps_c) * jnp.sqrt(jnp.maximum(c11, 0.0))
+
+        d = jnp.clip(d_raw, 0.0, max_dmg)
+        Y = jnp.maximum(Y_raw, 0.0)
+        tau0 = jnp.maximum(tau0_raw, 0.0)
+
+        # Protect exact tau0 == 0.0 undamaged sentinel; floor latched tau0 > 0.0.
+        undamaged = (d <= 1e-12) & (Y <= 1e-12)
+        d = jnp.where(undamaged, 0.0, d)
+        Y = jnp.where(undamaged, 0.0, Y)
+        tau0 = jnp.where(undamaged, 0.0, jnp.maximum(tau0, tau_min_phys))
+
+        # Protect exact vM0 == 0.0 unyielded sentinel; floor latched vM0 > 0.0.
+        vm_min_phys = 0.5 * jnp.minimum(sig_t, sig_c)
+        vM0 = jnp.maximum(vM0_raw, 0.0)
+        unyielded_snap = (self._yield_criterion(stress_prev, sig_c, sig_t) <= 0.0) & (
+            vM0 < vm_min_phys
+        )
+        vM0 = jnp.where(unyielded_snap, 0.0, vM0)
+        vM0 = jnp.where(vM0 > 0.0, jnp.maximum(vM0, vm_min_phys), 0.0)
+
+        stress_dmg_v = (1.0 - d)[..., None] * stress_prev
+        stress_curr = _voigt_stress_to_tensor(stress_dmg_v, self.dim)
+
+        return {
+            "eps_prev": eps_prev,
+            "stress_prev": stress_prev,
+            "eps_prev2": eps_prev2,
+            "stress_prev2": stress_prev2,
+            "d": d,
+            "Y": Y,
+            "tau0": tau0,
+            "vM0": vM0,
+            "stress_curr": stress_curr,
         }
 
     def _dmg_criterion(
@@ -826,6 +922,61 @@ class CompositeContinuumDamage(PhysicsModel):
             "d_2c": zeros,
         }
 
+    def sanitize_projected_state(
+        self,
+        state: Any,
+        params: Any = None,
+    ) -> dict[str, jax.Array] | None:
+        """Enforce ``kappa_m >= 1``, ``d_m in [0, 1 - residual_stiffness]``, and softening consistency."""
+        if state is None:
+            return None
+        p = self._default_params if params is None else params
+        k_1t = jnp.maximum(jnp.asarray(state["kappa_1t"], dtype=jnp.float64), 1.0)
+        k_1c = jnp.maximum(jnp.asarray(state["kappa_1c"], dtype=jnp.float64), 1.0)
+        k_2t = jnp.maximum(jnp.asarray(state["kappa_2t"], dtype=jnp.float64), 1.0)
+        k_2c = jnp.maximum(jnp.asarray(state["kappa_2c"], dtype=jnp.float64), 1.0)
+
+        n_elem, n_quad = int(k_1t.shape[0]), int(k_1t.shape[1])
+        defs = self._default_params
+        ex = _safe_broadcast_param_field(p, defs, "E_x", n_elem, n_quad)
+        ey = _safe_broadcast_param_field(p, defs, "E_y", n_elem, n_quad)
+        xt = _safe_broadcast_param_field(p, defs, "X_t", n_elem, n_quad)
+        xc = _safe_broadcast_param_field(p, defs, "X_c", n_elem, n_quad)
+        yt = _safe_broadcast_param_field(p, defs, "Y_t", n_elem, n_quad)
+        yc = _safe_broadcast_param_field(p, defs, "Y_c", n_elem, n_quad)
+        gf1t = _safe_broadcast_param_field(p, defs, "G_f1t", n_elem, n_quad)
+        gf1c = _safe_broadcast_param_field(p, defs, "G_f1c", n_elem, n_quad)
+        gf2t = _safe_broadcast_param_field(p, defs, "G_f2t", n_elem, n_quad)
+        gf2c = _safe_broadcast_param_field(p, defs, "G_f2c", n_elem, n_quad)
+        l_ch = _safe_broadcast_param_field(p, defs, "l_char", n_elem, n_quad)
+        eta = _safe_broadcast_param_field(p, defs, "eta_visc", n_elem, n_quad)
+        res_stiff = _safe_broadcast_param_field(p, defs, "residual_stiffness", n_elem, n_quad)
+        max_dmg = 1.0 - res_stiff
+
+        d1t_inv = self._exp_mode_damage(k_1t, ex, xt, gf1t, l_ch, max_dmg)
+        d1c_inv = self._exp_mode_damage(k_1c, ex, xc, gf1c, l_ch, max_dmg)
+        d2t_inv = self._exp_mode_damage(k_2t, ey, yt, gf2t, l_ch, max_dmg)
+        d2c_inv = self._exp_mode_damage(k_2c, ey, yc, gf2c, l_ch, max_dmg)
+
+        def _clean_mode_d(d_key: str, d_inv_m: jax.Array) -> jax.Array:
+            d_c = jnp.clip(jnp.asarray(state[d_key], dtype=jnp.float64), 0.0, max_dmg)
+            return jnp.where(
+                eta > 0.0,
+                d_c,
+                jnp.clip(jnp.maximum(d_c, d_inv_m), 0.0, max_dmg),
+            )
+
+        return {
+            "kappa_1t": k_1t,
+            "kappa_1c": k_1c,
+            "kappa_2t": k_2t,
+            "kappa_2c": k_2c,
+            "d_1t": _clean_mode_d("d_1t", d1t_inv),
+            "d_1c": _clean_mode_d("d_1c", d1c_inv),
+            "d_2t": _clean_mode_d("d_2t", d2t_inv),
+            "d_2c": _clean_mode_d("d_2c", d2c_inv),
+        }
+
     @staticmethod
     def _exp_mode_damage(
         kappa: jax.Array,
@@ -1262,6 +1413,49 @@ class IsotropicContinuumDamage(PhysicsModel):
         return {
             "kappa": k0,
             "d": jnp.zeros((n_elements, n_quad), dtype=jnp.float64),
+        }
+
+    def sanitize_projected_state(
+        self,
+        state: Any,
+        params: Any = None,
+    ) -> dict[str, jax.Array] | None:
+        """Enforce ``kappa >= kappa_0``, ``d in [0, 1 - residual_stiffness]``, and softening consistency."""
+        if state is None:
+            return None
+        p = self._default_params if params is None else params
+        kappa_raw = jnp.asarray(state["kappa"], dtype=jnp.float64)
+        d_raw = jnp.asarray(state["d"], dtype=jnp.float64)
+        n_elem, n_quad = int(kappa_raw.shape[0]), int(kappa_raw.shape[1])
+
+        defs = self._default_params
+        k0 = _safe_broadcast_param_field(p, defs, "kappa_0", n_elem, n_quad)
+        eta = _safe_broadcast_param_field(p, defs, "eta_visc", n_elem, n_quad)
+        res_stiff = _safe_broadcast_param_field(p, defs, "residual_stiffness", n_elem, n_quad)
+        max_dmg = 1.0 - res_stiff
+
+        kappa = jnp.maximum(kappa_raw, k0)
+        if self.softening == "exponential":
+            A_s = _safe_broadcast_param_field(p, defs, "A_soft", n_elem, n_quad)
+            B_s = _safe_broadcast_param_field(p, defs, "B_soft", n_elem, n_quad)
+            exp_t = jnp.exp(jnp.clip(-B_s * (kappa - k0), -80.0, 0.0))
+            d_inv = 1.0 - (k0 / kappa) * (1.0 - A_s + A_s * exp_t)
+        else:
+            kf = _safe_broadcast_param_field(p, defs, "kappa_f", n_elem, n_quad)
+            denom = jnp.maximum(kf - k0, 1e-15)
+            d_lin = (kf * (kappa - k0)) / (kappa * denom)
+            d_inv = jnp.where(kappa >= kf, 1.0, d_lin)
+
+        d_inv = jnp.clip(d_inv, 0.0, max_dmg)
+        d_clip = jnp.clip(d_raw, 0.0, max_dmg)
+        d = jnp.where(
+            eta > 0.0,
+            d_clip,
+            jnp.clip(jnp.maximum(d_clip, d_inv), 0.0, max_dmg),
+        )
+        return {
+            "kappa": kappa,
+            "d": d,
         }
 
     def _undamaged_stress_and_energy(
